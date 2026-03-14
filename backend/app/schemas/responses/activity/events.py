@@ -15,6 +15,7 @@ class Workout(BaseModel):
     id: UUID
     type: str  # Should be WorkoutType enum ideally
     name: str | None = Field(None, example="Morning Run")
+    external_id: str | None = Field(None, description="Provider's native activity ID")
     start_time: datetime
     end_time: datetime
     zone_offset: str | None = None
