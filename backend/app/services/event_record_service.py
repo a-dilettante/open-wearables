@@ -687,6 +687,7 @@ class EventRecordService(
                 id=record.id,
                 type=record.type or "unknown",
                 name=None,  # Not in EventRecord currently
+                external_id=record.external_id,
                 start_time=record.start_datetime,
                 end_time=record.end_datetime,
                 zone_offset=record.zone_offset,
