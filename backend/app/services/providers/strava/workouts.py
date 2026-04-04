@@ -135,6 +135,20 @@ class StravaWorkouts(BaseWorkoutsTemplate):
         # hard-coded value - update with base template changes
         return self._make_api_request(db, user_id, f"/api/v3/activities/{workout_id}")
 
+    def get_workout_streams_from_api(
+        self, db: DbSession, user_id: UUID, workout_id: str, keys: list[str] | None = None, **kwargs: Any,
+    ) -> Any:
+        """Get activity streams (per-second timeseries) from Strava API."""
+        stream_keys = keys or [
+            "heartrate", "watts", "cadence", "altitude",
+            "velocity_smooth", "grade_smooth", "temp", "distance", "time",
+        ]
+        return self._make_api_request(
+            db, user_id,
+            f"/activities/{workout_id}/streams",
+            params={"keys": ",".join(stream_keys), "key_type": "time"},
+        )
+
     def _extract_dates_from_iso(self, start_iso: str, elapsed_time: int) -> tuple[datetime, datetime]:
         """Extract start and end dates from ISO string and elapsed time."""
         start_date = datetime.fromisoformat(start_iso.replace("Z", "+00:00"))
