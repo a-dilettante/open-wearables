@@ -116,3 +116,36 @@ def get_user_workout_detail(
     }
 
     return strategy.workouts.get_workout_detail_from_api(db, user_id, workout_id, **params)
+
+
+@router.get("/{provider}/users/{user_id}/workouts/{workout_id}/streams")
+def get_user_workout_streams(
+    provider: Annotated[ProviderName, Path(description="Workout data provider")],
+    user_id: UUID,
+    workout_id: str,
+    db: DbSession,
+    _api_key: ApiKeyDep,
+    keys: Annotated[str | None, Query(description="Comma-separated stream keys (e.g. heartrate,watts,cadence)")] = None,
+) -> list[dict] | dict:
+    """
+    Get per-second activity streams from fitness provider API.
+
+    Returns raw stream data (arrays of values) for the specified activity.
+    Strava returns [{type, data, series_type, original_size, resolution}].
+    """
+    strategy = factory.get_provider(provider.value)
+
+    if not strategy.workouts:
+        raise HTTPException(
+            status_code=status.HTTP_501_NOT_IMPLEMENTED,
+            detail=f"Provider '{provider.value}' does not support workouts",
+        )
+
+    if not hasattr(strategy.workouts, "get_workout_streams_from_api"):
+        raise HTTPException(
+            status_code=status.HTTP_501_NOT_IMPLEMENTED,
+            detail=f"Provider '{provider.value}' does not support activity streams",
+        )
+
+    key_list = [k.strip() for k in keys.split(",")] if keys else None
+    return strategy.workouts.get_workout_streams_from_api(db, user_id, workout_id, keys=key_list)
