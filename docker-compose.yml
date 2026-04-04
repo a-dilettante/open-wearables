@@ -180,6 +180,8 @@ services:
     pull_policy: never
     ports:
       - "${FRONTEND_PORT:-3000}:3000"
+    environment:
+      - VITE_API_URL=http://localhost:${API_PORT:-8000}
     depends_on:
       - app
     develop:
