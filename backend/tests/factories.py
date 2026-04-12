@@ -213,6 +213,46 @@ class SeriesTypeDefinitionFactory(BaseFactory):
                 return existing
         return cls(id=45, code="body_temperature", unit="celsius")
 
+    @classmethod
+    def get_or_create_recovery_score(cls) -> SeriesTypeDefinition:
+        """Get the pre-seeded recovery_score series type (ID=6)."""
+        session = cls._meta.sqlalchemy_session
+        if session:
+            existing = session.query(SeriesTypeDefinition).filter(SeriesTypeDefinition.id == 6).first()
+            if existing:
+                return existing
+        return cls(id=6, code="recovery_score", unit="score")
+
+    @classmethod
+    def get_or_create_heart_rate_variability_rmssd(cls) -> SeriesTypeDefinition:
+        """Get the pre-seeded heart_rate_variability_rmssd series type (ID=7)."""
+        session = cls._meta.sqlalchemy_session
+        if session:
+            existing = session.query(SeriesTypeDefinition).filter(SeriesTypeDefinition.id == 7).first()
+            if existing:
+                return existing
+        return cls(id=7, code="heart_rate_variability_rmssd", unit="ms")
+
+    @classmethod
+    def get_or_create_oxygen_saturation(cls) -> SeriesTypeDefinition:
+        """Get the pre-seeded oxygen_saturation series type (ID=20)."""
+        session = cls._meta.sqlalchemy_session
+        if session:
+            existing = session.query(SeriesTypeDefinition).filter(SeriesTypeDefinition.id == 20).first()
+            if existing:
+                return existing
+        return cls(id=20, code="oxygen_saturation", unit="percent")
+
+    @classmethod
+    def get_or_create_respiratory_rate(cls) -> SeriesTypeDefinition:
+        """Get the pre-seeded respiratory_rate series type (ID=24)."""
+        session = cls._meta.sqlalchemy_session
+        if session:
+            existing = session.query(SeriesTypeDefinition).filter(SeriesTypeDefinition.id == 24).first()
+            if existing:
+                return existing
+        return cls(id=24, code="respiratory_rate", unit="brpm")
+
 
 class UserFactory(BaseFactory):
     """Factory for User model."""

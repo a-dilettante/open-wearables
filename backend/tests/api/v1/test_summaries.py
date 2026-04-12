@@ -1299,3 +1299,227 @@ class TestBodySummaryEndpoint:
 
         # Should use the most recent value
         assert data["slow_changing"]["weight_kg"] == 72.5
+
+
+class TestRecoverySummaryEndpoint:
+    """Test suite for recovery summaries endpoint."""
+
+    def test_get_recovery_summary_basic(self, client: TestClient, db: Session) -> None:
+        """Test basic recovery summary returns RHR and HRV SDNN."""
+        user = UserFactory()
+        mapping = DataSourceFactory(user=user)
+        rhr_type = SeriesTypeDefinitionFactory.get_or_create_resting_heart_rate()
+        hrv_type = SeriesTypeDefinitionFactory.get_or_create_heart_rate_variability_sdnn()
+
+        recorded = datetime(2026, 1, 15, 8, 0, 0, tzinfo=timezone.utc)
+        DataPointSeriesFactory(mapping=mapping, series_type=rhr_type, value=Decimal("62"), recorded_at=recorded)
+        DataPointSeriesFactory(mapping=mapping, series_type=hrv_type, value=Decimal("45.5"), recorded_at=recorded)
+
+        api_key = ApiKeyFactory()
+        response = client.get(
+            f"/api/v1/users/{user.id}/summaries/recovery",
+            headers=api_key_headers(api_key.id),
+            params={"start_date": "2026-01-15T00:00:00Z", "end_date": "2026-01-16T00:00:00Z"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert len(data["data"]) == 1
+
+        rec = data["data"][0]
+        assert rec["date"] == "2026-01-15"
+        assert rec["resting_heart_rate_bpm"] == 62
+        assert rec["avg_hrv_sdnn_ms"] == 45.5
+
+    def test_get_recovery_summary_with_sleep(self, client: TestClient, db: Session) -> None:
+        """Test recovery summary enriched with sleep duration and efficiency."""
+        user = UserFactory()
+        mapping = DataSourceFactory(user=user)
+        rhr_type = SeriesTypeDefinitionFactory.get_or_create_resting_heart_rate()
+
+        # Physio data on Jan 15
+        DataPointSeriesFactory(
+            mapping=mapping,
+            series_type=rhr_type,
+            value=Decimal("60"),
+            recorded_at=datetime(2026, 1, 15, 8, 0, 0, tzinfo=timezone.utc),
+        )
+
+        # Sleep session ending on Jan 15
+        sleep_start = datetime(2026, 1, 14, 23, 0, 0, tzinfo=timezone.utc)
+        sleep_end = datetime(2026, 1, 15, 6, 0, 0, tzinfo=timezone.utc)
+        event = EventRecordFactory(
+            mapping=mapping,
+            category="sleep",
+            start_datetime=sleep_start,
+            end_datetime=sleep_end,
+            duration_seconds=25200,
+        )
+        SleepDetailsFactory(
+            event_record=event,
+            sleep_efficiency_score=Decimal("89.0"),
+        )
+
+        api_key = ApiKeyFactory()
+        response = client.get(
+            f"/api/v1/users/{user.id}/summaries/recovery",
+            headers=api_key_headers(api_key.id),
+            params={"start_date": "2026-01-15T00:00:00Z", "end_date": "2026-01-16T00:00:00Z"},
+        )
+
+        assert response.status_code == 200
+        rec = response.json()["data"][0]
+        assert rec["resting_heart_rate_bpm"] == 60
+        assert rec["sleep_duration_seconds"] == 25200
+        assert rec["sleep_efficiency_percent"] is not None
+
+    def test_get_recovery_summary_no_data(self, client: TestClient, db: Session) -> None:
+        """Test empty date range returns 200 with empty data."""
+        user = UserFactory()
+        api_key = ApiKeyFactory()
+        response = client.get(
+            f"/api/v1/users/{user.id}/summaries/recovery",
+            headers=api_key_headers(api_key.id),
+            params={"start_date": "2026-06-01T00:00:00Z", "end_date": "2026-06-02T00:00:00Z"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["data"] == []
+        assert data["pagination"]["has_more"] is False
+
+    def test_get_recovery_summary_all_fields(self, client: TestClient, db: Session) -> None:
+        """Test all 6 physio series types + sleep populate every field."""
+        user = UserFactory()
+        mapping = DataSourceFactory(user=user)
+        recorded = datetime(2026, 2, 10, 7, 0, 0, tzinfo=timezone.utc)
+
+        types_and_values = [
+            (SeriesTypeDefinitionFactory.get_or_create_resting_heart_rate(), Decimal("58")),
+            (SeriesTypeDefinitionFactory.get_or_create_heart_rate_variability_sdnn(), Decimal("50.0")),
+            (SeriesTypeDefinitionFactory.get_or_create_heart_rate_variability_rmssd(), Decimal("42.3")),
+            (SeriesTypeDefinitionFactory.get_or_create_oxygen_saturation(), Decimal("97.5")),
+            (SeriesTypeDefinitionFactory.get_or_create_respiratory_rate(), Decimal("14.2")),
+            (SeriesTypeDefinitionFactory.get_or_create_recovery_score(), Decimal("82")),
+        ]
+        for series_type, value in types_and_values:
+            DataPointSeriesFactory(mapping=mapping, series_type=series_type, value=value, recorded_at=recorded)
+
+        # Sleep session
+        event = EventRecordFactory(
+            mapping=mapping,
+            category="sleep",
+            start_datetime=datetime(2026, 2, 9, 23, 0, 0, tzinfo=timezone.utc),
+            end_datetime=datetime(2026, 2, 10, 6, 30, 0, tzinfo=timezone.utc),
+            duration_seconds=27000,
+        )
+        SleepDetailsFactory(event_record=event, sleep_efficiency_score=Decimal("91.0"))
+
+        api_key = ApiKeyFactory()
+        response = client.get(
+            f"/api/v1/users/{user.id}/summaries/recovery",
+            headers=api_key_headers(api_key.id),
+            params={"start_date": "2026-02-10T00:00:00Z", "end_date": "2026-02-11T00:00:00Z"},
+        )
+
+        assert response.status_code == 200
+        rec = response.json()["data"][0]
+        assert rec["resting_heart_rate_bpm"] == 58
+        assert rec["avg_hrv_sdnn_ms"] == 50.0
+        assert rec["avg_hrv_rmssd_ms"] == 42.3
+        assert rec["avg_spo2_percent"] == 97.5
+        assert rec["avg_respiratory_rate_brpm"] == 14.2
+        assert rec["recovery_score"] == 82
+        assert rec["sleep_duration_seconds"] == 27000
+        assert rec["sleep_efficiency_percent"] is not None
+
+    def test_get_recovery_summary_multi_day(self, client: TestClient, db: Session) -> None:
+        """Test multiple days returned in chronological order."""
+        user = UserFactory()
+        mapping = DataSourceFactory(user=user)
+        rhr_type = SeriesTypeDefinitionFactory.get_or_create_resting_heart_rate()
+
+        for day in range(10, 13):
+            DataPointSeriesFactory(
+                mapping=mapping,
+                series_type=rhr_type,
+                value=Decimal(str(55 + day)),
+                recorded_at=datetime(2026, 3, day, 8, 0, 0, tzinfo=timezone.utc),
+            )
+
+        api_key = ApiKeyFactory()
+        response = client.get(
+            f"/api/v1/users/{user.id}/summaries/recovery",
+            headers=api_key_headers(api_key.id),
+            params={"start_date": "2026-03-10T00:00:00Z", "end_date": "2026-03-13T00:00:00Z"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()["data"]
+        assert len(data) == 3
+        dates = [r["date"] for r in data]
+        assert dates == ["2026-03-10", "2026-03-11", "2026-03-12"]
+
+    def test_get_recovery_summary_pagination(self, client: TestClient, db: Session) -> None:
+        """Test cursor pagination with limit."""
+        user = UserFactory()
+        mapping = DataSourceFactory(user=user)
+        rhr_type = SeriesTypeDefinitionFactory.get_or_create_resting_heart_rate()
+
+        for day in range(1, 6):
+            DataPointSeriesFactory(
+                mapping=mapping,
+                series_type=rhr_type,
+                value=Decimal(str(60 + day)),
+                recorded_at=datetime(2026, 4, day, 8, 0, 0, tzinfo=timezone.utc),
+            )
+
+        api_key = ApiKeyFactory()
+        headers = api_key_headers(api_key.id)
+
+        # First page
+        response = client.get(
+            f"/api/v1/users/{user.id}/summaries/recovery",
+            headers=headers,
+            params={"start_date": "2026-04-01T00:00:00Z", "end_date": "2026-04-06T00:00:00Z", "limit": 2},
+        )
+
+        assert response.status_code == 200
+        page1 = response.json()
+        assert len(page1["data"]) == 2
+        assert page1["pagination"]["has_more"] is True
+        assert page1["pagination"]["next_cursor"] is not None
+
+        # Second page
+        response = client.get(
+            f"/api/v1/users/{user.id}/summaries/recovery",
+            headers=headers,
+            params={
+                "start_date": "2026-04-01T00:00:00Z",
+                "end_date": "2026-04-06T00:00:00Z",
+                "limit": 2,
+                "cursor": page1["pagination"]["next_cursor"],
+            },
+        )
+
+        assert response.status_code == 200
+        page2 = response.json()
+        assert len(page2["data"]) == 2
+        assert page2["pagination"]["has_more"] is True
+
+        # Third page (last item)
+        response = client.get(
+            f"/api/v1/users/{user.id}/summaries/recovery",
+            headers=headers,
+            params={
+                "start_date": "2026-04-01T00:00:00Z",
+                "end_date": "2026-04-06T00:00:00Z",
+                "limit": 2,
+                "cursor": page2["pagination"]["next_cursor"],
+            },
+        )
+
+        assert response.status_code == 200
+        page3 = response.json()
+        assert len(page3["data"]) == 1
+        assert page3["pagination"]["has_more"] is False

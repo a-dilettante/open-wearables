@@ -26,6 +26,7 @@ from app.schemas.responses.activity import (
     ActiveMinutesResult,
     ActivityAggregateResult,
     IntensityMinutesResult,
+    RecoveryAggregateResult,
 )
 from app.utils.exceptions import handle_exceptions
 from app.utils.pagination import decode_cursor
@@ -552,6 +553,84 @@ class DataPointSeriesRepository(
                     "distance_sum": float(row.distance_sum) if row.distance_sum is not None else None,
                     "flights_climbed_sum": int(row.flights_climbed_sum)
                     if row.flights_climbed_sum is not None
+                    else None,
+                }
+            )
+        return aggregates
+
+    def get_daily_recovery_aggregates(
+        self,
+        db_session: DbSession,
+        user_id: UUID,
+        start_date: datetime,
+        end_date: datetime,
+    ) -> list["RecoveryAggregateResult"]:
+        """Get daily recovery aggregates from time-series data.
+
+        Aggregates RHR, HRV (SDNN + RMSSD), SpO2, respiratory rate,
+        and recovery score by date for a user.
+        """
+        rhr_id = get_series_type_id(SeriesType.resting_heart_rate)
+        hrv_sdnn_id = get_series_type_id(SeriesType.heart_rate_variability_sdnn)
+        hrv_rmssd_id = get_series_type_id(SeriesType.heart_rate_variability_rmssd)
+        spo2_id = get_series_type_id(SeriesType.oxygen_saturation)
+        resp_id = get_series_type_id(SeriesType.respiratory_rate)
+        recovery_id = get_series_type_id(SeriesType.recovery_score)
+
+        all_ids = [rhr_id, hrv_sdnn_id, hrv_rmssd_id, spo2_id, resp_id, recovery_id]
+
+        results = (
+            db_session.query(
+                cast(self.model.recorded_at, Date).label("recovery_date"),
+                DataSource.source.label("source"),
+                DataSource.device_model.label("device_model"),
+                func.avg(case((self.model.series_type_definition_id == rhr_id, self.model.value))).label("rhr_avg"),
+                func.avg(case((self.model.series_type_definition_id == hrv_sdnn_id, self.model.value))).label(
+                    "hrv_sdnn_avg"
+                ),
+                func.avg(case((self.model.series_type_definition_id == hrv_rmssd_id, self.model.value))).label(
+                    "hrv_rmssd_avg"
+                ),
+                func.avg(case((self.model.series_type_definition_id == spo2_id, self.model.value))).label("spo2_avg"),
+                func.avg(case((self.model.series_type_definition_id == resp_id, self.model.value))).label(
+                    "respiratory_rate_avg"
+                ),
+                func.avg(case((self.model.series_type_definition_id == recovery_id, self.model.value))).label(
+                    "recovery_score_avg"
+                ),
+            )
+            .join(DataSource, self.model.data_source_id == DataSource.id)
+            .filter(
+                DataSource.user_id == user_id,
+                self.model.recorded_at >= start_date,
+                cast(self.model.recorded_at, Date) < cast(end_date, Date),
+                self.model.series_type_definition_id.in_(all_ids),
+            )
+            .group_by(
+                cast(self.model.recorded_at, Date),
+                DataSource.source,
+                DataSource.device_model,
+            )
+            .order_by(asc(cast(self.model.recorded_at, Date)))
+            .all()
+        )
+
+        aggregates = []
+        for row in results:
+            aggregates.append(
+                {
+                    "recovery_date": row.recovery_date,
+                    "source": row.source,
+                    "device_model": row.device_model,
+                    "rhr_avg": float(row.rhr_avg) if row.rhr_avg is not None else None,
+                    "hrv_sdnn_avg": float(row.hrv_sdnn_avg) if row.hrv_sdnn_avg is not None else None,
+                    "hrv_rmssd_avg": float(row.hrv_rmssd_avg) if row.hrv_rmssd_avg is not None else None,
+                    "spo2_avg": float(row.spo2_avg) if row.spo2_avg is not None else None,
+                    "respiratory_rate_avg": float(row.respiratory_rate_avg)
+                    if row.respiratory_rate_avg is not None
+                    else None,
+                    "recovery_score_avg": float(row.recovery_score_avg)
+                    if row.recovery_score_avg is not None
                     else None,
                 }
             )

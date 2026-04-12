@@ -534,6 +534,76 @@ class EventRecordRepository(
             )
         return summaries
 
+    def get_sleep_duration_by_date(
+        self,
+        db_session: DbSession,
+        user_id: UUID,
+        start_date: datetime,
+        end_date: datetime,
+    ) -> list[dict]:
+        """Get daily sleep duration and efficiency for recovery enrichment.
+
+        Lightweight alternative to get_sleep_summaries — returns only the fields
+        needed by the recovery summary endpoint.
+        """
+        is_main_sleep = func.coalesce(SleepDetails.is_nap, False) == False  # noqa: E712
+
+        results = (
+            db_session.query(
+                cast(EventRecord.end_datetime, Date).label("sleep_date"),
+                DataSource.source,
+                DataSource.device_model,
+                func.sum(case((is_main_sleep, EventRecord.duration_seconds), else_=0)).label("total_duration"),
+                func.sum(
+                    case(
+                        (is_main_sleep, SleepDetails.sleep_efficiency_score * EventRecord.duration_seconds),
+                        else_=None,
+                    )
+                ).label("efficiency_weighted_sum"),
+                func.sum(
+                    case(
+                        (
+                            and_(is_main_sleep, SleepDetails.sleep_efficiency_score != None),  # noqa: E711
+                            EventRecord.duration_seconds,
+                        ),
+                        else_=0,
+                    )
+                ).label("efficiency_duration_sum"),
+            )
+            .join(DataSource, EventRecord.data_source_id == DataSource.id)
+            .outerjoin(SleepDetails, SleepDetails.record_id == EventRecord.id)
+            .filter(
+                DataSource.user_id == user_id,
+                EventRecord.category == "sleep",
+                EventRecord.end_datetime >= start_date,
+                cast(EventRecord.end_datetime, Date) < cast(end_date, Date),
+            )
+            .group_by(
+                cast(EventRecord.end_datetime, Date),
+                DataSource.source,
+                DataSource.device_model,
+            )
+            .order_by(asc(cast(EventRecord.end_datetime, Date)))
+            .all()
+        )
+
+        rows = []
+        for row in results:
+            efficiency_percent = None
+            if row.efficiency_duration_sum and row.efficiency_duration_sum > 0:
+                efficiency_percent = float(row.efficiency_weighted_sum) / float(row.efficiency_duration_sum)
+
+            rows.append(
+                {
+                    "sleep_date": row.sleep_date,
+                    "source": row.source,
+                    "device_model": row.device_model,
+                    "duration_seconds": int(row.total_duration or 0),
+                    "efficiency_percent": efficiency_percent,
+                }
+            )
+        return rows
+
     def get_daily_workout_aggregates(
         self,
         db_session: DbSession,

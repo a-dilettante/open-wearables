@@ -53,3 +53,17 @@ class IntensityMinutesResult(TypedDict):
     light_minutes: int
     moderate_minutes: int
     vigorous_minutes: int
+
+
+class RecoveryAggregateResult(TypedDict):
+    """Result from daily recovery aggregation query."""
+
+    recovery_date: date
+    source: str | None
+    device_model: str | None
+    rhr_avg: float | None
+    hrv_sdnn_avg: float | None
+    hrv_rmssd_avg: float | None
+    spo2_avg: float | None
+    respiratory_rate_avg: float | None
+    recovery_score_avg: float | None

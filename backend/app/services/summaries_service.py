@@ -33,6 +33,7 @@ from app.schemas.responses.activity import (
     BodySummary,
     HeartRateStats,
     IntensityMinutes,
+    RecoverySummary,
     SleepStagesSummary,
     SleepSummary,
 )
@@ -45,8 +46,10 @@ from app.schemas.utils import (
 from app.utils.exceptions import handle_exceptions
 from app.utils.pagination import (
     decode_activity_cursor,
+    decode_date_cursor,
     encode_activity_cursor,
     encode_cursor,
+    encode_date_cursor,
 )
 from app.utils.structured_logging import log_structured
 
@@ -54,6 +57,16 @@ from app.utils.structured_logging import log_structured
 # TODO: Add HRV, respiratory rate, and SpO2 when ready
 SLEEP_PHYSIO_SERIES_TYPES = [
     SeriesType.heart_rate,
+]
+
+# Series types aggregated into the recovery summary
+RECOVERY_SERIES_TYPES = [
+    SeriesType.resting_heart_rate,
+    SeriesType.heart_rate_variability_sdnn,
+    SeriesType.heart_rate_variability_rmssd,
+    SeriesType.oxygen_saturation,
+    SeriesType.respiratory_rate,
+    SeriesType.recovery_score,
 ]
 
 # Activity summary constants
@@ -159,6 +172,135 @@ class SummariesService:
             filtered.append(entries_sorted[0])
 
         return filtered
+
+    @handle_exceptions
+    def get_recovery_summaries(
+        self,
+        db_session: DbSession,
+        user_id: UUID,
+        start_date: datetime,
+        end_date: datetime,
+        cursor: str | None,
+        limit: int,
+    ) -> PaginatedResponse[RecoverySummary]:
+        """Get daily recovery summaries combining physio time-series and sleep data."""
+        self.logger.debug(f"Fetching recovery summaries for user {user_id} from {start_date} to {end_date}")
+
+        # 1. Fetch physio aggregates (RHR, HRV, SpO2, respiratory rate, recovery score)
+        physio_results = self.data_point_repo.get_daily_recovery_aggregates(
+            db_session, user_id, start_date, end_date
+        )
+
+        # 2. Fetch sleep duration/efficiency (lightweight query)
+        sleep_results = self.event_record_repo.get_sleep_duration_by_date(
+            db_session, user_id, start_date, end_date
+        )
+        sleep_lookup: dict[tuple, dict] = {}
+        for s in sleep_results:
+            key = (s["sleep_date"], s["source"], s.get("device_model"))
+            sleep_lookup[key] = s
+
+        # 3. Merge: enrich physio rows with sleep data, and add sleep-only dates
+        seen_keys: set[tuple] = set()
+        merged: list[dict] = []
+
+        for p in physio_results:
+            key = (p["recovery_date"], p["source"], p.get("device_model"))
+            seen_keys.add(key)
+            sleep = sleep_lookup.get(key, {})
+            merged.append(
+                {
+                    **p,
+                    "duration_seconds": sleep.get("duration_seconds"),
+                    "efficiency_percent": sleep.get("efficiency_percent"),
+                }
+            )
+
+        for s in sleep_results:
+            key = (s["sleep_date"], s["source"], s.get("device_model"))
+            if key not in seen_keys:
+                merged.append(
+                    {
+                        "recovery_date": s["sleep_date"],
+                        "source": s["source"],
+                        "device_model": s.get("device_model"),
+                        "rhr_avg": None,
+                        "hrv_sdnn_avg": None,
+                        "hrv_rmssd_avg": None,
+                        "spo2_avg": None,
+                        "respiratory_rate_avg": None,
+                        "recovery_score_avg": None,
+                        "duration_seconds": s.get("duration_seconds"),
+                        "efficiency_percent": s.get("efficiency_percent"),
+                    }
+                )
+
+        merged.sort(key=lambda r: r["recovery_date"])
+
+        # 4. Filter by provider priority
+        results = self._filter_by_priority(db_session, user_id, merged, date_key="recovery_date")
+
+        # 5. Cursor pagination (date-based, one row per date after priority filtering)
+        if cursor:
+            cursor_date, direction = decode_date_cursor(cursor)
+            if direction == "prev":
+                results = [r for r in results if r["recovery_date"] < cursor_date]
+                results = list(reversed(results))
+            else:
+                results = [r for r in results if r["recovery_date"] > cursor_date]
+
+        has_more = len(results) > limit
+        if has_more:
+            results = results[:limit]
+
+        next_cursor: str | None = None
+        previous_cursor: str | None = None
+
+        if results:
+            if has_more:
+                next_cursor = encode_date_cursor(results[-1]["recovery_date"], "next")
+            if cursor:
+                previous_cursor = encode_date_cursor(results[0]["recovery_date"], "prev")
+
+        # 6. Transform to schema
+        data = []
+        for result in results:
+            summary = RecoverySummary(
+                date=result["recovery_date"],
+                source=SourceMetadata(
+                    provider=result["source"] or "unknown",
+                    device=result.get("device_model"),
+                ),
+                sleep_duration_seconds=result.get("duration_seconds"),
+                sleep_efficiency_percent=result.get("efficiency_percent"),
+                resting_heart_rate_bpm=int(round(result["rhr_avg"])) if result.get("rhr_avg") is not None else None,
+                avg_hrv_sdnn_ms=round(result["hrv_sdnn_avg"], 1) if result.get("hrv_sdnn_avg") is not None else None,
+                avg_hrv_rmssd_ms=round(result["hrv_rmssd_avg"], 1)
+                if result.get("hrv_rmssd_avg") is not None
+                else None,
+                avg_respiratory_rate_brpm=round(result["respiratory_rate_avg"], 1)
+                if result.get("respiratory_rate_avg") is not None
+                else None,
+                avg_spo2_percent=round(result["spo2_avg"], 1) if result.get("spo2_avg") is not None else None,
+                recovery_score=int(round(result["recovery_score_avg"]))
+                if result.get("recovery_score_avg") is not None
+                else None,
+            )
+            data.append(summary)
+
+        return PaginatedResponse(
+            data=data,
+            pagination=Pagination(
+                has_more=has_more,
+                next_cursor=next_cursor,
+                previous_cursor=previous_cursor,
+            ),
+            metadata=TimeseriesMetadata(
+                sample_count=len(data),
+                start_time=start_date,
+                end_time=end_date,
+            ),
+        )
 
     def _get_user_max_hr(self, db_session: DbSession, user_id: UUID, reference_date: datetime) -> int:
         """Calculate user's max HR based on age.
