@@ -154,6 +154,12 @@ def create_celery() -> Celery:
             "args": (),
             "kwargs": {},
         },
+        "check-strava-webhook-health": {
+            "task": "app.integrations.celery.tasks.check_strava_webhook_health_task.check_strava_webhook_health",
+            "schedule": 300.0,  # Every 5 minutes
+            "args": (),
+            "kwargs": {},
+        },
     }
 
     return celery_app
