@@ -134,6 +134,20 @@ class TestDeveloperRepository:
         page2_ids = {d.id for d in page2}
         assert len(page1_ids & page2_ids) == 0  # No overlap
 
+    def test_get_page_after_id(self, db: Session, developer_repo: DeveloperRepository) -> None:
+        """Test keyset pagination by developer id."""
+        # Arrange
+        developers = [DeveloperFactory(email=f"keyset-dev{i}@example.com") for i in range(5)]
+        ordered_developers = sorted(developers, key=lambda dev: dev.id)
+
+        # Act
+        page1 = developer_repo.get_page_after_id(db, after_id=None, limit=2)
+        page2 = developer_repo.get_page_after_id(db, after_id=page1[-1].id, limit=2)
+
+        # Assert
+        assert [dev.id for dev in page1] == [dev.id for dev in ordered_developers[:2]]
+        assert [dev.id for dev in page2] == [dev.id for dev in ordered_developers[2:4]]
+
     def test_get_all_with_sort(self, db: Session, developer_repo: DeveloperRepository) -> None:
         """Test sorting developers by email."""
         # Arrange

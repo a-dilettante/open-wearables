@@ -18,7 +18,7 @@ from app.services.providers.garmin.backfill_state import (
 )
 
 from .archival_task import run_daily_archival
-from .emit_webhook_event_task import emit_webhook_event
+from .emit_webhook_event_task import deliver_webhook_event, emit_webhook_event
 from .fill_missing_resilience_scores_task import fill_missing_resilience_scores
 from .fill_missing_sleep_scores_task import fill_missing_sleep_scores
 from .finalize_stale_sleep_task import finalize_stale_sleeps
@@ -78,5 +78,6 @@ __all__ = [
     "register_provider_webhooks",
     "renew_oura_webhooks",
     # Outgoing webhooks
+    "deliver_webhook_event",
     "emit_webhook_event",
 ]

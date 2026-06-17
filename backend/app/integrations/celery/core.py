@@ -11,7 +11,10 @@ from celery.schedules import crontab
 from app.config import settings
 from app.services import raw_payload_storage
 
-_WEBHOOK_TASK = "emit_webhook_event_task.emit_webhook_event"
+_WEBHOOK_TASKS = (
+    "emit_webhook_event_task.emit_webhook_event",
+    "emit_webhook_event_task.deliver_webhook_event",
+)
 
 
 class _WebhookTraceFilter(logging.Filter):
@@ -24,7 +27,7 @@ class _WebhookTraceFilter(logging.Filter):
         if record.levelno >= logging.ERROR:
             return True
         msg = record.getMessage()
-        return _WEBHOOK_TASK not in msg
+        return not any(task_name in msg for task_name in _WEBHOOK_TASKS)
 
 
 @signals.setup_logging.connect
@@ -96,9 +99,14 @@ def create_celery() -> Celery:
             "sdk_sync": {},
             "garmin_sync": {},
             "webhook_sync": {},
+            "webhook_delivery": {},
         },
         task_routes={
             "app.integrations.celery.tasks.process_sdk_upload_task.process_sdk_upload": {"queue": "sdk_sync"},
+            "app.integrations.celery.tasks.emit_webhook_event_task.emit_webhook_event": {"queue": "webhook_delivery"},
+            "app.integrations.celery.tasks.emit_webhook_event_task.deliver_webhook_event": {
+                "queue": "webhook_delivery"
+            },
         },
     )
 
