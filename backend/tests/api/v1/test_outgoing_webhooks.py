@@ -17,7 +17,7 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
 
-from app.integrations.celery.tasks.emit_webhook_event_task import emit_webhook_event
+from app.integrations.celery.tasks.emit_webhook_event_task import deliver_webhook_event, emit_webhook_event
 from app.schemas.webhooks.event_types import EVENT_TYPE_DESCRIPTIONS, WebhookEventType
 from app.services.outgoing_webhooks.events import (
     SVIX_MAX_SAMPLES_PER_EVENT,
@@ -252,26 +252,109 @@ class TestWebhookEmit:
 
 
 class TestEmitWebhookEventTask:
+    @patch("app.integrations.celery.tasks.emit_webhook_event_task.deliver_webhook_event")
     @patch("app.integrations.celery.tasks.emit_webhook_event_task.svix_service")
     @patch("app.integrations.celery.tasks.emit_webhook_event_task.developer_service")
-    def test_sends_to_all_developers(
+    def test_queues_delivery_for_all_developers(
         self,
         mock_dev_service: MagicMock,
         mock_svix: MagicMock,
+        mock_delivery_task: MagicMock,
     ) -> None:
         dev1 = MagicMock(id=uuid4(), email="dev1@test.com")
         dev2 = MagicMock(id=uuid4(), email="dev2@test.com")
-        mock_dev_service.crud.get_all.return_value = [dev1, dev2]
-        mock_svix.send.return_value = MagicMock(id="msg_123")
+        mock_dev_service.crud.get_page_after_id.return_value = [dev1, dev2]
+        mock_svix.is_enabled.return_value = True
+
+        result = emit_webhook_event(
+            "workout.created",
+            {"type": "workout.created", "data": {}},
+            channels=["user.123"],
+            idempotency_key="workout.created.abc",
+        )
+
+        assert result["queued"] == 2
+        assert result["sent"] == 2
+        assert mock_delivery_task.apply_async.call_count == 2
+        first_call = mock_delivery_task.apply_async.call_args_list[0]
+        assert first_call.kwargs["args"] == [
+            str(dev1.id),
+            "dev1@test.com",
+            "workout.created",
+            {"type": "workout.created", "data": {}},
+        ]
+        assert first_call.kwargs["kwargs"] == {
+            "channels": ["user.123"],
+            "idempotency_key": "workout.created.abc",
+        }
+        assert first_call.kwargs["queue"] == "webhook_delivery"
+
+    @patch("app.integrations.celery.tasks.emit_webhook_event_task.deliver_webhook_event")
+    @patch("app.integrations.celery.tasks.emit_webhook_event_task.svix_service")
+    @patch("app.integrations.celery.tasks.emit_webhook_event_task.developer_service")
+    def test_queues_delivery_across_developer_pages(
+        self,
+        mock_dev_service: MagicMock,
+        mock_svix: MagicMock,
+        mock_delivery_task: MagicMock,
+    ) -> None:
+        first_page = [MagicMock(id=uuid4(), email=f"dev{i}@test.com") for i in range(100)]
+        second_page = [MagicMock(id=uuid4(), email="dev100@test.com")]
+        mock_dev_service.crud.get_page_after_id.side_effect = [first_page, second_page]
+        mock_svix.is_enabled.return_value = True
 
         result = emit_webhook_event(
             "workout.created",
             {"type": "workout.created", "data": {}},
         )
 
-        assert result["sent"] == 2
-        assert mock_svix.ensure_application.call_count == 2
-        assert mock_svix.send.call_count == 2
+        assert result["queued"] == 101
+        assert result["sent"] == 101
+        assert mock_delivery_task.apply_async.call_count == 101
+        assert mock_dev_service.crud.get_page_after_id.call_args_list[0].kwargs["after_id"] is None
+        assert mock_dev_service.crud.get_page_after_id.call_args_list[1].kwargs["after_id"] == first_page[-1].id
+
+    @patch("app.integrations.celery.tasks.emit_webhook_event_task.svix_service")
+    def test_delivers_to_one_developer(self, mock_svix: MagicMock) -> None:
+        mock_svix.is_enabled.return_value = True
+        mock_svix.send.return_value = MagicMock(id="msg_123")
+
+        result = deliver_webhook_event(
+            "dev_123",
+            "dev@test.com",
+            "workout.created",
+            {"type": "workout.created", "data": {}},
+            channels=["user.123"],
+            idempotency_key="workout.created.abc",
+        )
+
+        assert result["sent"] == 1
+        mock_svix.ensure_application.assert_called_once_with("dev_123", "dev@test.com")
+        mock_svix.send.assert_called_once_with(
+            "workout.created",
+            "dev_123",
+            {"type": "workout.created", "data": {}},
+            channels=["user.123"],
+            idempotency_key="workout.created.abc",
+        )
+
+    @patch("app.integrations.celery.tasks.emit_webhook_event_task.svix_service")
+    def test_delivery_failure_retries_one_developer(self, mock_svix: MagicMock) -> None:
+        mock_svix.is_enabled.return_value = True
+        mock_svix.send.return_value = None
+
+        with (
+            patch.object(deliver_webhook_event, "retry", side_effect=RuntimeError("retry")) as mock_retry,
+            pytest.raises(RuntimeError, match="retry"),
+        ):
+            deliver_webhook_event(
+                "dev_123",
+                "dev@test.com",
+                "workout.created",
+                {"type": "workout.created", "data": {}},
+            )
+
+        mock_retry.assert_called_once()
 
 
 # ---------------------------------------------------------------------------

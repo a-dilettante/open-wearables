@@ -152,7 +152,7 @@ def send(
     *,
     channels: list[str] | None = None,
     idempotency_key: str | None = None,
-) -> MessageOut | None:
+) -> MessageOut | bool | None:
     """Emit a webhook message via Svix. developer_id doubles as the Svix application UID."""
     if not is_enabled():
         return None
@@ -170,11 +170,11 @@ def send(
         )
     except httpx.ConnectError:
         logger.warning(
-            "Svix server unreachable — dropping event=%s for app=%s (no retry)",
+            "Svix server unreachable — webhook delivery failed for event=%s app=%s",
             event_type,
             app_id,
         )
-        return True  # type: ignore[return-value]  # truthy = don't count as failure  # ty:ignore[invalid-return-type]
+        return None
     except HttpError as exc:
         if exc.status_code == 409:
             # Svix deduplication: the same event_id was already delivered.
@@ -183,7 +183,7 @@ def send(
                 "Svix duplicate event_id=%s already delivered (409), skipping",
                 idempotency_key,
             )
-            return True  # ty:ignore[invalid-return-type]
+            return True
         logger.exception("Failed to send webhook event=%s to app=%s", event_type, app_id)
         return None
     except Exception:
