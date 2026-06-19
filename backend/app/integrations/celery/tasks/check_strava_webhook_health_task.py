@@ -13,6 +13,7 @@ from logging import getLogger
 from celery import Task, shared_task
 
 from app.config import settings
+from app.schemas.responses.incoming_webhooks import StravaWebhookSubscription
 from app.services.providers.strava.webhook_service import strava_webhook_service
 from app.utils.structured_logging import log_structured
 
@@ -30,12 +31,17 @@ def _expected_callback_url() -> str | None:
 
 async def _check_and_repair(expected_url: str) -> dict:
     subs = await strava_webhook_service.list_subscriptions()
-    current_url = subs[0].get("callback_url") if subs else None
+    current = subs[0] if subs else None
 
-    if current_url == expected_url:
-        return {"status": "healthy", "subscription_id": subs[0].get("id")}
+    if isinstance(current, StravaWebhookSubscription):
+        if current.callback_url == expected_url:
+            return {"status": "healthy", "subscription_id": current.id}
+        action = "drifted"
+        current_url = current.callback_url
+    else:
+        action = "missing"
+        current_url = None
 
-    action = "missing" if not subs else "drifted"
     log_structured(
         logger,
         "warning",
