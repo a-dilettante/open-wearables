@@ -122,21 +122,46 @@ class StravaWorkouts(BaseWorkoutsTemplate):
         return self._make_api_request(db, user_id, "/api/v3/athlete/activities", params=params)
 
     def get_workout_detail_from_api(self, db: DbSession, user_id: UUID, workout_id: str, **kwargs: Any) -> Any:
-        """Get detailed activity data from Strava API."""
+        """Get detailed activity data from Strava API.
+
+        ``include_all_efforts=true`` is required for Strava to return efforts
+        for ALL matched segments. Without it Strava only returns efforts on the
+        athlete's starred segments (and achievements), so dense-area activities
+        come back with few or zero segment_efforts.
+        """
         # hard-coded value - update with base template changes
-        return self._make_api_request(db, user_id, f"/api/v3/activities/{workout_id}")
+        return self._make_api_request(
+            db,
+            user_id,
+            f"/api/v3/activities/{workout_id}",
+            params={"include_all_efforts": "true"},
+        )
 
     def get_workout_streams_from_api(
-        self, db: DbSession, user_id: UUID, workout_id: str, keys: list[str] | None = None, **kwargs: Any,
+        self,
+        db: DbSession,
+        user_id: UUID,
+        workout_id: str,
+        keys: list[str] | None = None,
+        **kwargs: Any,
     ) -> Any:
         """Get activity streams (per-second timeseries) from Strava API."""
         stream_keys = keys or [
-            "heartrate", "watts", "cadence", "altitude",
-            "velocity_smooth", "grade_smooth", "temp", "distance", "time",
+            "heartrate",
+            "watts",
+            "cadence",
+            "altitude",
+            "velocity_smooth",
+            "grade_smooth",
+            "temp",
+            "distance",
+            "time",
         ]
+        # hard-coded value - update with base template changes
         return self._make_api_request(
-            db, user_id,
-            f"/activities/{workout_id}/streams",
+            db,
+            user_id,
+            f"/api/v3/activities/{workout_id}/streams",
             params={"keys": ",".join(stream_keys), "key_type": "time"},
         )
 
