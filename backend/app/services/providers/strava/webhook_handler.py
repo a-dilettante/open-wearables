@@ -57,6 +57,23 @@ logger = logging.getLogger(__name__)
 
 _PROCESS_PUSH_TASK = "app.integrations.celery.tasks.webhook_push_task.process_webhook_push"
 
+_STRAVA_APPLICATION_INACTIVE_MARKER = "Application.Status=Inactive"
+_STRAVA_APPLICATION_INACTIVE_TOKENS = ("Application", "Status", "Inactive")
+_STRAVA_APPLICATION_INACTIVE_MESSAGE = (
+    "Strava Application.Status=Inactive: activate the Strava app before webhook activity fetches can succeed."
+)
+
+
+def _is_strava_application_inactive_error(exc: HTTPException) -> bool:
+    """Return true for Strava's non-retryable inactive application response."""
+    if exc.status_code != 403:
+        return False
+
+    detail = str(exc.detail)
+    return _STRAVA_APPLICATION_INACTIVE_MARKER in detail or all(
+        token in detail for token in _STRAVA_APPLICATION_INACTIVE_TOKENS
+    )
+
 
 class StravaWebhookHandler(BaseWebhookHandler):
     """Webhook handler for Strava notify-only events."""
@@ -366,6 +383,31 @@ class StravaWebhookHandler(BaseWebhookHandler):
             return {"status": "error", "error": f"validation_error: {exc}", "user_id": str(user_id)}
 
         except Exception as exc:
+            if isinstance(exc, HTTPException) and _is_strava_application_inactive_error(exc):
+                log_structured(
+                    logger,
+                    "error",
+                    "Strava webhook activity fetch failed because the Strava application is inactive",
+                    provider="strava",
+                    trace_id=trace_id,
+                    action="webhook_application_inactive",
+                    upstream_status=exc.status_code,
+                    activity_id=object_id,
+                    user_id=str(user_id),
+                    error=str(exc.detail),
+                    retryable=False,
+                )
+                return {
+                    "status": "error",
+                    "reason": "strava_application_inactive",
+                    "error": _STRAVA_APPLICATION_INACTIVE_MESSAGE,
+                    "upstream_status": exc.status_code,
+                    "retryable": False,
+                    "event_type": f"{object_type}_{aspect_type}",
+                    "activity_id": object_id,
+                    "user_id": str(user_id),
+                }
+
             log_and_capture_error(
                 exc,
                 logger,

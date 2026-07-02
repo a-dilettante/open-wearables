@@ -79,6 +79,28 @@ def test_status_mapping(result: dict, expected: SyncStatus, user_id: str) -> Non
     assert calls[0]["status"] == expected
 
 
+def test_strava_application_inactive_emits_failed_sync_status(user_id: str) -> None:
+    """The Strava app-inactive webhook result is user-attributed and surfaces as sync.failed."""
+    calls, fake = _capture()
+    error = "Strava Application.Status=Inactive: activate the Strava app before webhook activity fetches can succeed."
+
+    with patch.object(task.sync_status_service, "webhook_delivered", side_effect=fake):
+        task._emit_webhook_sync_status(
+            "strava",
+            {
+                "status": "error",
+                "reason": "strava_application_inactive",
+                "error": error,
+                "event_type": "activity_create",
+                "user_id": user_id,
+            },
+        )
+
+    assert calls[0]["status"] == SyncStatus.FAILED
+    assert calls[0]["message"] == "webhook activity_create"
+    assert calls[0]["error"] == error
+
+
 def test_no_user_resolved_is_dropped() -> None:
     """user_not_found / invalid payloads carry no user_id → nothing to attribute."""
     calls, fake = _capture()
