@@ -9,6 +9,7 @@ from uuid import uuid4
 import pytest
 from sqlalchemy.orm import Session
 
+from app.models import EventRecord, SleepDetails
 from app.repositories.data_point_series_repository import WriteCounts
 from app.repositories.user_connection_repository import UserConnectionRepository
 from app.services.providers.garmin.data_247 import Garmin247Data
@@ -49,6 +50,8 @@ class TestGarmin247Data:
             "awakeDurationInSeconds": 1800,  # 30 minutes
             "averageHeartRate": 58,
             "lowestHeartRate": 48,
+            "highestHeartRate": 76,
+            "sleepHRV": {"hrvSummary": {"lastNightAvg": 54, "weeklyAvg": 49}},
             "respirationAvg": 14.5,
             "avgOxygenSaturation": 96.5,
             "validation": "DEVICE",
@@ -210,6 +213,8 @@ class TestGarmin247Data:
         # Heart rate and respiration
         assert normalized["avg_heart_rate_bpm"] == 58
         assert normalized["min_heart_rate_bpm"] == 48
+        assert normalized["max_heart_rate_bpm"] == 76
+        assert normalized["avg_hrv_rmssd_ms"] == 54
         assert normalized["avg_respiration"] == 14.5
 
     def test_extract_sleep_stages_from_map(self, garmin_247: Garmin247Data) -> None:
@@ -276,6 +281,25 @@ class TestGarmin247Data:
         assert stages["light_seconds"] == 0
         assert stages["rem_seconds"] == 0
         assert stages["awake_seconds"] == 0
+
+    def test_normalize_sleep_does_not_substitute_hrv_baseline(self, garmin_247: Garmin247Data) -> None:
+        """Baseline and weekly HRV are not measurements for the current night."""
+        normalized, _ = garmin_247.normalize_sleep(
+            {
+                "summaryId": "sleep_without_nightly_hrv",
+                "startTimeInSeconds": 1705273200,
+                "durationInSeconds": 28800,
+                "sleepHRV": {
+                    "hrvSummary": {
+                        "weeklyAvg": 49,
+                        "baseline": {"balancedLow": 40, "balancedUpper": 70},
+                    }
+                },
+            },
+            uuid4(),
+        )
+
+        assert normalized["avg_hrv_rmssd_ms"] is None
 
     # -------------------------------------------------------------------------
     # Dailies Data Tests
@@ -622,6 +646,33 @@ class TestGarmin247Data:
         assert record.category == "sleep"
         assert record.type == "sleep_session"
         assert detail.sleep_deep_minutes == 120  # 7200 / 60
+        assert detail.heart_rate_avg == Decimal("58")
+        assert detail.heart_rate_min == 48
+        assert detail.heart_rate_max == 76
+        assert detail.avg_hrv_rmssd_ms == Decimal("54")
+        assert detail.avg_respiratory_rate == Decimal("14.5")
+        assert detail.avg_spo2_percent == Decimal("96.5")
+
+    def test_save_sleep_data_preserves_provider_aggregates(
+        self,
+        garmin_247: Garmin247Data,
+        db: Session,
+        sample_sleep: dict[str, Any],
+    ) -> None:
+        """Garmin sleep aggregates persist on SleepDetails without synthetic samples."""
+        user = UserFactory()
+        normalized, _ = garmin_247.normalize_sleep(sample_sleep, user.id)
+
+        garmin_247.save_sleep_data(db, user.id, normalized)
+
+        record = db.query(EventRecord).filter(EventRecord.external_id == "sleep_123").one()
+        assert isinstance(record.detail, SleepDetails)
+        assert record.detail.heart_rate_avg == Decimal("58.00")
+        assert record.detail.heart_rate_min == 48
+        assert record.detail.heart_rate_max == 76
+        assert record.detail.avg_hrv_rmssd_ms == Decimal("54.000")
+        assert record.detail.avg_respiratory_rate == Decimal("14.50")
+        assert record.detail.avg_spo2_percent == Decimal("96.50")
 
     def test_build_activity_record(self, garmin_247: Garmin247Data) -> None:
         """Test _build_activity_record returns record + detail without DB call."""

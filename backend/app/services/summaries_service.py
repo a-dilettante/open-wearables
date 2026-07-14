@@ -314,11 +314,12 @@ class SummariesService:
                     awake_minutes=result.get("awake_minutes"),
                 )
 
-            avg_hr: int | None = None
-            avg_hrv_sdnn: float | None = None
-            avg_hrv_rmssd: float | None = None
-            avg_respiratory_rate: float | None = None
-            avg_spo2_percent: float | None = None
+            stored_avg_hr = result.get("stored_avg_heart_rate_bpm")
+            avg_hr = int(round(stored_avg_hr)) if stored_avg_hr is not None else None
+            avg_hrv_sdnn: float | None = result.get("stored_avg_hrv_sdnn_ms")
+            avg_hrv_rmssd: float | None = result.get("stored_avg_hrv_rmssd_ms")
+            avg_respiratory_rate: float | None = result.get("stored_avg_respiratory_rate")
+            avg_spo2_percent: float | None = result.get("stored_avg_spo2_percent")
 
             sleep_start = result.get("min_start_time")
             sleep_end = result.get("max_end_time")
@@ -331,12 +332,19 @@ class SummariesService:
                         sleep_end,
                         SLEEP_PHYSIO_SERIES_TYPES,
                     )
-                    hr_avg = physio_averages.get(SeriesType.heart_rate)
-                    avg_hr = int(round(hr_avg)) if hr_avg is not None else None
-                    avg_hrv_sdnn = physio_averages.get(SeriesType.heart_rate_variability_sdnn)
-                    avg_hrv_rmssd = physio_averages.get(SeriesType.heart_rate_variability_rmssd)
-                    avg_respiratory_rate = physio_averages.get(SeriesType.respiratory_rate)
-                    avg_spo2_percent = physio_averages.get(SeriesType.oxygen_saturation)
+                    # Granular samples are the most representative source when
+                    # available.  Provider-supplied sleep aggregates above are
+                    # a fallback, never converted into synthetic point samples.
+                    if (hr_avg := physio_averages.get(SeriesType.heart_rate)) is not None:
+                        avg_hr = int(round(hr_avg))
+                    if (hrv_sdnn := physio_averages.get(SeriesType.heart_rate_variability_sdnn)) is not None:
+                        avg_hrv_sdnn = hrv_sdnn
+                    if (hrv_rmssd := physio_averages.get(SeriesType.heart_rate_variability_rmssd)) is not None:
+                        avg_hrv_rmssd = hrv_rmssd
+                    if (respiratory_rate := physio_averages.get(SeriesType.respiratory_rate)) is not None:
+                        avg_respiratory_rate = respiratory_rate
+                    if (spo2_percent := physio_averages.get(SeriesType.oxygen_saturation)) is not None:
+                        avg_spo2_percent = spo2_percent
                 except Exception as e:
                     log_structured(
                         self.logger,

@@ -544,6 +544,50 @@ class TestCreateOrMergeSleep:
         expected = round((27 * 30 + 80 * 430) / 460, 2)
         assert result.detail.sleep_efficiency_score == Decimal(str(expected))
 
+    def test_merge_preserves_sleep_physiology_aggregates(self, db: Session) -> None:
+        """Adjacent fragments merge min/max and duration-weighted averages."""
+        user = UserFactory()
+        data_source = DataSourceFactory(user=user)
+        existing = EventRecordFactory(
+            mapping=data_source,
+            category="sleep",
+            type_="sleep_session",
+            start_datetime=self._dt(1, 0),
+            end_datetime=self._dt(2, 0),
+            duration_seconds=3600,
+        )
+        SleepDetailsFactory(
+            event_record=existing,
+            heart_rate_min=45,
+            heart_rate_max=80,
+            heart_rate_avg=Decimal("50"),
+            avg_hrv_rmssd_ms=Decimal("40"),
+            avg_respiratory_rate=Decimal("14"),
+            avg_spo2_percent=Decimal("95"),
+        )
+
+        record = self._record(data_source, self._dt(2, 30), self._dt(3, 30))
+        detail = self._detail(record.id).model_copy(
+            update={
+                "heart_rate_min": 55,
+                "heart_rate_max": 90,
+                "heart_rate_avg": Decimal("70"),
+                "avg_hrv_rmssd_ms": Decimal("60"),
+                "avg_respiratory_rate": Decimal("16"),
+                "avg_spo2_percent": Decimal("97"),
+            }
+        )
+
+        result = event_record_service.create_or_merge_sleep(db, user.id, record, detail, self.THRESHOLD)
+
+        db.refresh(result)
+        assert result.detail.heart_rate_min == 45
+        assert result.detail.heart_rate_max == 90
+        assert result.detail.heart_rate_avg == Decimal("60.00")
+        assert result.detail.avg_hrv_rmssd_ms == Decimal("50.000")
+        assert result.detail.avg_respiratory_rate == Decimal("15.00")
+        assert result.detail.avg_spo2_percent == Decimal("96.00")
+
     def test_old_record_deleted_after_merge(self, db: Session) -> None:
         """The adjacent record is deleted after merging."""
         user = UserFactory()

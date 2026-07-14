@@ -1,12 +1,14 @@
 import contextlib
 from datetime import datetime, timedelta
+from decimal import Decimal
 from uuid import UUID
 
 from sqlalchemy import UUID as SQL_UUID
 from sqlalchemy import Date, Integer, Interval, String, and_, asc, case, cast, desc, func, text, tuple_
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Query, selectinload
+from sqlalchemy.orm import InstrumentedAttribute, Query, selectinload
+from sqlalchemy.sql.elements import ColumnElement
 
 from app.database import DbSession
 from app.models import DataSource, EventRecord, SleepDetails
@@ -24,6 +26,17 @@ from app.utils.pagination import decode_cursor
 
 # Identity tuple: (user_id, device_model, source)
 DataSourceIdentity = tuple[UUID, str | None, str | None]
+
+
+def _weighted_sleep_average(
+    metric: InstrumentedAttribute[Decimal | None],
+    is_main_sleep: ColumnElement[bool],
+) -> ColumnElement[Decimal | None]:
+    """Duration-weight a stored per-session sleep aggregate."""
+    has_metric = and_(is_main_sleep, metric.is_not(None))
+    weighted_sum = func.sum(case((has_metric, metric * EventRecord.duration_seconds), else_=None))
+    duration_sum = func.sum(case((has_metric, EventRecord.duration_seconds), else_=0))
+    return weighted_sum / func.nullif(duration_sum, 0)
 
 
 class EventRecordRepository(
@@ -532,6 +545,13 @@ class EventRecordRepository(
                         else_=0,
                     )
                 ).label("efficiency_duration_sum"),
+                _weighted_sleep_average(SleepDetails.heart_rate_avg, is_main_sleep).label("stored_avg_heart_rate_bpm"),
+                _weighted_sleep_average(SleepDetails.avg_hrv_sdnn_ms, is_main_sleep).label("stored_avg_hrv_sdnn_ms"),
+                _weighted_sleep_average(SleepDetails.avg_hrv_rmssd_ms, is_main_sleep).label("stored_avg_hrv_rmssd_ms"),
+                _weighted_sleep_average(SleepDetails.avg_respiratory_rate, is_main_sleep).label(
+                    "stored_avg_respiratory_rate"
+                ),
+                _weighted_sleep_average(SleepDetails.avg_spo2_percent, is_main_sleep).label("stored_avg_spo2_percent"),
                 # Nap aggregations
                 func.sum(
                     cast(SleepDetails.is_nap == True, Integer)  # noqa: E712
@@ -573,6 +593,11 @@ class EventRecordRepository(
             subquery.c.awake_minutes,
             subquery.c.efficiency_weighted_sum,
             subquery.c.efficiency_duration_sum,
+            subquery.c.stored_avg_heart_rate_bpm,
+            subquery.c.stored_avg_hrv_sdnn_ms,
+            subquery.c.stored_avg_hrv_rmssd_ms,
+            subquery.c.stored_avg_respiratory_rate,
+            subquery.c.stored_avg_spo2_percent,
             subquery.c.nap_count,
             subquery.c.nap_duration,
         )
@@ -622,6 +647,21 @@ class EventRecordRepository(
                     "rem_minutes": int(row.rem_minutes) if row.rem_minutes is not None else None,
                     "awake_minutes": int(row.awake_minutes) if row.awake_minutes is not None else None,
                     "efficiency_percent": efficiency_percent,
+                    "stored_avg_heart_rate_bpm": float(row.stored_avg_heart_rate_bpm)
+                    if row.stored_avg_heart_rate_bpm is not None
+                    else None,
+                    "stored_avg_hrv_sdnn_ms": float(row.stored_avg_hrv_sdnn_ms)
+                    if row.stored_avg_hrv_sdnn_ms is not None
+                    else None,
+                    "stored_avg_hrv_rmssd_ms": float(row.stored_avg_hrv_rmssd_ms)
+                    if row.stored_avg_hrv_rmssd_ms is not None
+                    else None,
+                    "stored_avg_respiratory_rate": float(row.stored_avg_respiratory_rate)
+                    if row.stored_avg_respiratory_rate is not None
+                    else None,
+                    "stored_avg_spo2_percent": float(row.stored_avg_spo2_percent)
+                    if row.stored_avg_spo2_percent is not None
+                    else None,
                     # Nap tracking
                     "nap_count": int(row.nap_count) if row.nap_count is not None else None,
                     "nap_duration_minutes": int(row.nap_duration) // 60 if row.nap_duration is not None else None,

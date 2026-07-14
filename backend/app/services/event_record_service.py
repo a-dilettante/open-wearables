@@ -322,6 +322,28 @@ class EventRecordService(
             if eff_denominator > 0:
                 merged_efficiency = Decimal(str(round(eff_numerator / eff_denominator, 2)))
 
+            adjacent_duration = adjacent.duration_seconds or 0
+            new_duration = record.duration_seconds or 0
+
+            def _weighted_sleep_metric(attribute: str) -> Decimal | None:
+                adjacent_value = getattr(adj_detail, attribute, None) if adj_detail else None
+                new_value = getattr(detail, attribute, None)
+                if adjacent_value is None:
+                    return Decimal(str(new_value)) if new_value is not None else None
+                if new_value is None:
+                    return Decimal(str(adjacent_value))
+                total_duration = adjacent_duration + new_duration
+                if total_duration <= 0:
+                    return Decimal(str(new_value))
+                return (
+                    Decimal(str(adjacent_value)) * adjacent_duration + Decimal(str(new_value)) * new_duration
+                ) / total_duration
+
+            adjacent_hr_min = getattr(adj_detail, "heart_rate_min", None) if adj_detail else None
+            adjacent_hr_max = getattr(adj_detail, "heart_rate_max", None) if adj_detail else None
+            hr_min_values = [value for value in (adjacent_hr_min, detail.heart_rate_min) if value is not None]
+            hr_max_values = [value for value in (adjacent_hr_max, detail.heart_rate_max) if value is not None]
+
             # Merge sleep_stages: convert DB dicts back to SleepStage, concatenate, sort
             adj_stages_raw = (adj_detail.sleep_stages if adj_detail else None) or []
             adj_stages = [SleepStage.model_validate(s) for s in adj_stages_raw]
@@ -399,6 +421,13 @@ class EventRecordService(
                 "sleep_efficiency_score": merged_efficiency,
                 "is_nap": bool(adj_detail.is_nap if adj_detail else False) and bool(detail.is_nap or False),
                 "sleep_stages": merged_stages,
+                "heart_rate_min": min(hr_min_values) if hr_min_values else None,
+                "heart_rate_max": max(hr_max_values) if hr_max_values else None,
+                "heart_rate_avg": _weighted_sleep_metric("heart_rate_avg"),
+                "avg_hrv_sdnn_ms": _weighted_sleep_metric("avg_hrv_sdnn_ms"),
+                "avg_hrv_rmssd_ms": _weighted_sleep_metric("avg_hrv_rmssd_ms"),
+                "avg_respiratory_rate": _weighted_sleep_metric("avg_respiratory_rate"),
+                "avg_spo2_percent": _weighted_sleep_metric("avg_spo2_percent"),
             }
 
             # When the merged window is identical to the existing record's window

@@ -1,7 +1,7 @@
 from sqlalchemy import Index
 from sqlalchemy.orm import Mapped
 
-from app.mappings import FKEventRecordDetail, json_binary, numeric_5_2
+from app.mappings import FKEventRecordDetail, json_binary, numeric_5_2, numeric_10_3
 
 from .event_record_detail import EventRecordDetail
 
@@ -31,6 +31,16 @@ class SleepDetails(EventRecordDetail):
     sleep_rem_minutes: Mapped[int | None]
     sleep_light_minutes: Mapped[int | None]
     sleep_awake_minutes: Mapped[int | None]
+
+    # Provider-supplied aggregates for the sleep session.  These are kept on
+    # the sleep record instead of being converted into synthetic point samples.
+    heart_rate_min: Mapped[int | None]
+    heart_rate_max: Mapped[int | None]
+    heart_rate_avg: Mapped[numeric_5_2 | None]
+    avg_hrv_sdnn_ms: Mapped[numeric_10_3 | None]
+    avg_hrv_rmssd_ms: Mapped[numeric_10_3 | None]
+    avg_respiratory_rate: Mapped[numeric_5_2 | None]
+    avg_spo2_percent: Mapped[numeric_5_2 | None]
 
     is_nap: Mapped[bool | None]
     sleep_stages: Mapped[json_binary | None]

@@ -633,7 +633,9 @@ To page through results, pass `cursor=<next_cursor>` until `has_more` is `false`
       "avg_spo2_percent": 96.0
     }
     ```
-    `duration_minutes` / `time_in_bed_minutes` exclude naps. Units are minutes, not seconds.
+    `duration_minutes` / `time_in_bed_minutes` exclude naps. Units are minutes, not seconds. Sleep physiology
+    prefers granular samples recorded inside the sleep window and falls back to a provider's full-session
+    aggregate when samples are unavailable. Full-session aggregates are not exposed as synthetic timeseries points.
   </Tab>
   <Tab title="RecoverySummary">
     ```json

@@ -278,6 +278,13 @@ class Garmin247Data(Base247DataTemplate):
             key: ScoreComponent(qualifier=value.get("qualifierKey")) for key, value in sleep_scores.items()
         }
 
+        # Garmin's sleep HRV object uses the same nightly RMSSD aggregate as
+        # the dedicated HRV feed.  Do not fall back to baseline/weekly values:
+        # those are not measurements for this sleep session.
+        sleep_hrv = raw_sleep.get("sleepHRV")
+        hrv_summary = sleep_hrv.get("hrvSummary", sleep_hrv) if isinstance(sleep_hrv, dict) else None
+        avg_hrv_rmssd_ms = hrv_summary.get("lastNightAvg") if isinstance(hrv_summary, dict) else None
+
         normalized = {
             "id": uuid4(),
             "user_id": user_id,
@@ -295,8 +302,12 @@ class Garmin247Data(Base247DataTemplate):
             "stage_timestamps": sleep_stages,
             "avg_heart_rate_bpm": raw_sleep.get("averageHeartRate"),
             "min_heart_rate_bpm": raw_sleep.get("lowestHeartRate"),
+            "max_heart_rate_bpm": raw_sleep.get("highestHeartRate"),
+            "avg_hrv_rmssd_ms": avg_hrv_rmssd_ms,
             "avg_respiration": raw_sleep.get("respirationAvg"),
-            "avg_spo2_percent": raw_sleep.get("avgOxygenSaturation"),
+            "avg_spo2_percent": raw_sleep.get("avgOxygenSaturation")
+            if raw_sleep.get("avgOxygenSaturation") is not None
+            else raw_sleep.get("avgOxygenSaturationPercentage"),
             "sleep_score": sleep_score,
             "sleep_qualifier": sleep_qualifier,
             "sleep_score_components": sleep_score_components,
@@ -364,9 +375,13 @@ class Garmin247Data(Base247DataTemplate):
             sleep_awake_minutes=stages.get("awake_seconds", 0) // 60,
             is_nap=False,
             heart_rate_avg=Decimal(str(normalized_sleep["avg_heart_rate_bpm"]))
-            if normalized_sleep.get("avg_heart_rate_bpm")
+            if normalized_sleep.get("avg_heart_rate_bpm") is not None
             else None,
             heart_rate_min=normalized_sleep.get("min_heart_rate_bpm"),
+            heart_rate_max=normalized_sleep.get("max_heart_rate_bpm"),
+            avg_hrv_rmssd_ms=normalized_sleep.get("avg_hrv_rmssd_ms"),
+            avg_respiratory_rate=normalized_sleep.get("avg_respiration"),
+            avg_spo2_percent=normalized_sleep.get("avg_spo2_percent"),
             sleep_stages=normalized_sleep.get("stage_timestamps"),
         )
 

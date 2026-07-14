@@ -41,6 +41,13 @@ class EventRecordDetailBase(BaseModel):
     sleep_awake_minutes: int | None = None
     is_nap: bool | None = None
 
+    # Provider-supplied sleep physiology aggregates.  These stay distinct
+    # from time-series samples because they describe the full sleep window.
+    avg_hrv_sdnn_ms: Decimal | None = None
+    avg_hrv_rmssd_ms: Decimal | None = None
+    avg_respiratory_rate: Decimal | None = None
+    avg_spo2_percent: Decimal | None = None
+
     sleep_stages: list[SleepStage] | None = None
 
     segments: list[dict] | None = None

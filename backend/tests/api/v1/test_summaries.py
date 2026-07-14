@@ -131,6 +131,7 @@ class TestSleepSummaryEndpoint:
             sleep_rem_minutes=90,
             sleep_awake_minutes=30,
             sleep_efficiency_score=Decimal("85.0"),
+            heart_rate_avg=Decimal("90.0"),
         )
 
         # Create heart rate data points during sleep (ID 1 = heart_rate)
@@ -165,6 +166,44 @@ class TestSleepSummaryEndpoint:
         # Average of 55, 56, 57, 58, 59, 60, 61, 62 = 58.5, rounded to 58 or 59
         assert sleep_data["avg_heart_rate_bpm"] is not None
         assert 58 <= sleep_data["avg_heart_rate_bpm"] <= 59
+
+    def test_get_sleep_summary_falls_back_to_provider_aggregates(self, client: TestClient, db: Session) -> None:
+        """Stored full-session physiology is exposed when granular samples are absent."""
+        user = UserFactory()
+        mapping = DataSourceFactory(user=user, source="garmin")
+        sleep_start = datetime(2025, 12, 25, 22, 0, 0, tzinfo=timezone.utc)
+        sleep_end = datetime(2025, 12, 26, 6, 0, 0, tzinfo=timezone.utc)
+        event_record = EventRecordFactory(
+            mapping=mapping,
+            category="sleep",
+            start_datetime=sleep_start,
+            end_datetime=sleep_end,
+            duration_seconds=28800,
+        )
+        SleepDetailsFactory(
+            event_record=event_record,
+            sleep_total_duration_minutes=420,
+            heart_rate_avg=Decimal("61.6"),
+            avg_hrv_sdnn_ms=Decimal("47.25"),
+            avg_hrv_rmssd_ms=Decimal("43.75"),
+            avg_respiratory_rate=Decimal("14.4"),
+            avg_spo2_percent=Decimal("96.2"),
+        )
+
+        api_key = ApiKeyFactory()
+        response = client.get(
+            f"/api/v1/users/{user.id}/summaries/sleep",
+            headers=api_key_headers(api_key.id),
+            params={"start_date": "2025-12-25T00:00:00Z", "end_date": "2025-12-27T00:00:00Z"},
+        )
+
+        assert response.status_code == 200
+        sleep_data = response.json()["data"][0]
+        assert sleep_data["avg_heart_rate_bpm"] == 62
+        assert sleep_data["avg_hrv_sdnn_ms"] == 47.25
+        assert sleep_data["avg_hrv_rmssd_ms"] == 43.75
+        assert sleep_data["avg_respiratory_rate"] == 14.4
+        assert sleep_data["avg_spo2_percent"] == 96.2
 
     def test_get_sleep_summary_no_physiological_data(self, client: TestClient, db: Session) -> None:
         """Test sleep summary handles missing physiological data gracefully."""
