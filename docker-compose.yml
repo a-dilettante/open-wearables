@@ -2,6 +2,12 @@ services:
   db:
     image: postgres:18
     container_name: postgres__open-wearables
+    command:
+      - postgres
+      - -c
+      - max_connections=300
+      - -c
+      - shared_buffers=256MB
     environment:
       POSTGRES_DB: open-wearables
       POSTGRES_USER: open-wearables
@@ -36,7 +42,17 @@ services:
       db:
         condition: service_healthy
       redis:
-        condition: service_started
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:8000/openapi.json', timeout=2).status==200 else 1)"
+      interval: 5s
+      timeout: 3s
+      retries: 30
+      start_period: 60s
     develop:
       watch:
         - action: sync
@@ -69,9 +85,12 @@ services:
       - DB_HOST=db
       - REDIS_HOST=redis
     depends_on:
-      - redis
-      - db
-      - app
+      redis:
+        condition: service_healthy
+      db:
+        condition: service_healthy
+      app:
+        condition: service_healthy
     develop:
       watch:
         - action: sync+restart
@@ -80,6 +99,7 @@ services:
         - action: sync
           path: ./backend/scripts
           target: /root_project/scripts
+    restart: on-failure
 
   celery-beat:
     container_name: celery-beat__open-wearables
@@ -92,9 +112,12 @@ services:
       - DB_HOST=db
       - REDIS_HOST=redis
     depends_on:
-      - redis
-      - db
-      - app
+      redis:
+        condition: service_healthy
+      db:
+        condition: service_healthy
+      app:
+        condition: service_healthy
     develop:
       watch:
         - action: sync+restart
@@ -103,6 +126,7 @@ services:
         - action: sync
           path: ./backend/scripts
           target: /root_project/scripts
+    restart: on-failure
 
   flower:
     container_name: flower__open-wearables
@@ -117,9 +141,12 @@ services:
     ports:
       - "${FLOWER_PORT:-5555}:5555"
     depends_on:
-      - redis
-      - db
-      - app
+      redis:
+        condition: service_healthy
+      db:
+        condition: service_healthy
+      app:
+        condition: service_healthy
     develop:
       watch:
         - action: sync
@@ -127,6 +154,7 @@ services:
           target: /root_project
           ignore:
             - .venv/
+    restart: on-failure
 
   redis:
     container_name: redis__open-wearables
@@ -152,6 +180,13 @@ services:
       - "${REDIS_PORT:-6379}:6379"
     volumes:
       - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+    restart: on-failure
 
   svix-server:
     container_name: svix-server__open-wearables
@@ -168,17 +203,22 @@ services:
     env_file:
       - ./backend/config/.env
     environment:
-      SVIX_DB_DSN: "postgresql://${DB_USER:-open-wearables}:${DB_PASSWORD:-open-wearables}@${DB_HOST:-db}:${DB_PORT:-5432}/svix"
+      # Internal docker-network connection — must use container port 5432,
+      # not the host-remap DB_PORT (which is 5433 to avoid Circle's postgres collision).
+      SVIX_DB_DSN: "postgresql://${DB_USER:-open-wearables}:${DB_PASSWORD:-open-wearables}@${DB_HOST:-db}:5432/svix"
       SVIX_QUEUE_TYPE: "redis"
       SVIX_REDIS_DSN: "redis://redis:6379/1"
       SVIX_CACHE_TYPE: "redis"
+      # Local-dev only: allow delivery to private IP ranges (host.docker.internal).
+      # Production deployments should NOT enable this.
+      SVIX_WHITELIST_SUBNETS: "[0.0.0.0/0]"
     ports:
       - "${SVIX_PORT:-8071}:8071"
     depends_on:
       db:
         condition: service_healthy
       redis:
-        condition: service_started
+        condition: service_healthy
     healthcheck:
       test: ["CMD", "svix-server", "healthcheck", "http://localhost:8071"]
       interval: 5s
