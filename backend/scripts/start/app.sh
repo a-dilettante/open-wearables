@@ -21,6 +21,10 @@ uv run python scripts/init_device_priorities.py
 echo 'Seeding admin account...'
 uv run python scripts/init/seed_admin.py
 
+# Seed an SDK application when SDK_APPLICATION_ID/SDK_APPLICATION_SECRET are configured
+echo 'Seeding configured SDK application...'
+uv run python scripts/init/seed_sdk_application.py
+
 # Initialize series type definitions
 echo 'Initializing series type definitions...'
 uv run python scripts/init/seed_series_types.py

@@ -100,6 +100,27 @@ curl -X POST http://localhost:8000/api/v1/applications \
 Store `app_secret` securely in your backend. It's only returned once and cannot be retrieved again.
 </Warning>
 
+For a reproducible local environment, you can opt into application bootstrap by
+setting both credentials in your uncommitted `backend/config/.env`:
+
+```bash
+SDK_APPLICATION_ID=app_your_stable_local_id
+SDK_APPLICATION_SECRET=secret_your_secure_local_value
+SDK_APPLICATION_NAME="Local Mobile App"
+```
+
+Use the same ID and secret in the backend that exchanges SDK tokens. On startup,
+Open Wearables creates the application if it is missing and otherwise verifies
+the configured secret. It never silently rotates an existing secret: a mismatch
+stops startup with a safe error so you can correct the configuration or rotate
+the secret explicitly. If neither credential is configured, bootstrap is skipped;
+configuring only one is an error.
+
+<Warning>
+Never commit the plaintext secret or expose it to the mobile app. The integrating
+backend and this Open Wearables bootstrap should be its only consumers.
+</Warning>
+
 #### Step 2: Exchange Credentials for User Token
 
 When a user logs into your mobile app, your backend exchanges the app credentials for a user-scoped token:
@@ -1012,4 +1033,3 @@ async def main():
     View source code and contribute.
   </Card>
 </CardGroup>
-

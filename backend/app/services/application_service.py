@@ -58,6 +58,55 @@ class ApplicationService(AppService[ApplicationRepository, Application, Applicat
         self.logger.debug(f"Created application {application.app_id} for developer {developer_id}")
         return application, plain_secret
 
+    def ensure_seeded_application(
+        self,
+        db: DbSession,
+        developer_id: UUID,
+        *,
+        app_id: str,
+        app_secret: str,
+        name: str,
+    ) -> tuple[Application, bool]:
+        """Create or verify an application with explicitly configured credentials.
+
+        This is used by the opt-in local bootstrap script. Existing credentials
+        are never rotated implicitly: a secret mismatch fails and requires an
+        explicit rotation or a configuration correction.
+
+        Returns:
+            Tuple of (Application, created).
+
+        Raises:
+            ValueError: If ``app_id`` already exists with a different secret.
+        """
+        existing = self.crud.get_by_app_id(db, app_id)
+        if existing:
+            self._verify_seeded_secret(existing, app_secret)
+            return existing, False
+
+        creator = ApplicationCreateInternal(
+            name=name,
+            app_id=app_id,
+            app_secret_hash=get_password_hash(app_secret),
+            developer_id=developer_id,
+        )
+        application = self.create(db, creator)
+
+        # The repository resolves a concurrent duplicate insert to the existing
+        # row. Verify that row too so a race cannot silently accept a mismatch.
+        self._verify_seeded_secret(application, app_secret)
+        return application, application.id == creator.id
+
+    @staticmethod
+    def _verify_seeded_secret(application: Application, app_secret: str) -> None:
+        if verify_password(app_secret, application.app_secret_hash):
+            return
+
+        raise ValueError(
+            f"Configured secret does not match existing SDK application {application.app_id!r}; "
+            "rotate the application secret explicitly or update SDK_APPLICATION_SECRET."
+        )
+
     def validate_credentials(self, db: DbSession, app_id: str, app_secret: str) -> Application:
         """Validate app credentials and return application if valid.
 

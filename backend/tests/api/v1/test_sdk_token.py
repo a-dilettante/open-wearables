@@ -5,6 +5,7 @@ from sqlalchemy.orm import Session
 from starlette.testclient import TestClient
 
 from app.config import settings
+from app.services.application_service import application_service
 from tests.factories import ApplicationFactory, DeveloperFactory, UserFactory
 
 
@@ -30,6 +31,38 @@ class TestCreateUserToken:
         assert data["token_type"] == "bearer"
         assert data["expires_in"] == settings.access_token_expire_minutes * 60
         assert data["refresh_token"].startswith("rt-")
+
+    def test_seeded_application_credentials_issue_token(
+        self,
+        client: TestClient,
+        db: Session,
+        api_v1_prefix: str,
+    ) -> None:
+        """Credentials created by local bootstrap should support SDK token exchange."""
+        developer = DeveloperFactory()
+        application, _ = application_service.ensure_seeded_application(
+            db,
+            developer.id,
+            app_id="app_stable_local_id",
+            app_secret="secret_stable_local_value",
+            name="Local Mobile App",
+        )
+        user = UserFactory()
+
+        response = client.post(
+            f"{api_v1_prefix}/users/{user.id}/token",
+            json={"app_id": application.app_id, "app_secret": "secret_stable_local_value"},
+        )
+
+        assert response.status_code == 200
+        payload = jwt.decode(
+            response.json()["access_token"],
+            settings.secret_key,
+            algorithms=[settings.algorithm],
+            options={"verify_exp": False},
+        )
+        assert payload["sub"] == str(user.id)
+        assert payload["app_id"] == application.app_id
 
     def test_create_token_invalid_app_id(self, client: TestClient, db: Session, api_v1_prefix: str) -> None:
         """Non-existent app_id should return 401."""

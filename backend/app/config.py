@@ -88,6 +88,12 @@ class Settings(BaseSettings):
     admin_email: str = "admin@admin.com"
     admin_password: SecretStr = SecretStr("your-secure-password")
 
+    # SDK APPLICATION SEED
+    # Optional local bootstrap credentials. Configure the ID and secret together.
+    sdk_application_id: str | None = Field(default=None, min_length=1, max_length=64)
+    sdk_application_secret: SecretStr | None = None
+    sdk_application_name: str = Field(default="Seeded SDK Application", min_length=1, max_length=100)
+
     # Time to live for sleep state in Redis
     redis_sleep_ttl_seconds: int = 24 * 3600  # 24 hours
 
