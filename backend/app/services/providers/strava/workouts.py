@@ -136,6 +136,35 @@ class StravaWorkouts(BaseWorkoutsTemplate):
         # hard-coded value - update with base template changes
         return self._make_api_request(db, user_id, f"/api/v3/activities/{workout_id}")
 
+    def get_workout_streams_from_api(
+        self,
+        db: DbSession,
+        user_id: UUID,
+        workout_id: str,
+        **kwargs: Any,
+    ) -> list[dict[str, Any]]:
+        """Get native activity streams from Strava in its array response form."""
+        keys = kwargs.get("keys") or STREAM_KEYS_PARAM
+        if isinstance(keys, list):
+            keys = ",".join(str(key) for key in keys)
+
+        raw = self._make_api_request(
+            db,
+            user_id,
+            f"/api/v3/activities/{workout_id}/streams",
+            params={"keys": str(keys), "key_by_type": "false"},
+        )
+
+        if isinstance(raw, list):
+            return [stream for stream in raw if isinstance(stream, dict)]
+
+        # Normalise the keyed representation too, so callers always receive
+        # Strava's array contract even if the upstream ignores key_by_type.
+        if isinstance(raw, dict):
+            return [{"type": stream_type, **stream} for stream_type, stream in raw.items() if isinstance(stream, dict)]
+
+        return []
+
     def _extract_dates_from_iso(self, start_iso: str, elapsed_time: int) -> tuple[datetime, datetime]:
         """Extract start and end dates from ISO string and elapsed time."""
         start_date = datetime.fromisoformat(start_iso.replace("Z", "+00:00"))

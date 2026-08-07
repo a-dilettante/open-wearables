@@ -123,7 +123,18 @@ class TestTerminalSvixDispatch:
         user_id: str,
         mock_outgoing: dict[str, object],
     ) -> None:
-        sync_status_service.failed(user_id, "garmin", SyncSource.PULL, run_id="run_c", error="boom")
+        primary_user_id = uuid4()
+
+        event = sync_status_service.failed(
+            user_id,
+            "garmin",
+            SyncSource.PULL,
+            run_id="run_c",
+            error="boom",
+            primary_user_id=primary_user_id,
+        )
+
+        assert event.primary_user_id == primary_user_id
         mock_outgoing["failed"].assert_called_once()
 
     def test_progress_does_not_fire_outgoing_webhook(

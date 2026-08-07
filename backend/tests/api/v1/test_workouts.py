@@ -363,6 +363,7 @@ class TestWorkoutsEndpoints:
             mapping=mapping,
             category="workout",
             type_="running",
+            external_id="18998254736",
             duration_seconds=3600,
         )
         api_key = ApiKeyFactory()
@@ -387,6 +388,7 @@ class TestWorkoutsEndpoints:
 
         # Verify essential fields are present
         assert "id" in workout_data
+        assert workout_data["external_id"] == "18998254736"
         # category is not in the response model
         assert "type" in workout_data
         assert "start_time" in workout_data

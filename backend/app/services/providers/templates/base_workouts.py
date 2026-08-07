@@ -100,6 +100,10 @@ class BaseWorkoutsTemplate(ABC):
         """
         raise NotImplementedError(f"{self.__class__.__name__} does not support API-based workout detail fetching")
 
+    def get_workout_streams_from_api(self, db: DbSession, user_id: UUID, workout_id: str, **kwargs: Any) -> Any:
+        """Fetch native per-sample workout streams from a provider API."""
+        raise NotImplementedError(f"{self.__class__.__name__} does not support API-based workout stream fetching")
+
     def load_data(self, db: DbSession, user_id: UUID, **kwargs: Any) -> int:
         """Load data from provider API.
 

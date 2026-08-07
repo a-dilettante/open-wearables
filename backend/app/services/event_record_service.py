@@ -726,6 +726,7 @@ class EventRecordService(
 
             workout = Workout(
                 id=record.id,
+                external_id=record.external_id,
                 type=record.type or "unknown",
                 name=None,  # Not in EventRecord currently
                 start_time=record.start_datetime,
@@ -790,6 +791,7 @@ class EventRecordService(
 
         return WorkoutDetailed(
             id=record.id,
+            external_id=record.external_id,
             type=record.type or "unknown",
             name=None,
             start_time=record.start_datetime,

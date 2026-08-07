@@ -17,7 +17,6 @@ from app.schemas.model_crud.activities import (
     EventRecordDetailCreate,
     EventRecordDetailUpdate,
 )
-from app.utils.duplicates import handle_duplicates
 from app.utils.exceptions import handle_exceptions
 
 
@@ -40,16 +39,14 @@ class EventRecordDetailRepository(
         return model(**creation_data)
 
     @handle_exceptions
-    @handle_duplicates
     def create(
         self,
         db_session: DbSession,
         creator: EventRecordDetailCreate,
         detail_type: DetailType = "workout",
     ) -> EventRecordDetail:
-        """Create a detail record using the appropriate polymorphic model."""
-        detail = self._build_detail(creator, detail_type)
-        db_session.add(detail)
+        """Create a detail record idempotently using its concrete model."""
+        detail = self.create_and_flush(db_session, creator, detail_type)
         db_session.commit()
         db_session.refresh(detail)
         return detail
@@ -66,6 +63,9 @@ class EventRecordDetailRepository(
         the INSERT and leaves the outer transaction intact.
         """
         detail = self._build_detail(creator, detail_type)
+        if existing := self.get_by_record_id(db_session, creator.record_id, detail_type):
+            return existing
+
         nested = db_session.begin_nested()
         try:
             db_session.add(detail)

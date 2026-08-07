@@ -515,6 +515,7 @@ def sync_vendor_data(
                         run_id=run_id,
                         error=str(e),
                         message=f"Sync from {provider_name} failed",
+                        primary_user_id=primary_uuid,
                         metadata={"is_historical": is_historical},
                     )
                     log_and_capture_error(

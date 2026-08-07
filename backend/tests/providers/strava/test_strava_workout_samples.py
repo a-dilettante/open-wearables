@@ -9,7 +9,7 @@ from uuid import uuid4
 import pytest
 from sqlalchemy.orm import Session
 
-from app.models import EventRecord
+from app.models import EventRecord, WorkoutDetails
 from app.repositories.event_record_repository import EventRecordRepository
 from app.repositories.user_connection_repository import UserConnectionRepository
 from app.schemas.enums import SeriesType
@@ -17,6 +17,7 @@ from app.schemas.model_crud.activities import TimeSeriesSampleCreate
 from app.schemas.providers.strava import ActivityJSON as StravaActivityJSON
 from app.services.providers.strava.oauth import StravaOAuth
 from app.services.providers.strava.workouts import StravaWorkouts
+from tests.factories import UserFactory
 
 _START_DT = datetime(2024, 1, 15, 8, 0, 0, tzinfo=timezone.utc)
 _ZONE_OFFSET = "+01:00"
@@ -350,3 +351,30 @@ class TestIngestionWiring:
 
         mock_ts.bulk_create_samples.assert_not_called()
         assert count == 0
+
+
+class TestHistoricalRerun:
+    """Regression coverage for an idempotent Strava historical rerun."""
+
+    def test_load_data_twice_keeps_one_workout_and_one_detail(
+        self,
+        strava_workouts: StravaWorkouts,
+        db: Session,
+    ) -> None:
+        user = UserFactory()
+
+        with (
+            patch.object(strava_workouts, "get_workouts", return_value=[_SAMPLE_ACTIVITY]),
+            patch(
+                "app.services.providers.strava.workouts.settings",
+                ingest_workout_samples=False,
+            ),
+        ):
+            first_count = strava_workouts.load_data(db, user.id)
+            second_count = strava_workouts.load_data(db, user.id)
+
+        assert first_count == 1
+        assert second_count == 1
+        record = db.query(EventRecord).filter(EventRecord.external_id == str(_SAMPLE_ACTIVITY.id)).one()
+        assert db.query(EventRecord).filter(EventRecord.external_id == str(_SAMPLE_ACTIVITY.id)).count() == 1
+        assert db.query(WorkoutDetails).filter(WorkoutDetails.record_id == record.id).count() == 1

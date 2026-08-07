@@ -99,6 +99,23 @@ class TestEventRecordDetailRepository:
         assert result.heart_rate_avg is None
         assert result.steps_count is None
 
+    def test_create_duplicate_with_abstract_repository_returns_existing_concrete_detail(self, db: Session) -> None:
+        """A historical rerun returns the existing row without inspecting the abstract base model."""
+        event_record = EventRecordFactory(category="workout")
+        detail_data = EventRecordDetailCreate(
+            record_id=event_record.id,
+            heart_rate_avg=Decimal("145.5"),
+        )
+        repo = EventRecordDetailRepository(EventRecordDetail)
+
+        first = repo.create(db, detail_data, detail_type="workout")
+        second = repo.create(db, detail_data, detail_type="workout")
+
+        assert isinstance(first, WorkoutDetails)
+        assert isinstance(second, WorkoutDetails)
+        assert second.record_id == first.record_id
+        assert db.query(WorkoutDetails).filter(WorkoutDetails.record_id == event_record.id).count() == 1
+
     def test_create_with_invalid_detail_type(self, db: Session, detail_repo: EventRecordDetailRepository) -> None:
         """Test creating detail with invalid detail_type raises ValueError."""
         # Arrange
