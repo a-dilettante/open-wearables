@@ -9,6 +9,12 @@ from .device_type_priority import DeviceTypePriority
 from .event_record import EventRecord
 from .event_record_detail import DetailType, EventRecordDetail
 from .health_score import HealthScore
+from .historical_callback_item import HistoricalCallbackItem
+from .historical_callback_receipt import HistoricalCallbackReceipt
+from .historical_provider_request import HistoricalProviderRequest
+from .historical_sync_batch import HistoricalSyncBatch
+from .historical_sync_outbox import HistoricalSyncOutbox
+from .historical_sync_session import HistoricalSyncSession
 from .invitation import Invitation
 from .menstrual_cycle_details import MenstrualCycleDetails
 from .personal_record import PersonalRecord
@@ -73,6 +79,12 @@ __all__ = [
     "DataPointSeries",
     "SeriesTypeDefinition",
     "HealthScore",
+    "HistoricalCallbackItem",
+    "HistoricalCallbackReceipt",
+    "HistoricalProviderRequest",
+    "HistoricalSyncBatch",
+    "HistoricalSyncOutbox",
+    "HistoricalSyncSession",
     "DetailType",
     "DETAIL_MODELS",
 ]

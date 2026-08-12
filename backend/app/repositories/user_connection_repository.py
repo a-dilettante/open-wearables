@@ -368,6 +368,15 @@ class UserConnectionRepository(CrudRepository[UserConnection, UserConnectionCrea
         db_session.refresh(connection)
         return connection
 
+    def update_last_synced_at_and_flush(
+        self, db_session: DbSession, connection: UserConnection
+    ) -> UserConnection:
+        """Update sync time inside a caller-owned transaction."""
+        connection.last_synced_at = datetime.now(timezone.utc)
+        db_session.add(connection)
+        db_session.flush()
+        return connection
+
     def get_all_active_by_user(self, db_session: DbSession, user_id: UUID) -> list[UserConnection]:
         """Get all active connections for a specific user."""
         return (
@@ -396,6 +405,8 @@ class UserConnectionRepository(CrudRepository[UserConnection, UserConnectionCrea
         db_session: DbSession,
         user_id: UUID,
         provider: str,
+        *,
+        commit: bool = True,
     ) -> UserConnection:
         """Ensure an SDK-based connection exists for a user and provider.
 
@@ -409,8 +420,11 @@ class UserConnectionRepository(CrudRepository[UserConnection, UserConnectionCrea
                 existing.status = ConnectionStatus.ACTIVE
                 existing.updated_at = datetime.now(timezone.utc)
                 db_session.add(existing)
-                db_session.commit()
-                db_session.refresh(existing)
+                if commit:
+                    db_session.commit()
+                    db_session.refresh(existing)
+                else:
+                    db_session.flush()
             return existing
 
         # Create new SDK connection (no tokens needed)
@@ -426,6 +440,9 @@ class UserConnectionRepository(CrudRepository[UserConnection, UserConnectionCrea
             updated_at=datetime.now(timezone.utc),
         )
         db_session.add(connection)
-        db_session.commit()
-        db_session.refresh(connection)
+        if commit:
+            db_session.commit()
+            db_session.refresh(connection)
+        else:
+            db_session.flush()
         return connection

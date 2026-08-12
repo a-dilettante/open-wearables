@@ -12,6 +12,7 @@ from datetime import datetime, timedelta, timezone
 from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
 
+from app.schemas.enums import ProviderName
 from tests.factories import ApiKeyFactory, DataSourceFactory, EventRecordFactory, UserFactory
 from tests.utils import api_key_headers
 
@@ -352,7 +353,30 @@ class TestWorkoutsEndpoints:
         data = response.json()["data"]
         assert len(data) == 0
 
-    # test_get_workouts_filters_by_provider removed as provider filtering is not exposed in API
+    def test_get_workouts_filters_mixed_sources_by_provider(self, client: TestClient, db: Session) -> None:
+        user = UserFactory()
+        strava_source = DataSourceFactory(user=user, provider=ProviderName.STRAVA, source="strava")
+        apple_source = DataSourceFactory(user=user, provider=ProviderName.APPLE, source="apple_health_sdk")
+        strava_workout = EventRecordFactory(mapping=strava_source, category="workout", type_="running")
+        EventRecordFactory(mapping=apple_source, category="workout", type_="cycling")
+        headers = api_key_headers(ApiKeyFactory().id)
+        now = datetime.now(timezone.utc)
+
+        response = client.get(
+            f"/api/v1/users/{user.id}/events/workouts",
+            headers=headers,
+            params={
+                "start_date": (now - timedelta(days=30)).isoformat(),
+                "end_date": (now + timedelta(days=1)).isoformat(),
+                "provider": "strava",
+            },
+        )
+
+        assert response.status_code == 200
+        payload = response.json()
+        assert payload["pagination"]["total_count"] == 1
+        assert [workout["id"] for workout in payload["data"]] == [str(strava_workout.id)]
+        assert payload["data"][0]["source"]["provider"] == "strava"
 
     def test_get_workouts_response_structure(self, client: TestClient, db: Session) -> None:
         """Test that response contains all expected fields."""

@@ -301,6 +301,9 @@ class EventRecordRepository(
         if getattr(query_params, "source", None):
             filters.append(DataSource.source == query_params.source)
 
+        if query_params.provider:
+            filters.append(DataSource.provider == query_params.provider)
+
         if getattr(query_params, "data_source_id", None):
             filters.append(EventRecord.data_source_id == query_params.data_source_id)
 

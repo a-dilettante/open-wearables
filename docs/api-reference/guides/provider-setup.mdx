@@ -34,7 +34,7 @@ Because Garmin has no `rest_pull` capability, `live_sync_configurable` is `false
 To trigger a historical backfill (up to 30 days), call the dedicated endpoint:
 
 ```bash
-curl -X POST "http://localhost:8000/api/v1/providers/garmin/users/{user_id}/sync/historical" \
+curl -X POST "http://localhost:8000/api/v1/providers/garmin/users/{user_id}/sync/historical?request_id={stable_uuid}" \
   -H "X-Open-Wearables-API-Key: YOUR_API_KEY"
 ```
 

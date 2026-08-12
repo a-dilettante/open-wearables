@@ -14,6 +14,17 @@ Open Wearables publishes two production images to Docker Hub:
 
 The single backend image runs the API, worker, beat, and flower — the command is supplied by your orchestrator (`scripts/start/app.sh`, `worker.sh`, `beat.sh`, `flower.sh`), exactly as in `docker-compose.yml`.
 
+### Celery worker topology
+
+Run separate worker processes for provider pulls and outgoing webhook delivery so a webhook burst cannot delay historical sync:
+
+- `CELERY_QUEUES=provider_sync`, with a configurable concurrency (Compose defaults to `4`) and `CELERY_PREFETCH_MULTIPLIER=1`
+- `CELERY_QUEUES=outgoing_webhooks`, with Compose defaults of `CELERY_CONCURRENCY=4` and
+  `CELERY_PREFETCH_MULTIPLIER=1`; webhook task bodies are gzip-compressed before they are stored in the broker
+- `CELERY_QUEUES=default,sdk_sync,garmin_sync,webhook_sync` for the general worker
+
+The Compose files define this topology. Provider requests for the same user/provider are durably coalesced, while independent users and providers can run across the worker's concurrency slots or horizontally scaled workers. A worker started without `CELERY_QUEUES` consumes every declared queue, which is safe for single-worker deployments but does not provide workload isolation.
+
 ## Configuring the frontend API URL at runtime
 
 <Note>

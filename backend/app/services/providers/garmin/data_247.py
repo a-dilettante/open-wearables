@@ -3,13 +3,13 @@
 import logging
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
-from typing import Any
+from typing import Any, Sequence
 from uuid import UUID, uuid4
 
 from app.config import settings
 from app.constants.sleep import SleepStageType
 from app.database import DbSession
-from app.models import DataPointSeries, EventRecord, EventRecordDetail
+from app.models import DataPointSeries, DataSource, EventRecord, EventRecordDetail
 from app.repositories import (
     DataSourceRepository,
     EventRecordDetailRepository,
@@ -17,7 +17,7 @@ from app.repositories import (
     UserConnectionRepository,
 )
 from app.repositories.data_point_series_repository import DataPointSeriesRepository
-from app.schemas.enums import HealthScoreCategory, ProviderName, SeriesType, daily_total_flag
+from app.schemas.enums import HealthScoreCategory, ProviderName, SeriesType, daily_total_flag, get_series_type_id
 from app.schemas.model_crud.activities import (
     EventRecordCreate,
     EventRecordDetailCreate,
@@ -32,6 +32,12 @@ from app.services.fit_parser import parse_fit_file
 from app.services.health_score_service import health_score_service
 from app.services.providers.api_client import download_binary_content, make_authenticated_request
 from app.services.providers.garmin.coverage import ACTIVITY_SAMPLE_SERIES, DAILIES_SERIES, EPOCHS_SERIES
+from app.services.providers.materialization import (
+    BatchMaterializationResult,
+    IndexedProviderItem,
+    ItemMaterializationResult,
+    dropped_item,
+)
 from app.services.providers.templates.base_247_data import Base247DataTemplate
 from app.services.providers.templates.base_oauth import BaseOAuthTemplate
 from app.services.raw_payload_storage import store_fit_file
@@ -1812,7 +1818,7 @@ class Garmin247Data(Base247DataTemplate):
         segments: list[dict],
         hr_zones: dict | None = None,
         power_zones: dict | None = None,
-    ) -> None:
+    ) -> UUID | None:
         """Update workout_details fields derived from the FIT file.
 
         No-op if the event_record doesn't exist yet (activityFiles arrived before
@@ -1830,17 +1836,185 @@ class Garmin247Data(Base247DataTemplate):
                 user_id=str(user_id),
                 activity_id=activity_id,
             )
-            return
+            return None
         fields: dict = {"segments": segments}
         if hr_zones is not None:
             fields["hr_zones"] = hr_zones
         if power_zones is not None:
             fields["power_zones"] = power_zones
         self.event_record_detail_repo.update_workout_fields(db, record.id, fields)
+        return record.id
 
     # -------------------------------------------------------------------------
     # Batch Processing (for webhook handlers)
     # -------------------------------------------------------------------------
+
+    def _resolve_persisted_metric_ids(
+        self,
+        db: DbSession,
+        user_id: UUID,
+        samples: Sequence[TimeSeriesSampleCreate],
+    ) -> tuple[UUID, ...]:
+        """Resolve canonical IDs after an upsert, including pre-existing rows."""
+        resolved: list[UUID] = []
+        for sample in samples:
+            row_id = (
+                db.query(DataPointSeries.id)
+                .join(DataSource, DataPointSeries.data_source_id == DataSource.id)
+                .filter(
+                    DataSource.user_id == user_id,
+                    DataSource.provider == ProviderName.GARMIN,
+                    DataSource.source == sample.source,
+                    DataPointSeries.series_type_definition_id == get_series_type_id(sample.series_type),
+                    DataPointSeries.recorded_at == sample.recorded_at,
+                )
+                .scalar()
+            )
+            if row_id is None:
+                raise RuntimeError("Garmin metric upsert did not produce a resolvable canonical row")
+            if row_id not in resolved:
+                resolved.append(row_id)
+        return tuple(resolved)
+
+    @staticmethod
+    def _normalized_metric_values(samples: Sequence[TimeSeriesSampleCreate]) -> dict[str, Any]:
+        return {
+            "metrics": [
+                {
+                    "recorded_at": sample.recorded_at.isoformat(),
+                    "series_type": sample.series_type.value,
+                    "value": str(sample.value),
+                }
+                for sample in samples
+            ]
+        }
+
+    def _materialize_historical_metric_item(
+        self,
+        db: DbSession,
+        user_id: UUID,
+        summary_type: str,
+        item: IndexedProviderItem,
+    ) -> ItemMaterializationResult:
+        health_scores: list[HealthScoreCreate] = []
+        try:
+            if summary_type == "dailies":
+                normalized, health_scores = self.normalize_dailies(item.payload, user_id)
+                samples = self._build_dailies_samples(user_id, normalized)
+            elif summary_type == "hrv":
+                samples = self._build_hrv_samples(user_id, item.payload)
+            else:
+                return dropped_item(item, "unsupported_type", f"unsupported Garmin historical type: {summary_type}")
+        except (ArithmeticError, KeyError, OSError, TypeError, ValueError) as exc:
+            return dropped_item(item, "validation_error", str(exc) or type(exc).__name__)
+
+        if not samples:
+            return dropped_item(item, "validation_error", "provider item produced no canonical metric rows")
+
+        self.data_point_repo.bulk_create(db, samples)
+        if health_scores:
+            health_score_service.bulk_create(db, health_scores)
+        db.flush()
+        canonical_ids = self._resolve_persisted_metric_ids(db, user_id, samples)
+        return ItemMaterializationResult(
+            original_index=item.original_index,
+            item_key=item.item_key,
+            provider_item_id=item.provider_item_id,
+            disposition="canonicalized",
+            canonical_metric_ids=canonical_ids,
+            normalized_values=self._normalized_metric_values(samples),
+        )
+
+    def _materialize_historical_sleep_item(
+        self,
+        db: DbSession,
+        user_id: UUID,
+        item: IndexedProviderItem,
+    ) -> ItemMaterializationResult:
+        if not item.payload.get("startTimeInSeconds") or not item.payload.get("durationInSeconds"):
+            return dropped_item(item, "validation_error", "sleep requires a non-zero start time and duration")
+
+        try:
+            normalized, health_score = self.normalize_sleep(item.payload, user_id)
+            built_main = self._build_sleep_record(user_id, normalized)
+        except (ArithmeticError, KeyError, OSError, TypeError, ValueError) as exc:
+            return dropped_item(item, "validation_error", str(exc) or type(exc).__name__)
+        if built_main is None:
+            return dropped_item(item, "validation_error", "provider item produced no canonical sleep row")
+
+        records = [built_main]
+        try:
+            for raw_nap in normalized.get("naps", []):
+                if nap := self._build_nap_record(raw_nap, user_id, normalized.get("garmin_summary_id")):
+                    records.append(nap)
+        except (ArithmeticError, KeyError, OSError, TypeError, ValueError) as exc:
+            return dropped_item(item, "validation_error", str(exc) or type(exc).__name__)
+
+        canonical_ids: list[UUID] = []
+        for record, detail in records:
+            persisted = event_record_service.create_and_flush(db, record)
+            canonical_ids.append(persisted.id)
+            if persisted.id == record.id:
+                detail.record_id = persisted.id
+                event_record_service.create_detail_and_flush(db, detail, detail_type="sleep")
+
+        if health_score:
+            health_score_service.bulk_create(db, [health_score])
+        db.flush()
+        return ItemMaterializationResult(
+            original_index=item.original_index,
+            item_key=item.item_key,
+            provider_item_id=item.provider_item_id,
+            disposition="canonicalized",
+            canonical_sleep_ids=tuple(canonical_ids),
+            normalized_values={
+                "sleep": {
+                    "start_time": normalized["start_time"],
+                    "end_time": normalized["end_time"],
+                    "duration_seconds": normalized["duration_seconds"],
+                    "is_nap": normalized["is_nap"],
+                }
+            },
+        )
+
+    def process_historical_items(
+        self,
+        db: DbSession,
+        user_id: UUID,
+        summary_type: str,
+        items: Sequence[IndexedProviderItem],
+    ) -> BatchMaterializationResult:
+        """Materialize Garmin historical items without committing the caller's transaction.
+
+        Results retain the immutable provider array indexes. Deterministic input
+        failures become bounded drops; database and other infrastructure failures
+        propagate so the durable historical worker can retry the whole transaction.
+        """
+        results: list[ItemMaterializationResult] = []
+        seen_provider_ids: set[str] = set()
+        supported_types = {"dailies", "hrv", "sleeps"}
+
+        for item in items:
+            if summary_type not in supported_types:
+                results.append(
+                    dropped_item(item, "unsupported_type", f"unsupported Garmin historical type: {summary_type}")
+                )
+                continue
+            if item.provider_item_id is None:
+                results.append(dropped_item(item, "missing_identity", "provider item has no stable identity"))
+                continue
+            if item.provider_item_id in seen_provider_ids:
+                results.append(dropped_item(item, "duplicate", "duplicate provider identity in callback"))
+                continue
+            seen_provider_ids.add(item.provider_item_id)
+
+            if summary_type == "sleeps":
+                result = self._materialize_historical_sleep_item(db, user_id, item)
+            else:
+                result = self._materialize_historical_metric_item(db, user_id, summary_type, item)
+            results.append(result)
+
+        return BatchMaterializationResult(items=tuple(results))
 
     def process_items_batch(
         self,

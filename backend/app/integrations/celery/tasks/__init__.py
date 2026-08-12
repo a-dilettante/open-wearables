@@ -35,6 +35,11 @@ from .garmin.backfill_trigger import (
     trigger_backfill_for_type as trigger_garmin_backfill_for_type,
 )
 from .garmin.gc_task import gc_stuck_backfills
+from .garmin.historical_callback_task import (
+    drain_historical_callback_receipts,
+    process_historical_callback_receipt,
+)
+from .historical_sync_task import drain_historical_sync_batches, drain_historical_sync_outbox
 from .periodic_sync_task import sync_all_users
 from .process_aws_upload_task import process_aws_upload
 from .process_sdk_upload_task import process_sdk_upload
@@ -61,6 +66,10 @@ __all__ = [
     "set_garmin_cancel_flag",
     "is_garmin_backfill_cancelled",
     "gc_stuck_backfills",
+    "process_historical_callback_receipt",
+    "drain_historical_callback_receipts",
+    "drain_historical_sync_batches",
+    "drain_historical_sync_outbox",
     # Archival
     "run_daily_archival",
     # Sleep score calculation

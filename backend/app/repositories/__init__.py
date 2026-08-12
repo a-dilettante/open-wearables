@@ -6,6 +6,16 @@ from .developer_repository import DeveloperRepository
 from .event_record_detail_repository import EventRecordDetailRepository
 from .event_record_repository import EventRecordRepository
 from .health_score_repository import HealthScoreRepository
+from .historical_cloud_sync_repository import (
+    HistoricalCallbackItemRepository,
+    HistoricalCallbackReceiptRepository,
+    HistoricalProviderRequestRepository,
+)
+from .historical_sync_repository import (
+    HistoricalSyncBatchRepository,
+    HistoricalSyncOutboxRepository,
+    HistoricalSyncSessionRepository,
+)
 from .invitation_repository import InvitationRepository
 from .provider_priority_repository import ProviderPriorityRepository
 from .refresh_token_repository import RefreshTokenRepository, refresh_token_repository
@@ -30,4 +40,10 @@ __all__ = [
     "InvitationRepository",
     "CrudRepository",
     "HealthScoreRepository",
+    "HistoricalCallbackItemRepository",
+    "HistoricalCallbackReceiptRepository",
+    "HistoricalProviderRequestRepository",
+    "HistoricalSyncBatchRepository",
+    "HistoricalSyncOutboxRepository",
+    "HistoricalSyncSessionRepository",
 ]

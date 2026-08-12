@@ -110,9 +110,18 @@ def create_celery() -> Celery:
             "sdk_sync": {},
             "garmin_sync": {},
             "webhook_sync": {},
+            "provider_sync": {},
+            "outgoing_webhooks": {},
         },
         task_routes={
             "app.integrations.celery.tasks.process_sdk_upload_task.process_sdk_upload": {"queue": "sdk_sync"},
+            "app.integrations.celery.tasks.sync_vendor_data_task.sync_vendor_data": {"queue": "provider_sync"},
+            "app.integrations.celery.tasks.emit_webhook_event_task.emit_webhook_event": {"queue": "outgoing_webhooks"},
+            "app.integrations.celery.tasks.historical_sync_task.drain_historical_sync_batches": {"queue": "sdk_sync"},
+            "app.integrations.celery.tasks.historical_sync_task.drain_historical_sync_outbox": {"queue": "sdk_sync"},
+            "app.integrations.celery.tasks.garmin.historical_callback_task.drain_historical_callback_receipts": {
+                "queue": "garmin_sync"
+            },
         },
     )
 
@@ -143,6 +152,26 @@ def create_celery() -> Celery:
             "schedule": 180.0,  # Every 3 minutes
             "args": (),
             "kwargs": {},
+        },
+        "drain-durable-historical-sync": {
+            "task": "app.integrations.celery.tasks.historical_sync_task.drain_historical_sync_batches",
+            "schedule": 30.0,
+            "args": (),
+            "kwargs": {"limit": 10},
+        },
+        "deliver-durable-historical-sync-to-circle": {
+            "task": "app.integrations.celery.tasks.historical_sync_task.drain_historical_sync_outbox",
+            "schedule": 30.0,
+            "args": (),
+            "kwargs": {"limit": 10},
+        },
+        "drain-durable-garmin-historical-callbacks": {
+            "task": (
+                "app.integrations.celery.tasks.garmin.historical_callback_task.drain_historical_callback_receipts"
+            ),
+            "schedule": 30.0,
+            "args": (),
+            "kwargs": {"limit": 10},
         },
         "run-daily-archival": {
             "task": "app.integrations.celery.tasks.archival_task.run_daily_archival",

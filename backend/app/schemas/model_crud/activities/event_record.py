@@ -101,6 +101,7 @@ class EventRecordQueryParams(BaseModel):
     device_model: str | None = Field(None, description="Filter by device model")
     source_name: str | None = Field(None, description="Filter by source/app name")
     source: str | None = Field(None, description="Filter by data source")
+    provider: str | None = Field(None, description="Filter by normalized provider")
     data_source_id: UUID | None = Field(None, description="Filter by data source identifier")
 
     # Duration filtering

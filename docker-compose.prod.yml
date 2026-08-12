@@ -40,6 +40,44 @@ services:
         condition: service_started
     restart: unless-stopped
 
+  celery-provider-sync-worker:
+    container_name: celery-provider-sync-worker__open-wearables
+    image: open-wearables-platform:latest
+    pull_policy: never
+    command: scripts/start/worker.sh
+    env_file:
+      - ./backend/config/.env
+    environment:
+      - DB_HOST=db
+      - REDIS_HOST=redis
+      - CELERY_QUEUES=provider_sync
+      - CELERY_CONCURRENCY=4
+      - CELERY_PREFETCH_MULTIPLIER=1
+    depends_on:
+      - redis
+      - db
+      - app
+    restart: unless-stopped
+
+  celery-outgoing-webhook-worker:
+    container_name: celery-outgoing-webhook-worker__open-wearables
+    image: open-wearables-platform:latest
+    pull_policy: never
+    command: scripts/start/worker.sh
+    env_file:
+      - ./backend/config/.env
+    environment:
+      - DB_HOST=db
+      - REDIS_HOST=redis
+      - CELERY_QUEUES=outgoing_webhooks
+      - CELERY_CONCURRENCY=4
+      - CELERY_PREFETCH_MULTIPLIER=1
+    depends_on:
+      - redis
+      - db
+      - app
+    restart: unless-stopped
+
   celery-worker:
     container_name: celery-worker__open-wearables
     image: open-wearables-platform:latest
@@ -50,6 +88,7 @@ services:
     environment:
       - DB_HOST=db
       - REDIS_HOST=redis
+      - CELERY_QUEUES=default,sdk_sync,garmin_sync,webhook_sync
     depends_on:
       - redis
       - db

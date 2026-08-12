@@ -17,8 +17,11 @@ from app.integrations.redis_client import get_redis_client
 from app.models import User
 from app.repositories.user_connection_repository import UserConnectionRepository
 from app.repositories.user_repository import UserRepository
+from app.schemas.historical_cloud_sync import HistoricalProviderRequestState
+from app.services.historical_cloud_sync_service import historical_cloud_sync_service
 from app.services.providers.garmin.backfill_config import (
     ACTIVITY_API_TYPES,
+    BACKFILL_CHUNK_DAYS,
     BACKFILL_DATA_TYPES,
     DELAY_AFTER_RATE_LIMIT,
     DELAY_BETWEEN_TYPES,
@@ -32,11 +35,15 @@ from app.services.providers.garmin.backfill_state import (
     get_window_date_range_for_index,
     is_retry_phase,
     mark_type_failed,
-    mark_type_success,
     mark_type_triggered,
     set_type_trace_id,
 )
 from app.services.providers.garmin.handlers.backfill import GarminBackfillService
+from app.services.providers.garmin.historical_orchestration import (
+    fail_request,
+    load_request,
+    replace_rejected_range_with_retry,
+)
 from app.services.providers.garmin.oauth import GarminOAuth
 from app.utils.sentry_helpers import log_and_capture_error
 from app.utils.structured_logging import log_structured
@@ -45,14 +52,40 @@ logger = getLogger(__name__)
 
 
 @shared_task
-def trigger_backfill_for_type(user_id: str, data_type: str) -> dict[str, Any]:
-    """Trigger backfill for a specific data type."""
+def trigger_backfill_for_type(request_or_user_id: str, data_type: str | None = None) -> dict[str, Any]:
+    """Trigger a type from its durable request (legacy user/type calls still work)."""
     from app.integrations.celery.tasks.garmin.backfill_task import trigger_next_pending_type
     from app.integrations.celery.tasks.garmin.backfill_timeout import (
         _classify_chain_stop_error,
         _finalize_chain_stop,
         check_triggered_timeout,
     )
+
+    durable_request_id: UUID | None = None
+    if data_type is None:
+        try:
+            durable_request_id = UUID(request_or_user_id)
+        except ValueError as exc:
+            return {"error": f"Invalid request_id: {exc}"}
+        with SessionLocal() as db:
+            durable_request = load_request(db, durable_request_id)
+            if durable_request is None:
+                return {"error": "Historical provider request not found"}
+            if durable_request.state != HistoricalProviderRequestState.PENDING.value:
+                return {"status": "already_resolved", "current_status": durable_request.state}
+            user_id = str(durable_request.user_id)
+            data_type = durable_request.request_type
+            start_time = durable_request.requested_from
+            end_time = durable_request.requested_to
+            session = historical_cloud_sync_service.sessions.get(db, durable_request.session_id)
+            current_window = (
+                max(0, (session.requested_to - end_time).days // BACKFILL_CHUNK_DAYS)
+                if session is not None
+                else 0
+            )
+            durable_trace_id = session.request_id if session is not None else str(durable_request.id)
+    else:
+        user_id = request_or_user_id
 
     if data_type not in BACKFILL_DATA_TYPES:
         return {"error": f"Invalid data type: {data_type}"}
@@ -69,10 +102,12 @@ def trigger_backfill_for_type(user_id: str, data_type: str) -> dict[str, Any]:
         )
         return {"error": f"Invalid user_id: {e}"}
 
-    trace_id = get_trace_id(user_id)
+    trace_id = durable_trace_id if durable_request_id is not None else get_trace_id(user_id)
     type_trace_id = set_type_trace_id(user_id, data_type)
 
-    if is_retry_phase(user_id):
+    if durable_request_id is not None:
+        pass
+    elif is_retry_phase(user_id):
         retry_window_str = get_redis_client().get(_get_key(user_id, "retry_current_window"))
         if retry_window_str:
             start_time, end_time = get_window_date_range_for_index(user_id, int(retry_window_str))
@@ -100,12 +135,17 @@ def trigger_backfill_for_type(user_id: str, data_type: str) -> dict[str, Any]:
 
     with SessionLocal() as db:
         try:
+            durable_request = load_request(db, durable_request_id) if durable_request_id else None
+            if durable_request_id is not None and durable_request is None:
+                return {"error": "Historical provider request not found"}
             connection_repo = UserConnectionRepository()
             connection = connection_repo.get_by_user_and_provider(db, user_uuid, "garmin")
 
             if not connection:
                 error = "No Garmin connection"
                 mark_type_failed(user_id, data_type, error)
+                if durable_request is not None:
+                    fail_request(db, durable_request, "connection_missing")
                 return {"error": error}
 
             garmin_oauth = GarminOAuth(
@@ -122,6 +162,8 @@ def trigger_backfill_for_type(user_id: str, data_type: str) -> dict[str, Any]:
 
             mark_type_triggered(user_id, data_type)
 
+            if durable_request is not None:
+                historical_cloud_sync_service.mark_provider_attempted(db, durable_request.id)
             result = backfill_service.trigger_backfill(
                 db=db,
                 user_id=user_uuid,
@@ -138,7 +180,40 @@ def trigger_backfill_for_type(user_id: str, data_type: str) -> dict[str, Any]:
                 # Retry "min start time" errors with a shorter date range before giving up
                 if status_code == 400 and "min start time" in error.lower():
                     fallback_days = 14 if data_type in ACTIVITY_API_TYPES else 31
-                    start_time_fallback = end_time - timedelta(days=fallback_days)
+                    start_time_fallback = max(start_time, end_time - timedelta(days=fallback_days))
+                    if start_time_fallback == start_time:
+                        # The requested window is already as narrow as this fallback.
+                        # Do not issue a duplicate provider call with no new durable range.
+                        mark_type_failed(user_id, data_type, error)
+                        if durable_request is not None:
+                            fail_request(db, durable_request, "provider_range_rejected")
+                        chain_stop = _classify_chain_stop_error(status_code, error)
+                        if chain_stop:
+                            error_msg, log_msg = chain_stop
+                            log_structured(
+                                logger,
+                                "warning",
+                                log_msg,
+                                provider="garmin",
+                                trace_id=trace_id,
+                                type_trace_id=type_trace_id,
+                                data_type=data_type,
+                                user_id=user_id,
+                            )
+                            _finalize_chain_stop(user_id, current_window, error_msg)
+                            return {"status": "failed", "error": error_msg}
+                        trigger_next_pending_type.apply_async(args=[user_id], countdown=DELAY_BETWEEN_TYPES)
+                        return {"status": "failed", "error": error}
+
+                    if durable_request is not None:
+                        durable_request = replace_rejected_range_with_retry(
+                            db,
+                            request=durable_request,
+                            requested_from=start_time_fallback,
+                            requested_to=end_time,
+                            window_index=current_window,
+                        )
+                        historical_cloud_sync_service.mark_provider_attempted(db, durable_request.id)
                     log_structured(
                         logger,
                         "info",
@@ -165,11 +240,16 @@ def trigger_backfill_for_type(user_id: str, data_type: str) -> dict[str, Any]:
                     else:
                         # Retry succeeded — skip the failure handling below
                         if data_type in retry_result.get("duplicate", []):
-                            mark_type_success(user_id, data_type)
+                            if durable_request is not None:
+                                fail_request(db, durable_request, "provider_duplicate_conflict")
+                            mark_type_failed(user_id, data_type, "Garmin returned 409 duplicate")
                             trigger_next_pending_type.apply_async(args=[user_id], countdown=DELAY_BETWEEN_TYPES)
-                            return {"status": "duplicate_skipped", "data_type": data_type}
+                            return {"status": "failed", "data_type": data_type, "error": "provider_duplicate_conflict"}
+                        if durable_request is not None:
+                            historical_cloud_sync_service.mark_provider_accepted(db, durable_request.id)
                         check_triggered_timeout.apply_async(
-                            args=[user_id, data_type], countdown=TRIGGERED_TIMEOUT_SECONDS
+                            args=[str(durable_request.id)] if durable_request is not None else [user_id, data_type],
+                            countdown=TRIGGERED_TIMEOUT_SECONDS,
                         )
                         return {
                             "status": "triggered",
@@ -179,6 +259,8 @@ def trigger_backfill_for_type(user_id: str, data_type: str) -> dict[str, Any]:
                         }
 
                 mark_type_failed(user_id, data_type, error)
+                if durable_request is not None:
+                    fail_request(db, durable_request, f"provider_http_{status_code or 'error'}")
 
                 chain_stop = _classify_chain_stop_error(status_code, error)
                 if chain_stop:
@@ -224,16 +306,24 @@ def trigger_backfill_for_type(user_id: str, data_type: str) -> dict[str, Any]:
                     data_type=data_type,
                     user_id=user_id,
                 )
-                mark_type_success(user_id, data_type)
+                if durable_request is not None:
+                    fail_request(db, durable_request, "provider_duplicate_conflict")
+                mark_type_failed(user_id, data_type, "Garmin returned 409 duplicate")
                 trigger_next_pending_type.apply_async(args=[user_id], countdown=DELAY_BETWEEN_TYPES)
                 return {
-                    "status": "duplicate_skipped",
+                    "status": "failed",
                     "data_type": data_type,
+                    "error": "provider_duplicate_conflict",
                     "start_date": start_time.isoformat(),
                     "end_date": end_time.isoformat(),
                 }
 
-            check_triggered_timeout.apply_async(args=[user_id, data_type], countdown=TRIGGERED_TIMEOUT_SECONDS)
+            if durable_request is not None:
+                historical_cloud_sync_service.mark_provider_accepted(db, durable_request.id)
+            check_triggered_timeout.apply_async(
+                args=[str(durable_request.id)] if durable_request is not None else [user_id, data_type],
+                countdown=TRIGGERED_TIMEOUT_SECONDS,
+            )
 
             return {
                 "status": "triggered",
@@ -257,6 +347,8 @@ def trigger_backfill_for_type(user_id: str, data_type: str) -> dict[str, Any]:
                 user_id=user_id,
             )
             mark_type_failed(user_id, data_type, error)
+            if durable_request is not None:
+                fail_request(db, durable_request, f"provider_http_{e.status_code}")
 
             chain_stop = _classify_chain_stop_error(e.status_code, error)
             if chain_stop:
@@ -305,5 +397,7 @@ def trigger_backfill_for_type(user_id: str, data_type: str) -> dict[str, Any]:
                 },
             )
             mark_type_failed(user_id, data_type, error)
+            if durable_request is not None:
+                fail_request(db, durable_request, "provider_request_error")
             trigger_next_pending_type.apply_async(args=[user_id], countdown=DELAY_BETWEEN_TYPES)
             return {"error": error}

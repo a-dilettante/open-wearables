@@ -108,10 +108,9 @@ class Settings(BaseSettings):
     # picked up. Disabled by default. Set via a compact duration string: "2d", "20h",
     # "90m", "1d12h". Capped per provider by max_historical_days.
     pull_sync_lookback: timedelta | None = None
-    # Grace-period flag: auto-dispatch historical sync after OAuth connect (default: true).
-    # Pre-0.4.2 behaviour. Set to false once your integration calls /sync/historical explicitly.
-    # Will default to false in a future release.
-    historical_sync_on_connect: bool = True
+    # Optional standalone mode. Circle owns staged historical orchestration, so automatic
+    # provider backfill is disabled unless a deployment explicitly enables it.
+    historical_sync_on_connect: bool = False
 
     # Whether to ingest per-second workout samples (speed, cadence, power, GPS, etc.) into
     # data_point_series on workout webhook arrival. Significantly increases DB storage.
@@ -142,6 +141,9 @@ class Settings(BaseSettings):
 
     # API SETTINGS
     api_base_url: str = "http://localhost:8000"
+    circle_api_base_url: str | None = None
+    circle_internal_api_key: SecretStr | None = None
+    circle_historical_delivery_timeout_seconds: float = Field(default=15.0, gt=0, le=60)
 
     # SUUNTO OAUTH SETTINGS
     suunto_client_id: str | None = None

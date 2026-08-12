@@ -555,14 +555,14 @@ curl "http://localhost:8000/api/v1/users/176be8de-8452-4eb7-a7ea-147fec925d9d/co
 
 ---
 
-## Step 3: Historical Backfill (Automatic)
+## Step 3: Historical Backfill (Explicit)
 
-You do **not** need to explicitly trigger a sync after OAuth completes. On the first successful provider connection, Open Wearables automatically dispatches a historical backfill:
+After OAuth completes, explicitly dispatch the historical window your integration owns:
 
 - Up to **90 days** for pull-based providers (Polar, Suunto)
 - Up to **30 days** for Garmin (webhook-based backfill capped at 30 days from the user's consent date - further back is not retrievable)
 
-This behaviour is controlled by the `HISTORICAL_SYNC_ON_CONNECT` flag (default: `true`). It's a grace-period flag introduced in v0.4.3 - the default will flip to `false` in a future release and the flag will eventually be removed. Once you're ready to control historical backfill yourself, set `HISTORICAL_SYNC_ON_CONNECT=false` and call `POST /api/v1/providers/{provider}/users/{user_id}/sync/historical` explicitly. See [PR #897](https://github.com/the-momentum/open-wearables/pull/897) for background.
+`HISTORICAL_SYNC_ON_CONNECT` defaults to `false`. Standalone deployments may explicitly enable it to dispatch backfill during OAuth, but orchestrators such as Circle should leave it disabled and call `POST /api/v1/providers/{provider}/users/{user_id}/sync/historical?request_id={stable_uuid}` themselves. Reuse the same UUID when retrying the same request. See [PR #897](https://github.com/the-momentum/open-wearables/pull/897) for background.
 
 <Note>
 Ongoing sync after the initial backfill happens automatically - webhooks push updates for providers that support them, and pull-based providers are polled on a schedule. Your integration only needs to connect the user; fetching data (next step) is the read side.
@@ -881,10 +881,20 @@ class OpenWearablesClient:
             {"start_time": start_time, "end_time": end_time, "types": types, "resolution": resolution},
         )
 
-    async def get_workouts(self, user_id: str, start_date: str, end_date: str) -> list[dict]:
+    async def get_workouts(
+        self,
+        user_id: str,
+        start_date: str,
+        end_date: str,
+        provider: str | None = None,
+    ) -> list[dict]:
         return await self._paginated(
             f"/api/v1/users/{user_id}/events/workouts",
-            {"start_date": start_date, "end_date": end_date},
+            {
+                key: value
+                for key, value in {"start_date": start_date, "end_date": end_date, "provider": provider}.items()
+                if value is not None
+            },
         )
 
     async def get_health_scores(
@@ -993,7 +1003,7 @@ async def main():
   <Accordion title="Data endpoints return empty results right after OAuth">
     Historical backfill is dispatched asynchronously on connect and can take anywhere from seconds to several minutes depending on the provider and the amount of history. Poll `GET /api/v1/users/{user_id}/connections` - `last_synced_at` flips from `null` to a timestamp once the first sync finishes. For Garmin's async export, full history can take hours.
 
-    If `HISTORICAL_SYNC_ON_CONNECT=false` in your instance, no backfill runs automatically - call `POST /api/v1/providers/{provider}/users/{user_id}/sync/historical` yourself.
+    If `HISTORICAL_SYNC_ON_CONNECT=false` in your instance, no backfill runs automatically - call `POST /api/v1/providers/{provider}/users/{user_id}/sync/historical?request_id={stable_uuid}` yourself.
   </Accordion>
 
   <Accordion title="Timeseries endpoint returns empty data">

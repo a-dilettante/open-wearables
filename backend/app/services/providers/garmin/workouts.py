@@ -4,6 +4,8 @@ from decimal import Decimal
 from typing import Any, Iterable
 from uuid import UUID, uuid4
 
+from pydantic import ValidationError
+
 from app.constants.workout_types.garmin import get_unified_workout_type
 from app.database import DbSession
 from app.schemas.model_crud.activities import (
@@ -13,6 +15,12 @@ from app.schemas.model_crud.activities import (
 )
 from app.schemas.providers.garmin import ActivityJSON as GarminActivityJSON
 from app.services.event_record_service import event_record_service
+from app.services.providers.materialization import (
+    BatchMaterializationResult,
+    IndexedProviderItem,
+    ItemMaterializationResult,
+    dropped_item,
+)
 from app.services.providers.templates.base_workouts import BaseWorkoutsTemplate
 from app.utils.dates import offset_to_iso
 from app.utils.structured_logging import log_structured
@@ -274,25 +282,61 @@ class GarminWorkouts(BaseWorkoutsTemplate):
     def process_push_activities(
         self,
         db: DbSession,
-        activities: list[GarminActivityJSON],
         user_id: UUID,
-    ) -> list[UUID]:
-        """Process activities received from push notification and save to database.
+        items: list[IndexedProviderItem],
+    ) -> BatchMaterializationResult:
+        """Persist activities without committing and return per-input evidence.
 
         Args:
             db: Database session
-            activities: List of parsed activity data from push webhook
+            items: Raw activities with positions from the original callback array
             user_id: Internal user ID (already mapped from Garmin user ID)
 
         Returns:
-            List of created event record IDs
+            Canonical-or-dropped disposition for every original item
         """
-        created_ids: list[UUID] = []
+        results: list[ItemMaterializationResult] = []
+        details: list[EventRecordDetailCreate] = []
 
-        for record, detail in self._build_bundles(activities, user_id):
-            created_record = event_record_service.create(db, record)
-            detail_for_record = detail.model_copy(update={"record_id": created_record.id})
-            event_record_service.create_detail(db, detail_for_record)
-            created_ids.append(created_record.id)
+        for item in items:
+            try:
+                # Garmin activityDetails wraps the canonical workout summary in
+                # ``summary``. Keep the IndexedProviderItem itself unchanged so
+                # its callback index, key, and provider identity remain evidence
+                # for the original outer item.
+                nested_summary = item.payload.get("summary")
+                activity_payload = nested_summary if isinstance(nested_summary, dict) else item.payload
+                activity = GarminActivityJSON(**activity_payload)
+                record, detail = self._normalize_workout(activity, user_id)
+            except (ValidationError, ValueError, TypeError) as exc:
+                results.append(dropped_item(item, "validation_error", str(exc)))
+                continue
 
-        return created_ids
+            created_record = event_record_service.create_and_flush(db, record)
+            details.append(detail.model_copy(update={"record_id": created_record.id}))
+            results.append(
+                ItemMaterializationResult(
+                    original_index=item.original_index,
+                    item_key=item.item_key,
+                    provider_item_id=item.provider_item_id,
+                    disposition="canonicalized",
+                    canonical_workout_ids=(created_record.id,),
+                    normalized_values={
+                        "workout": {
+                            "id": str(created_record.id),
+                            "external_id": record.external_id,
+                            "type": record.type,
+                            "start_at": record.start_datetime,
+                            "end_at": record.end_datetime,
+                            "duration_seconds": record.duration_seconds,
+                        }
+                    },
+                )
+            )
+
+        if details:
+            # This upsert does not commit. Event webhooks are registered for the
+            # caller-owned transaction's after_commit hook.
+            event_record_service.bulk_create_details(db, details, detail_type="workout")
+
+        return BatchMaterializationResult(items=tuple(results))
