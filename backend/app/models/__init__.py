@@ -20,7 +20,14 @@ from .sleep_details import SleepDetails
 from .user import User
 from .user_connection import UserConnection
 from .user_invitation_code import UserInvitationCode
+from .workout_detail_generation import WorkoutDetailGeneration
+from .workout_detail_revision_outbox import WorkoutDetailRevisionOutbox
+from .workout_detail_upload import WorkoutDetailStagedChunk, WorkoutDetailUpload
 from .workout_details import WorkoutDetails
+from .workout_route import WorkoutRouteChunk, WorkoutRouteManifest, WorkoutRoutePart
+from .workout_source_identity import WorkoutSourceIdentity
+from .workout_stream import WorkoutStreamChunk, WorkoutStreamManifest
+from .workout_structure import WorkoutActivityEntry, WorkoutEventEntry
 
 # Single source of truth mapping detail_type -> concrete model, derived from the
 # EventRecordDetail subclasses defined above. Adding a new detail model (and
@@ -49,6 +56,19 @@ __all__ = [
     "MenstrualCycleDetails",
     "SleepDetails",
     "WorkoutDetails",
+    # iOS workout-owned detail (HealthKit routes, streams, events, activities)
+    "WorkoutSourceIdentity",
+    "WorkoutDetailGeneration",
+    "WorkoutStreamManifest",
+    "WorkoutStreamChunk",
+    "WorkoutRouteManifest",
+    "WorkoutRoutePart",
+    "WorkoutRouteChunk",
+    "WorkoutEventEntry",
+    "WorkoutActivityEntry",
+    "WorkoutDetailUpload",
+    "WorkoutDetailStagedChunk",
+    "WorkoutDetailRevisionOutbox",
     "PersonalRecord",
     "DataPointSeries",
     "SeriesTypeDefinition",
