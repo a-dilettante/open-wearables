@@ -27,6 +27,7 @@ which is what lets the routes hand out a meaningful ETag.
 
 import json
 from dataclasses import dataclass
+from logging import Logger, getLogger
 from typing import Any, cast
 from uuid import UUID
 
@@ -43,6 +44,7 @@ from app.models import (
 )
 from app.repositories.workout_detail_generation_repository import WorkoutDetailGenerationRepository
 from app.repositories.workout_source_identity_repository import WorkoutSourceIdentityRepository
+from app.schemas.enums import ProviderName
 from app.schemas.workout_owned_detail import (
     ActivitiesFamilyManifest,
     AvailabilityState,
@@ -76,6 +78,7 @@ from app.services.workout_owned_detail.downsampling import Gap, StreamSample, do
 from app.services.workout_owned_detail.hashing import activities_family_hash, events_family_hash
 from app.services.workout_owned_detail.polyline import RoutePoint, encode_polyline, simplify_parts
 from app.services.workout_owned_detail.transport import decompress_bounded
+from app.utils.structured_logging import log_structured
 
 # Apple's own guidance to apps *recording* routes is to discard locations worse
 # than 50 m horizontal accuracy. Points that bad are still stored - deleting a
@@ -129,9 +132,36 @@ def build_etag(resolved: ResolvedOwnedDetail, endpoint: str, params: str) -> str
 class OwnedDetailReadService:
     """Assembles the four read responses from one published generation."""
 
-    def __init__(self) -> None:
+    def __init__(self, log: Logger | None = None) -> None:
         self.generations = WorkoutDetailGenerationRepository()
         self.identities = WorkoutSourceIdentityRepository()
+        self.logger = log or getLogger(__name__)
+
+    # --- logging ---------------------------------------------------------
+
+    def _log_read(self, endpoint: str, resolved: ResolvedOwnedDetail, **fields: Any) -> None:
+        """One line per decoding read, carrying shape rather than content.
+
+        Only the two endpoints that decompress chunks log: ``detail`` and
+        ``structure`` read manifest rows and cost the same for every workout, so
+        a line for them would be noise.
+
+        The workout is named by its generation and root content hash, both of
+        which are already server-assigned. No event-record id, no user id, no
+        coordinates, no sample values - the counts describe how much was served,
+        never what it was.
+        """
+        log_structured(
+            self.logger,
+            "info",
+            "Workout detail read served",
+            provider=ProviderName.APPLE.value,
+            schema_version=resolved.generation.schema_version,
+            endpoint=endpoint,
+            generation_number=resolved.generation.generation_number,
+            root_content_hash=resolved.generation.root_content_hash,
+            **fields,
+        )
 
     # --- resolution ------------------------------------------------------
 
@@ -239,6 +269,20 @@ class OwnedDetailReadService:
             if manifest is not None:
                 served[metric] = self._served_stream(db_session, manifest, max_points)
 
+        self._log_read(
+            "streams",
+            resolved,
+            # Metric names are a fixed allowlist, so they are a family label
+            # rather than data. Which metrics a consumer asks for and how often
+            # the budget forces a downsample is the whole point of the line.
+            metrics=sorted(served),
+            metrics_absent=sorted(set(metrics) - set(served)),
+            points_stored=sum(stream.sample_count_full for stream in served.values()),
+            points_served=sum(len(stream.points.elapsed_us) for stream in served.values()),
+            max_points=max_points,
+            downsampled=sorted(metric for metric, stream in served.items() if stream.downsampled),
+        )
+
         return WorkoutStreamsResponse(
             event_record_id=resolved.event_record_id,
             generation_number=resolved.generation.generation_number,
@@ -332,6 +376,17 @@ class OwnedDetailReadService:
         full_count = sum(len(part) for part in parts)
         simplified = simplify_parts(parts, max_points) if parts else []
         encoded_points = [(point.lat, point.lng) for part in simplified for point in part]
+
+        self._log_read(
+            "route",
+            resolved,
+            availability=manifest.availability,
+            points_stored=full_count,
+            points_served=len(encoded_points),
+            max_points=max_points,
+            part_count=len(parts),
+            low_accuracy_points=quality.low_accuracy_point_count,
+        )
 
         return WorkoutRouteResponse(
             **base,

@@ -59,6 +59,7 @@ from app.services.workout_owned_detail import publication
 from app.services.workout_owned_detail.hashing import identity_hash_prefix, manifest_hash
 from app.services.workout_owned_detail.transport import ChunkTransportError, decode_and_verify
 from app.services.workout_owned_detail.validation import (
+    ValidatedUpload,
     ValidationFailure,
     authoritative_chunked_families,
     missing_chunks,
@@ -86,6 +87,38 @@ class SweepSummary:
     chunks_deleted: int
     compressed_bytes_deleted: int
     batch_full: bool
+
+
+@dataclass(frozen=True)
+class AcceptedTotals:
+    """How much data one publication took in, for logging and forecasting."""
+
+    points: int
+    chunks: int
+    uncompressed_bytes: int
+
+
+def _accepted_totals(validated: ValidatedUpload) -> AcceptedTotals:
+    """Sum the families a publication actually wrote.
+
+    Carried-forward families are excluded: they were counted when they were
+    first accepted, and counting them again on every later generation would
+    inflate the ingest rate with bytes no device sent.
+    """
+    families: list[Any] = [*validated.streams]
+    if validated.route is not None:
+        families.append(validated.route)
+
+    chunks = 0
+    for family in families:
+        parts = getattr(family, "parts", None)
+        chunks += sum(len(part.chunks) for part in parts) if parts is not None else len(family.chunks)
+
+    return AcceptedTotals(
+        points=sum(family.block.point_count for family in families),
+        chunks=chunks,
+        uncompressed_bytes=sum(family.block.uncompressed_bytes for family in families),
+    )
 
 
 def _as_upload_state(stored_state: str) -> UploadState:
@@ -239,10 +272,23 @@ class WorkoutOwnedDetailService:
                 self._log("warning", "Manifest conflict", upload_id, trace_id, reason="manifest_conflict")
                 raise UploadRejectedError(409, "This upload_id was already staged with different manifest content")
 
+            outstanding = self._outstanding(db_session, existing)
+            # An observed-but-not-new workout. Without this line a device stuck
+            # re-sending the same manifest is indistinguishable from one that
+            # never called at all.
+            self._log(
+                "info",
+                "Workout detail manifest replayed",
+                upload_id,
+                trace_id,
+                state=existing.state,
+                outcome="replay",
+                missing_chunks=len(outstanding),
+            )
             return UploadManifestResponse(
                 upload_id=upload_id,
                 state=_as_upload_state(existing.state),
-                missing_chunks=self._outstanding(db_session, existing),
+                missing_chunks=outstanding,
                 generation_number=self._generation_number(db_session, existing),
                 failure_reason=existing.failure_reason,
             )
@@ -274,14 +320,23 @@ class WorkoutOwnedDetailService:
         db_session.commit()
 
         expected = authoritative_chunked_families(manifest)
+        route = manifest.families.route
         self._log(
             "info",
             "Workout detail manifest staged",
             upload_id,
             trace_id,
+            outcome="observed",
             families=sorted(manifest.families.present_names()),
             omitted_families=sorted(manifest.omitted_families),
             expected_chunks=sum(expected.values()),
+            expected_points=sum(
+                block.point_count for block in (route, manifest.families.heart_rate) if block is not None
+            ),
+            # A collapse in route acceptance is the signal that the phone lost
+            # location authorization, and it shows up here first - the route
+            # never reaches publication to be counted there.
+            route_availability=route.availability if route is not None else None,
         )
 
         return UploadManifestResponse(
@@ -362,7 +417,29 @@ class WorkoutOwnedDetailService:
             # different bytes is a client bug that must not silently overwrite
             # data another request already validated.
             if existing.checksum == declared_checksum.lower() and existing.part_index == target.part_index:
+                # Retries are the leading indicator of a bad transport: they
+                # cost bandwidth and stage nothing, so they need their own
+                # counter rather than hiding inside the staged count.
+                self._log(
+                    "info",
+                    "Chunk replayed",
+                    upload_id,
+                    trace_id,
+                    family=target.wire_family,
+                    chunk_index=target.chunk_index,
+                    compressed_bytes=len(body),
+                    outcome="replay",
+                )
                 return ChunkAcceptedResponse(received=True, state=_as_upload_state(upload.state))
+            self._log(
+                "warning",
+                "Chunk conflict",
+                upload_id,
+                trace_id,
+                family=target.wire_family,
+                chunk_index=target.chunk_index,
+                reason="chunk_conflict",
+            )
             raise UploadRejectedError(409, "This chunk index was already staged with different content")
 
         try:
@@ -425,6 +502,18 @@ class WorkoutOwnedDetailService:
         if upload.state in (STATE_PUBLISHED, STATE_NOOP) or (
             upload.state == STATE_FAILED and not self._is_recoverable(upload)
         ):
+            # A device re-reading its receipt, or one that never noticed the
+            # first answer. Counting these separately keeps the published total
+            # equal to the number of generations actually written.
+            self._log(
+                "info",
+                "Workout detail completion replayed",
+                upload_id,
+                trace_id,
+                state=upload.state,
+                outcome="replay",
+                reason=upload.failure_reason,
+            )
             return UploadCompleteResponse(
                 state=_as_upload_state(upload.state),
                 generation_number=self._generation_number(db_session, upload),
@@ -501,15 +590,23 @@ class WorkoutOwnedDetailService:
 
         db_session.commit()
 
+        accepted = _accepted_totals(validated)
         self._log(
             "info",
             "Workout detail generation published",
             upload_id,
             trace_id,
             state=_as_upload_state(outcome.state),
+            outcome=outcome.state,
             generation_number=outcome.generation_number,
             replaced_families=outcome.replaced_families,
             carried_families=outcome.carried_families,
+            # Sizing evidence for the storage forecast, and the counterpart to
+            # the rejection reasons a failure logs. Totals only: a point count
+            # says how much arrived, never what it was.
+            points_accepted=accepted.points,
+            chunks_accepted=accepted.chunks,
+            uncompressed_bytes_accepted=accepted.uncompressed_bytes,
             identity=identity_hash_prefix(identity_value, LOG_ID_PREFIX_LENGTH),
         )
 
