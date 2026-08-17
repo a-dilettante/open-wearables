@@ -148,12 +148,23 @@ def committed_user(contention: Contention) -> Generator[User, None, None]:
     """A user that really exists on disk, removed again afterwards.
 
     Nothing this module writes is inside the rollback-per-test transaction, so
-    teardown is explicit. Deleting the user cascades through data sources,
-    workouts, generations and staging rows; the revision outbox detaches by
-    design (``ON DELETE SET NULL``) and so is cleared by hand.
+    teardown is explicit and has to cover everything, not just the obvious
+    tree. Three kinds of row survive a naive cleanup:
+
+    * the user's own data cascades from ``user``, which is the easy part;
+    * the revision outbox detaches by design (``ON DELETE SET NULL``) so it
+      outlives the cascade it announces, and has to be deleted by hand; and
+    * ``ensure_data_source`` upserts a **global** ``provider_priority`` row for
+      the provider. It belongs to no user, so nothing cascades it away, and
+      leaving it behind fails every later test that asserts an empty table.
+
+    That last one is why the teardown snapshots the priority ids first and
+    removes only rows this test introduced, rather than truncating a table it
+    does not own.
     """
     user = User(id=uuid4(), email=f"concurrency-{uuid4().hex}@example.test")
     with contention.session() as setup:
+        priorities_before = {row[0] for row in setup.execute(text("SELECT id FROM provider_priority")).all()}
         setup.add(user)
         setup.commit()
         user_id = user.id
@@ -176,6 +187,14 @@ def committed_user(contention: Contention) -> Generator[User, None, None]:
             {"user_id": user_id},
         )
         teardown.execute(text('DELETE FROM "user" WHERE id = :user_id'), {"user_id": user_id})
+
+        surviving = {row[0] for row in teardown.execute(text("SELECT id FROM provider_priority")).all()}
+        introduced = surviving - priorities_before
+        if introduced:
+            teardown.execute(
+                text("DELETE FROM provider_priority WHERE id = ANY(:ids)"),
+                {"ids": list(introduced)},
+            )
         teardown.commit()
 
 
