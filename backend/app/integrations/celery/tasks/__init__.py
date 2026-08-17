@@ -46,6 +46,7 @@ from .seed_data_task import generate_seed_data
 from .send_email_task import send_invitation_email_task
 from .sync_vendor_data_task import sync_vendor_data
 from .webhook_push_task import process_webhook_push
+from .workout_detail_sweep_task import sweep_expired_workout_detail_uploads
 
 __all__ = [
     # Garmin backfill (30-day webhook-based sync)
@@ -81,4 +82,6 @@ __all__ = [
     "renew_oura_webhooks",
     # Outgoing webhooks
     "emit_webhook_event",
+    # iOS workout-owned detail staging TTL
+    "sweep_expired_workout_detail_uploads",
 ]

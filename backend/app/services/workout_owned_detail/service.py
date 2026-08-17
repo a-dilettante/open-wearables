@@ -72,6 +72,21 @@ STATE_PUBLISHED = "published"
 STATE_NOOP = "noop"
 STATE_FAILED = "failed"
 
+# How many staging rows one sweep may retire. Bounded so a first run against a
+# long-neglected table cannot hold a single transaction open across everything;
+# the hourly schedule drains the rest.
+SWEEP_BATCH_LIMIT = 500
+
+
+@dataclass(frozen=True)
+class SweepSummary:
+    """What one TTL sweep retired. Counts only - never an id, never a payload."""
+
+    uploads_expired: int
+    chunks_deleted: int
+    compressed_bytes_deleted: int
+    batch_full: bool
+
 
 def _as_upload_state(stored_state: str) -> UploadState:
     """Narrow a stored state string to the typed contract value.
@@ -503,6 +518,65 @@ class WorkoutOwnedDetailService:
             generation_number=outcome.generation_number,
             failure_reason=None,
         )
+
+    # --- TTL sweep -------------------------------------------------------
+
+    def sweep_expired_uploads(
+        self,
+        db_session: DbSession,
+        now: datetime | None = None,
+        limit: int = SWEEP_BATCH_LIMIT,
+    ) -> SweepSummary:
+        """Expire staging rows past their TTL and delete their staged chunks.
+
+        Staged chunks are a second copy of precise location and physiological
+        points. Completion deletes them; nothing else did, so an upload that was
+        abandoned mid-transfer or that failed validation kept its payloads
+        forever. This is the only thing that reads ``expires_at``.
+
+        Every non-resolved state is swept, not only ``staging``. A ``failed``
+        row is terminal to the *device* - it should stop retrying - but its
+        chunks are just as sensitive and just as orphaned as an abandoned one's,
+        and ``failed`` with ``missing_chunks`` is explicitly resumable, so
+        leaving it alone would keep a resumable upload open indefinitely. Only
+        ``published`` and ``noop`` are exempt: they hold no chunks and their row
+        is the receipt a replaying device reads.
+
+        Runs in its own transaction and commits, because the caller is a beat
+        task rather than a request.
+        """
+        moment = now or datetime.now(timezone.utc)
+        trace_id = uuid4().hex
+
+        stale = self.uploads.stale_upload_ids(db_session, moment, limit)
+        if not stale:
+            return SweepSummary(uploads_expired=0, chunks_deleted=0, compressed_bytes_deleted=0, batch_full=False)
+
+        chunks, compressed_bytes = self.uploads.staged_chunk_totals(db_session, stale)
+        expired = self.uploads.expire(db_session, stale, moment)
+        db_session.commit()
+
+        summary = SweepSummary(
+            uploads_expired=expired,
+            chunks_deleted=chunks,
+            compressed_bytes_deleted=compressed_bytes,
+            # The next hourly run continues; saying so beats inferring a backlog
+            # from a count that happens to equal the limit.
+            batch_full=len(stale) == limit,
+        )
+        log_structured(
+            self.logger,
+            "info",
+            "Workout detail staging swept",
+            provider=ProviderName.APPLE.value,
+            schema_version=SCHEMA_VERSION,
+            trace_id=trace_id,
+            uploads_expired=summary.uploads_expired,
+            chunks_expired=summary.chunks_deleted,
+            compressed_bytes_expired=summary.compressed_bytes_deleted,
+            batch_full=summary.batch_full,
+        )
+        return summary
 
     def _fail(
         self,

@@ -10,6 +10,16 @@ Split by concern rather than by layer so each rule has one home:
 * ``service``     - the request-facing orchestration the routes call
 """
 
-from .service import UploadRejectedError, WorkoutOwnedDetailService, workout_owned_detail_service
+from .service import (
+    SweepSummary,
+    UploadRejectedError,
+    WorkoutOwnedDetailService,
+    workout_owned_detail_service,
+)
 
-__all__ = ["UploadRejectedError", "WorkoutOwnedDetailService", "workout_owned_detail_service"]
+__all__ = [
+    "SweepSummary",
+    "UploadRejectedError",
+    "WorkoutOwnedDetailService",
+    "workout_owned_detail_service",
+]

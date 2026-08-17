@@ -168,6 +168,15 @@ def create_celery() -> Celery:
             "args": (),
             "kwargs": {},
         },
+        "sweep-expired-workout-detail-uploads": {
+            "task": "app.integrations.celery.tasks.workout_detail_sweep_task.sweep_expired_workout_detail_uploads",
+            # Hourly at :20, off the top of the hour the other jobs share.
+            # Staged chunks hold precise location data past their TTL until this
+            # runs, so it is deliberately more frequent than daily archival.
+            "schedule": crontab(minute=20),
+            "args": (),
+            "kwargs": {},
+        },
     }
 
     return celery_app
