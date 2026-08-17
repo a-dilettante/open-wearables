@@ -1,9 +1,9 @@
-"""Versioned wire contract for iOS workout-owned detail uploads (schema_version 1).
+"""Versioned wire contract for iOS workout-owned detail (schema_version 1).
 
-The native SDK and this package implement the same contract. Anything renamed
-here without a version bump breaks a device already in the field, so the module
-boundary is deliberate: constants, manifest, chunk payloads and responses are
-one unit and are versioned together.
+Two directions, one contract. ``manifest``/``chunks``/``responses`` describe what
+the native SDK uploads; ``read_responses``/``source_detail`` describe what Circle
+reads back from the published generation. They are versioned together because a
+field renamed on either side breaks a counterpart already in the field.
 """
 
 from .chunks import ChunkPayload, RouteChunkPayload, StreamChunkPayload
@@ -60,6 +60,37 @@ from .manifest import (
     UploadManifest,
     WorkoutDetailTombstone,
 )
+from .read_responses import (
+    DOWNSAMPLE_VERSION,
+    POLYLINE_ENCODING,
+    ROUTE_MAX_POINTS_CAP,
+    ROUTE_MAX_POINTS_DEFAULT,
+    ROUTE_MAX_POINTS_MIN,
+    SIMPLIFY_VERSION,
+    STREAM_MAX_POINTS_CAP,
+    STREAM_MAX_POINTS_DEFAULT,
+    STREAM_MAX_POINTS_MIN,
+    STREAM_METRIC_ALLOWLIST,
+    ActivitiesFamilyManifest,
+    EventsFamilyManifest,
+    OwnedDetailFamilies,
+    OwnedDetailIdentity,
+    RouteFamilyManifest,
+    RoutePartSummary,
+    RouteQuality,
+    ServedActivities,
+    ServedActivityEntry,
+    ServedEventEntry,
+    ServedEvents,
+    ServedPolyline,
+    ServedStream,
+    StreamFamilyManifest,
+    StreamPoints,
+    WorkoutOwnedDetailResponse,
+    WorkoutRouteResponse,
+    WorkoutStreamsResponse,
+    WorkoutStructureResponse,
+)
 from .responses import (
     ChunkAcceptedResponse,
     MissingChunk,
@@ -68,14 +99,17 @@ from .responses import (
     UploadManifestResponse,
     UploadStateResponse,
 )
+from .source_detail import INDOOR_WORKOUT_TYPES, WorkoutSourceDetail, derive_indoor
 
 __all__ = [
     "AUTHORITATIVE_AVAILABILITY",
     "BOUNDARY_TOLERANCE",
     "BOUNDARY_TOLERANCE_US",
     "CHUNKED_FAMILY_NAMES",
+    "DOWNSAMPLE_VERSION",
     "FAMILY_NAMES",
     "HEX_64",
+    "INDOOR_WORKOUT_TYPES",
     "LOG_ID_PREFIX_LENGTH",
     "MAX_ACTIVITY_ENTRIES",
     "MAX_CHUNKS_PER_FAMILY",
@@ -88,15 +122,25 @@ __all__ = [
     "MAX_METADATA_DEPTH",
     "MAX_ROUTE_PARTS",
     "MAX_UNCOMPRESSED_CHUNK_BYTES",
+    "POLYLINE_ENCODING",
+    "ROUTE_MAX_POINTS_CAP",
+    "ROUTE_MAX_POINTS_DEFAULT",
+    "ROUTE_MAX_POINTS_MIN",
     "SCHEMA_VERSION",
+    "SIMPLIFY_VERSION",
     "STORAGE_FAMILY_ROUTE",
     "STORAGE_FAMILY_STREAM",
     "STREAM_FAMILIES",
+    "STREAM_MAX_POINTS_CAP",
+    "STREAM_MAX_POINTS_DEFAULT",
+    "STREAM_MAX_POINTS_MIN",
+    "STREAM_METRIC_ALLOWLIST",
     "TERMINAL_UPLOAD_STATES",
     "UPLOAD_ID_PATTERN",
     "UPLOAD_STATES",
     "UPLOAD_STAGING_TTL",
     "ActivitiesFamilyBlock",
+    "ActivitiesFamilyManifest",
     "ActivityEntry",
     "AvailabilityState",
     "ChunkAcceptedResponse",
@@ -105,20 +149,34 @@ __all__ = [
     "ChunkedFamilyName",
     "EventEntry",
     "EventsFamilyBlock",
+    "EventsFamilyManifest",
     "FailureReason",
     "FamilyBlocks",
     "FamilyName",
     "IdentityEnvelope",
     "MissingChunk",
+    "OwnedDetailFamilies",
+    "OwnedDetailIdentity",
     "OwnedDetailModel",
     "RouteBounds",
     "RouteChunkPayload",
     "RouteFamilyBlock",
+    "RouteFamilyManifest",
     "RoutePartDescriptor",
+    "RoutePartSummary",
+    "RouteQuality",
+    "ServedActivities",
+    "ServedActivityEntry",
+    "ServedEventEntry",
+    "ServedEvents",
+    "ServedPolyline",
+    "ServedStream",
     "StreamChunkPayload",
     "StreamCoverage",
     "StreamFamilyBlock",
+    "StreamFamilyManifest",
     "StreamGap",
+    "StreamPoints",
     "TombstoneIdentity",
     "TombstoneResponse",
     "UploadCompleteResponse",
@@ -128,4 +186,10 @@ __all__ = [
     "UploadStateResponse",
     "WorkoutDetailTombstone",
     "WorkoutEventType",
+    "WorkoutOwnedDetailResponse",
+    "WorkoutRouteResponse",
+    "WorkoutSourceDetail",
+    "WorkoutStreamsResponse",
+    "WorkoutStructureResponse",
+    "derive_indoor",
 ]

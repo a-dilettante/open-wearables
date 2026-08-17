@@ -1,0 +1,242 @@
+---
+title: "Workout-Owned Detail (Apple Health)"
+sidebarTitle: "Workout-Owned Detail"
+description: "Read stored Apple Health workout detail — GPS route, heart-rate streams, recorder laps and multisport activities — from the atomically published generation owned by an Open Wearables workout."
+keywords: ["workout detail", "apple health", "healthkit route", "heart rate stream", "workout laps", "polyline", "open wearables"]
+"og:title": "Workout-Owned Detail (Apple Health) | Open Wearables"
+"og:description": "Read stored HealthKit route, heart-rate, event and activity detail for a workout."
+"og:url": "https://docs.openwearables.io/api-reference/guides/workout-owned-detail"
+"og:type": "article"
+"twitter:title": "Workout-Owned Detail (Apple Health) | Open Wearables"
+"twitter:description": "Stored HealthKit route, streams, laps and activities for one workout."
+"twitter:card": "summary_large_image"
+---
+
+## Overview
+
+Apple Health is device-local and push-only. Unlike Strava, Garmin, Polar or Suunto, it exposes no
+cloud API a server can call, so HealthKit detail is captured on the iPhone, uploaded by the Open
+Wearables iOS SDK, and stored against the owning workout. These endpoints read that stored data.
+They never contact Apple.
+
+Four endpoints serve one workout, identified by its Open Wearables `event_record_id`:
+
+- **`GET /api/v1/users/{user_id}/events/workouts/{event_record_id}/detail`** — what exists:
+  per-family availability, counts, coverage, gaps, content hashes, provenance and the workout
+  aggregates. No points.
+- **`GET .../streams`** — quantity streams (currently `heart_rate`), bounded to a display budget.
+- **`GET .../route`** — the GPS route as one encoded polyline, with bounds, parts, gaps and quality.
+- **`GET .../structure`** — recorder events (laps, segments, pauses, markers) and workout activities.
+
+All four take the same `X-Open-Wearables-API-Key` authentication as the rest of the public API.
+
+```bash
+curl -H "X-Open-Wearables-API-Key: YOUR_API_KEY" \
+  "https://api.openwearables.io/api/v1/users/USER_ID/events/workouts/EVENT_RECORD_ID/detail"
+```
+
+<Note>
+This surface is behind a rollout flag. While it is disabled every path returns `404` with
+`{"detail": "no_owned_detail"}`, which is the same body an unknown workout returns. Treat `404` as
+"this workout has no owned detail" and fall back to your existing rendering.
+</Note>
+
+## The read model
+
+Every read serves exactly one **published generation**. A generation is an immutable snapshot of the
+workout's detail; publication is a single atomic flip, so you never observe half a route or a
+partially uploaded stream. When the phone later finds a route that arrived late, or a corrected
+sample set, it publishes a *new* generation — the previous one stays authoritative until the new one
+commits.
+
+Two fields identify what you are looking at, and both appear on all four responses:
+
+| Field | Meaning |
+| ----- | ------- |
+| `generation_number` | Server-assigned, monotonic per workout. A higher number is strictly newer. |
+| `root_content_hash` | Content hash across every family. Unchanged content produces an unchanged hash. |
+
+Detail is organised into four independent **families** — `route`, `heart_rate`, `events`,
+`activities`. They arrive separately and can be replaced separately: a route that shows up twenty
+minutes after the workout updates only the route family and produces a new generation carrying the
+rest forward unchanged. A missing route never blocks the heart-rate stream, and vice versa.
+
+<Warning>
+Missing is never zero. A family that is absent, unread or not yet enriched says so through
+`availability`; it is never reported as an empty measurement.
+</Warning>
+
+## Availability states
+
+Every family reports one of five states. There is deliberately no `permission_denied`: HealthKit
+makes a denied read indistinguishable from missing data, so claiming to know the difference would be
+a lie.
+
+| State | Meaning | What to render |
+| ----- | ------- | -------------- |
+| `available` | Complete for what the source held. | The data. |
+| `partial` | Some of the family is present, some could not be read. | The data, with a caveat. |
+| `pending_enrichment` | Not read yet. It may still arrive. | A "still syncing" affordance, not an empty chart. |
+| `not_available_or_not_authorized` | The source has none, or access was not granted. | Nothing — omit the section. |
+| `invalid` | Present but failed validation, so it is not served. | Nothing. |
+
+`pending_enrichment` and `not_available_or_not_authorized` are the two you must not render as a zero
+value. An indoor treadmill run has no route and never will; an outdoor run whose route is still
+uploading will have one shortly. Both are empty right now, and only `availability` tells them apart.
+
+## Streams and the point budget
+
+`GET .../streams` accepts:
+
+| Parameter | Default | Range | Notes |
+| --------- | ------- | ----- | ----- |
+| `metrics` | `heart_rate` | allowlist | Comma-separated. An unrecognized name is `422` with `unknown_metric`. |
+| `max_points` | `400` | `4`–`600` | Out-of-range values are `422` with `max_points_out_of_range`. |
+
+The **default is 400 points and the cap is 600**, matching what Activity Details Premium accepts per
+timeline series. Open Wearables retains the full collected resolution internally for calculation;
+the cap applies to this display response, not to storage. `sample_count_full` always reports the
+stored resolution, and `downsampled` says whether anything was removed to meet the budget.
+
+Downsampling is shape-preserving, not index-striding. It always keeps:
+
+- the first and last sample;
+- the samples on **both sides of every declared gap**;
+- **interval boundaries**, where one interval ends before the next begins;
+- the **minimum and maximum of every bucket**, so a sprint peak or a recovery trough is never
+  dropped.
+
+<Note>
+When the mandatory boundary samples alone exceed `max_points`, all of them are still returned and
+the response can exceed the budget. Merging the two sides of a gap to respect a display limit would
+invent continuity that never existed, so the count is what gives way.
+</Note>
+
+Each metric keeps its own clock, unit, source and gaps. Metrics are never resampled onto a shared
+axis, and when several devices recorded the same metric the most complete series is served with its
+`source_key` named — series from different devices are never merged.
+
+## Route
+
+`GET .../route` accepts `max_points` (default `1500`, range `2`–`5000`).
+
+Geometry is returned **only** as an encoded polyline (`encoding: "google_polyline_5"`). Raw
+coordinate arrays are not served by this API. `bounds`, `parts`, `gaps` and `quality` describe the
+line without exposing it point by point.
+
+```json
+{
+  "event_record_id": "3f2504e0-4f89-41d3-9a0c-0305e82c3301",
+  "generation_number": 2,
+  "root_content_hash": "9f2b7c1e0a4d5f61a83c02be7714d9cc5f3a1b62d840e97fa5c31d0e6b748293",
+  "availability": "available",
+  "polyline": {
+    "encoding": "google_polyline_5",
+    "encoded": "_p~iF~ps|U_ulLnnqC_mqNvxq`@",
+    "point_count_full": 4820,
+    "point_count_encoded": 1500,
+    "simplify_version": 1
+  },
+  "bounds": { "min_lat": 37.33, "max_lat": 37.34, "min_lng": -122.04, "max_lng": -122.03 },
+  "gap_count": 1,
+  "gaps": [{ "start_elapsed_us": 612000000, "end_elapsed_us": 934000000 }],
+  "parts": [{ "part_index": 0, "point_count": 2900 }, { "part_index": 1, "point_count": 1920 }],
+  "quality": { "low_accuracy_point_count": 12, "teleport_flag_count": 0 }
+}
+```
+
+Simplification is geometry-aware (Douglas-Peucker driven by the point budget), so switchbacks and
+hairpins survive while straight sections are thinned. The first and last coordinate of **every
+part** are always retained, at any budget.
+
+**Parts are encoded contiguously in part order.** Break the decoded line at each entry in `gaps` —
+otherwise you will draw a straight leg across a pause or a tunnel the user never travelled.
+
+`gap_count` is the number of gaps the recorder itself declared; `gaps` lists the discontinuities the
+stored geometry actually exhibits, one per boundary between consecutive parts. When the two disagree
+you are seeing that disagreement rather than a reconciled number neither side reported.
+
+`quality` counts, it does not correct. A low-accuracy or teleporting point is reported and still
+drawn as recorded; interpolating it away would produce geometry the user never travelled and that
+nothing downstream could detect as invented.
+
+`polyline` is `null` when the route is absent or still pending. No route is ever fabricated for an
+indoor workout.
+
+## Structure
+
+`GET .../structure` returns recorder events and workout activities whole — both families are bounded
+at ingest, so there is nothing to paginate.
+
+Events keep their native `HKWorkoutEvent` types: `pause`, `resume`, `automatic_pause`,
+`automatic_resume`, `lap`, `segment`, `marker`. These are not interchangeable. Laps normally do not
+overlap; segments may. A legacy zero-duration lap keeps its `null` end rather than being handed a
+synthetic one.
+
+Activities are `HKWorkoutActivity` entries (iOS 16+) — multisport legs, transitions and explicitly
+recorded interval activities, with the per-activity statistics the recorder reported. They are not
+laps, and a default whole-workout activity is not an interval session.
+
+## Caching and ETags
+
+Every response carries `Cache-Control: private` and a weak `ETag`:
+
+```text
+ETag: W/"owd-{event_record_id}-{generation_number}-{hash16}-{endpoint}-{params}"
+```
+
+The validator covers the workout, the generation number, the first sixteen characters of the root
+content hash, the endpoint, and the normalized query parameters — because one generation
+legitimately has several representations, and a 100-point chart must not share a validator with a
+600-point chart of the same stream.
+
+Send it back on the next request:
+
+```bash
+curl -H "X-Open-Wearables-API-Key: YOUR_API_KEY" \
+     -H 'If-None-Match: W/"owd-3f2504e0-4f89-41d3-9a0c-0305e82c3301-2-9f2b7c1e0a4d5f61-route-max_points=1500"' \
+  "https://api.openwearables.io/api/v1/users/USER_ID/events/workouts/EVENT_RECORD_ID/route"
+```
+
+A match returns `304 Not Modified` with an empty body. When the workout republishes — a late route,
+a richer sample set, a correction — `generation_number` and `root_content_hash` both change, the
+ETag changes with them, and you get a `200` with the new content.
+
+`Cache-Control: private` is deliberate: these bodies are personal health data. Revalidation by the
+client that fetched them is fine; a shared cache is not.
+
+## Status codes
+
+| Code | Meaning |
+| ---- | ------- |
+| `200` | Success |
+| `304` | Not Modified — your `If-None-Match` matches the current representation |
+| `401` | Missing or invalid API key |
+| `404` | No owned detail for this workout, or it is not this user's workout |
+| `422` | `unknown_metric`, or `max_points_out_of_range` |
+
+`404` is intentionally uniform. An unknown workout, another user's workout and a workout whose
+detail has never been published all return `{"detail": "no_owned_detail"}`, so error shapes cannot be
+used to discover that a record exists.
+
+## Privacy
+
+Precise GPS and physiological samples are sensitive health and location data.
+
+- Every query is owner-scoped through the user's data sources.
+- Coordinates, samples, workout names, HealthKit UUIDs and user identifiers must never reach logs,
+  error reporting, analytics or metric labels.
+- Raw routes are not exposed in shared, social or public activity detail. Route sharing and export
+  require separate authorization and a privacy transform such as hidden start/end zones.
+
+## The canonical contract
+
+The machine-readable contract for these four endpoints and the SDK upload endpoints lives at
+`backend/contracts/workout-owned-detail-v1.openapi.json`. It is generated from the running
+application — never edit it by hand:
+
+```bash
+cd backend
+python scripts/export_workout_owned_detail_contract.py           # regenerate
+python scripts/export_workout_owned_detail_contract.py --check   # verify no drift
+```
