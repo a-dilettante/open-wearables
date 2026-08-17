@@ -69,6 +69,13 @@ FKEventRecordRef = Annotated[
     UUID,
     mapped_column(ForeignKey("event_record.id", ondelete="CASCADE")),
 ]
+# A revision event has to outlive the workout it reports on. Cascading would let
+# a deletion event be destroyed by the very cascade it announces, so the outbox
+# detaches instead and keeps the identifiers in its payload.
+FKEventRecordRefSetNull = Annotated[
+    UUID | None,
+    mapped_column(ForeignKey("event_record.id", ondelete="SET NULL"), nullable=True),
+]
 FKWorkoutDetailGeneration = Annotated[
     UUID,
     mapped_column(ForeignKey("workout_detail_generation.id", ondelete="CASCADE")),

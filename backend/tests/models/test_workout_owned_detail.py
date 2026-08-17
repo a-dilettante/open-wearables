@@ -58,6 +58,13 @@ from tests.factories import (
 )
 
 # Every table that must disappear with its owning workout.
+#
+# workout_detail_revision_outbox is deliberately absent. It is a notification
+# log, not owned detail: a revision event has to outlive the workout it reports
+# on, or the row announcing a deletion would be destroyed by that very deletion
+# and the consumer would never learn to purge its projection. Its foreign keys
+# detach with ON DELETE SET NULL instead, which TestOutboxSurvivesDeletion
+# asserts directly.
 OWNED_MODELS = (
     WorkoutSourceIdentity,
     WorkoutDetailGeneration,
@@ -68,7 +75,6 @@ OWNED_MODELS = (
     WorkoutRouteChunk,
     WorkoutEventEntry,
     WorkoutActivityEntry,
-    WorkoutDetailRevisionOutbox,
 )
 
 
@@ -504,3 +510,44 @@ class TestChunkPayloadRoundTrip:
 
         stored = db.query(WorkoutStreamChunk).filter(WorkoutStreamChunk.id == chunk.id).one()
         assert stored.end_elapsed_us == beyond_int4
+
+
+class TestOutboxSurvivesDeletion:
+    """A revision event must outlive the workout it reports on.
+
+    The outbox is a notification log, not owned detail. Cascading it would make
+    a deletion event self-destruct: the row announcing "this workout was
+    removed" would be destroyed by that very removal, and the consumer would
+    never learn to purge its projection.
+    """
+
+    def test_deleting_the_workout_detaches_the_event_instead_of_destroying_it(self, db: Session) -> None:
+        event_record = _build_full_workout()
+        db.flush()
+        outbox_id = db.query(WorkoutDetailRevisionOutbox).one().id
+
+        db.execute(delete(EventRecord).where(EventRecord.id == event_record.id))
+        db.expire_all()
+
+        surviving = db.query(WorkoutDetailRevisionOutbox).filter_by(id=outbox_id).one()
+        assert surviving.event_record_id is None
+        assert surviving.generation_id is None
+        # The identifiers live on in the payload, which is what the relay reads.
+        assert surviving.payload["event_record_id"] == str(event_record.id)
+
+    def test_a_deletion_event_can_be_written_with_no_foreign_keys(self, db: Session) -> None:
+        """Both columns are nullable, so a tombstone needs no surviving parent."""
+        row = WorkoutDetailRevisionOutbox(
+            id=uuid4(),
+            event_record_id=None,
+            generation_id=None,
+            event_type="deleted",
+            payload={"event_record_id": str(uuid4()), "identity_hash_prefix": "a1b2c3d4"},
+        )
+        db.add(row)
+        db.flush()
+        db.expire_all()
+
+        stored = db.query(WorkoutDetailRevisionOutbox).filter_by(id=row.id).one()
+        assert stored.event_type == "deleted"
+        assert stored.event_record_id is None

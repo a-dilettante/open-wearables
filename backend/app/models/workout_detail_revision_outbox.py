@@ -6,8 +6,8 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database import BaseDbModel
 from app.mappings import (
-    FKEventRecordRef,
-    FKWorkoutDetailGeneration,
+    FKEventRecordRefSetNull,
+    FKWorkoutDetailGenerationSetNull,
     PrimaryKey,
     json_object,
     str_32,
@@ -30,6 +30,13 @@ class WorkoutDetailRevisionOutbox(BaseDbModel):
 
     ``payload`` carries identifiers, generation numbers and content hashes only.
     Route points, coordinates and samples never enter it.
+
+    Both foreign keys are nullable with ON DELETE SET NULL. A deletion event has
+    to survive the cascade it is reporting: cascading would let the row that
+    announces "this workout was removed" be destroyed by that very removal, and
+    the consumer would never learn to purge its projection. Deletion events are
+    therefore written with null keys and resolved from ``payload``; publication
+    events keep both keys populated.
     """
 
     __tablename__ = "workout_detail_revision_outbox"
@@ -43,8 +50,8 @@ class WorkoutDetailRevisionOutbox(BaseDbModel):
     )
 
     id: Mapped[PrimaryKey[UUID]]
-    event_record_id: Mapped[FKEventRecordRef]
-    generation_id: Mapped[FKWorkoutDetailGeneration]
+    event_record_id: Mapped[FKEventRecordRefSetNull]
+    generation_id: Mapped[FKWorkoutDetailGenerationSetNull]
 
     # published | deleted
     event_type: Mapped[str_32]
