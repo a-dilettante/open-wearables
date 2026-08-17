@@ -33,6 +33,7 @@ from .user_invitation_code import router as user_invitation_code_router
 from .users import router as users_router
 from .vendor_workouts import router as vendor_workouts_router
 from .webhooks import router as providers_webhooks_router
+from .workout_detail_uploads import router as workout_detail_uploads_router
 
 v1_router = APIRouter()
 
@@ -76,5 +77,9 @@ v1_router.include_router(
     providers_webhooks_router, prefix="/providers/{provider}/webhooks", tags=["System: Provider Webhooks"]
 )
 v1_router.include_router(deprecated_webhooks_router, tags=["System: Provider Webhooks (Deprecated)"], deprecated=True)
+
+# --- System: internal SDK ingest ---
+# Gated by settings.workout_owned_detail_ingest_enabled; every path 404s while off.
+v1_router.include_router(workout_detail_uploads_router, tags=["System: Workout Detail Uploads"])
 
 __all__ = ["v1_router"]
