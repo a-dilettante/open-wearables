@@ -1,5 +1,8 @@
 from .sdk_log_events import (
     DeviceStateEvent,
+    EnrichmentPassEndEvent,
+    EnrichmentPassSkippedEvent,
+    EnrichmentPassStartEvent,
     HistoricalDataSyncStartEvent,
     HistoricalDataTypeSyncEndEvent,
     SDKLogRequest,
@@ -24,6 +27,9 @@ __all__ = [
     "DeviceStateEvent",
     "HistoricalDataSyncStartEvent",
     "HistoricalDataTypeSyncEndEvent",
+    "EnrichmentPassStartEvent",
+    "EnrichmentPassSkippedEvent",
+    "EnrichmentPassEndEvent",
     # SleepState
     "SleepState",
     "SleepStateStage",
