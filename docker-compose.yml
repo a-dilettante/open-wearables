@@ -231,6 +231,9 @@ services:
       SVIX_QUEUE_TYPE: "redis"
       SVIX_REDIS_DSN: "redis://redis:6379/1"
       SVIX_CACHE_TYPE: "redis"
+      # Local webhook consumers live on dynamically allocated Docker bridge
+      # subnets. Svix blocks those targets by default as SSRF protection.
+      SVIX_WHITELIST_SUBNETS: "[172.16.0.0/12]"
     ports:
       - "${SVIX_PORT:-8071}:8071"
     depends_on:
