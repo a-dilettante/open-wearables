@@ -777,6 +777,43 @@ class TestRecomputeSleepScores:
         assert len(self._internal_sleep_scores(db, user.id)) == 1
 
 
+class TestGetWorkouts:
+    """Test that workout responses preserve provider-native identity."""
+
+    def test_returns_external_id_without_changing_source_provenance(self, db: Session) -> None:
+        user = UserFactory()
+        strava_source = DataSourceFactory(user=user, source="strava")
+        garmin_source = DataSourceFactory(user=user, source="garmin")
+        start = datetime(2026, 4, 10, 10, 0, tzinfo=timezone.utc)
+        strava_record = EventRecordFactory(
+            mapping=strava_source,
+            category="workout",
+            external_id="18998254736",
+            start_datetime=start,
+        )
+        garmin_record = EventRecordFactory(
+            mapping=garmin_source,
+            category="workout",
+            external_id="23318444898",
+            start_datetime=start,
+        )
+
+        response = event_record_service.get_workouts(
+            db,
+            user.id,
+            EventRecordQueryParams(
+                start_datetime=datetime(2026, 4, 1, tzinfo=timezone.utc),
+                end_datetime=datetime(2026, 4, 30, tzinfo=timezone.utc),
+            ),
+        )
+
+        workouts = {workout.id: workout for workout in response.data}
+        assert workouts[strava_record.id].external_id == "18998254736"
+        assert workouts[strava_record.id].source.provider == "strava"
+        assert workouts[garmin_record.id].external_id == "23318444898"
+        assert workouts[garmin_record.id].source.provider == "garmin"
+
+
 class TestGetSleepSessions:
     """Test get_sleep_sessions response fields."""
 

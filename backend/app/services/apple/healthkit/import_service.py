@@ -1,5 +1,6 @@
 import json
 import time
+from collections import deque
 from datetime import datetime
 from decimal import Decimal
 from logging import Logger, getLogger
@@ -17,8 +18,15 @@ from app.constants.series_types.sdk import (
 )
 from app.constants.workout_types import get_unified_apple_workout_type_sdk
 from app.database import DbSession
+from app.models import DataPointSeries, DataSource, EventRecord, SeriesTypeDefinition
 from app.repositories.user_connection_repository import UserConnectionRepository
-from app.schemas.enums import SeriesType, daily_total_flag
+from app.schemas.enums import ProviderName, SeriesType, daily_total_flag
+from app.schemas.historical_sync import (
+    HistoricalSyncCanonicalMetric,
+    HistoricalSyncCanonicalSleep,
+    HistoricalSyncCanonicalSource,
+    HistoricalSyncCanonicalWorkout,
+)
 from app.schemas.model_crud.activities import (
     EventRecordCreate,
     EventRecordDetailCreate,
@@ -72,9 +80,15 @@ class LoadDataResult(TypedDict):
     sleep_saved: int
     dropped: list[InvalidRecord]
     validation_ms: float
+    canonical_workouts: list[HistoricalSyncCanonicalWorkout]
+    canonical_metrics: list[HistoricalSyncCanonicalMetric]
+    canonical_sleep_sessions: list[HistoricalSyncCanonicalSleep]
 
 
-def _parse_sync_request(raw: dict) -> tuple[SDKSyncRequest, list[InvalidRecord]]:
+type OriginalIndexes = dict[str, list[int]]
+
+
+def _parse_sync_request(raw: dict) -> tuple[SDKSyncRequest, list[InvalidRecord], OriginalIndexes]:
     """Parse a raw payload into a SyncRequest, salvaging valid records when items fail.
 
     Fast path validates in one shot. On failure, valid records are kept and the per-item
@@ -82,7 +96,11 @@ def _parse_sync_request(raw: dict) -> tuple[SDKSyncRequest, list[InvalidRecord]]
     a container shape is invalid — nothing salvageable, so the batch is rejected (400).
     """
     try:
-        return SDKSyncRequest(**raw), []
+        request = SDKSyncRequest(**raw)
+        indexes = {
+            collection: list(range(len(getattr(request.data, collection)))) for collection, _ in _SDK_ITEM_MODELS
+        }
+        return request, [], indexes
     except ValidationError:
         pass  # fall through to per-item validation
 
@@ -90,15 +108,23 @@ def _parse_sync_request(raw: dict) -> tuple[SDKSyncRequest, list[InvalidRecord]]
     # or a collection not a list) is not — re-validate to re-raise the real ValidationError.
     data = raw.get("data")
     if not isinstance(data, dict) or any(not isinstance(data.get(key, []), list) for key, _ in _SDK_ITEM_MODELS):
-        return SDKSyncRequest(**raw), []
+        request = SDKSyncRequest(**raw)
+        return (
+            request,
+            [],
+            {collection: list(range(len(getattr(request.data, collection)))) for collection, _ in _SDK_ITEM_MODELS},
+        )
 
     kept: dict[str, list] = {}
+    original_indexes: OriginalIndexes = {}
     dropped: list[InvalidRecord] = []
     for key, model in _SDK_ITEM_MODELS:
         good: list = []
+        good_indexes: list[int] = []
         for idx, item in enumerate(data.get(key, [])):
             try:
                 good.append(model.model_validate(item))
+                good_indexes.append(idx)
             except ValidationError as exc:
                 err = (exc.errors() or [{}])[0]
                 dropped.append(
@@ -111,13 +137,14 @@ def _parse_sync_request(raw: dict) -> tuple[SDKSyncRequest, list[InvalidRecord]]
                     }
                 )
         kept[key] = good
+        original_indexes[key] = good_indexes
 
     # Reconstruct via model_validate so Pydantic still rejects a bad envelope; `data` now
     # carries only the kept records.
     request = SDKSyncRequest.model_validate(
         {**raw, "data": SyncRequestData(records=kept["records"], sleep=kept["sleep"], workouts=kept["workouts"])}
     )
-    return request, dropped
+    return request, dropped, original_indexes
 
 
 class ImportService:
@@ -338,12 +365,208 @@ class ImportService:
 
         return EventRecordMetrics(**stats_dict), time_series_samples, duration
 
+    @staticmethod
+    def _canonical_source(data_source: DataSource, source_name: str | None = None) -> HistoricalSyncCanonicalSource:
+        provider = (
+            data_source.provider.value if isinstance(data_source.provider, ProviderName) else str(data_source.provider)
+        )
+        return HistoricalSyncCanonicalSource(
+            provider=provider,
+            source_name=source_name or data_source.original_source_name or data_source.source,
+            device_model=data_source.device_model,
+        )
+
+    def _resolve_canonical_workouts(
+        self,
+        db_session: DbSession,
+        request: SDKSyncRequest,
+        workout_bundles: list[tuple[EventRecordCreate, EventRecordDetailCreate, list[TimeSeriesSampleCreate]]],
+        input_item_keys: list[str],
+        user_id: UUID,
+    ) -> list[HistoricalSyncCanonicalWorkout]:
+        if not workout_bundles:
+            return []
+        starts = [record.start_datetime for record, _, _ in workout_bundles]
+        ends = [record.end_datetime for record, _, _ in workout_bundles]
+        rows = (
+            db_session.query(EventRecord, DataSource)
+            .join(DataSource, DataSource.id == EventRecord.data_source_id)
+            .filter(
+                DataSource.user_id == user_id,
+                DataSource.provider == ProviderName(request.provider),
+                EventRecord.category == "workout",
+                EventRecord.start_datetime.in_(starts),
+                EventRecord.end_datetime.in_(ends),
+            )
+            .all()
+        )
+        by_external = {record.external_id: (record, source) for record, source in rows if record.external_id}
+        by_identity = {
+            (record.start_datetime, record.end_datetime, source.device_model, source.source): (record, source)
+            for record, source in rows
+        }
+        output: list[HistoricalSyncCanonicalWorkout] = []
+        for input_item_key, (candidate, _, _) in zip(input_item_keys, workout_bundles, strict=True):
+            resolved = by_external.get(candidate.external_id) if candidate.external_id else None
+            resolved = resolved or by_identity.get(
+                (candidate.start_datetime, candidate.end_datetime, candidate.device_model, candidate.source)
+            )
+            if resolved is None:
+                continue
+            record, source = resolved
+            detail = record.workout_detail
+            output.append(
+                HistoricalSyncCanonicalWorkout(
+                    ow_event_record_id=record.id,
+                    external_id=record.external_id,
+                    input_item_keys=[input_item_key],
+                    normalized_type=record.type or "unknown",
+                    start_at=record.start_datetime,
+                    end_at=record.end_datetime,
+                    source=self._canonical_source(source, record.source_name),
+                    summary={
+                        "duration_seconds": record.duration_seconds,
+                        "distance_meters": float(detail.distance) if detail and detail.distance is not None else None,
+                        "energy_kcal": (
+                            float(detail.energy_burned) if detail and detail.energy_burned is not None else None
+                        ),
+                        "elevation_gain_meters": (
+                            float(detail.total_elevation_gain)
+                            if detail and detail.total_elevation_gain is not None
+                            else None
+                        ),
+                        "heart_rate_avg_bpm": (
+                            round(float(detail.heart_rate_avg))
+                            if detail and detail.heart_rate_avg is not None
+                            else None
+                        ),
+                        "heart_rate_max_bpm": detail.heart_rate_max if detail else None,
+                    },
+                )
+            )
+        return output
+
+    def _resolve_canonical_metrics(
+        self,
+        db_session: DbSession,
+        request: SDKSyncRequest,
+        samples_with_keys: list[tuple[TimeSeriesSampleCreate, str]],
+        user_id: UUID,
+    ) -> list[HistoricalSyncCanonicalMetric]:
+        if not samples_with_keys:
+            return []
+        timestamps = {sample.recorded_at for sample, _ in samples_with_keys}
+        rows = (
+            db_session.query(DataPointSeries, DataSource, SeriesTypeDefinition)
+            .join(DataSource, DataSource.id == DataPointSeries.data_source_id)
+            .join(
+                SeriesTypeDefinition,
+                SeriesTypeDefinition.id == DataPointSeries.series_type_definition_id,
+            )
+            .filter(
+                DataSource.user_id == user_id,
+                DataSource.provider == ProviderName(request.provider),
+                DataPointSeries.recorded_at.in_(timestamps),
+            )
+            .all()
+        )
+        canonical_by_identity = {
+            (point.recorded_at, definition.code, source.device_model, source.source): (
+                point,
+                source,
+                definition,
+            )
+            for point, source, definition in rows
+        }
+        input_keys_by_identity: dict[tuple[datetime, str, str | None, str | None], list[str]] = {}
+        for sample, input_key in samples_with_keys:
+            identity = (
+                sample.recorded_at,
+                sample.series_type.value,
+                sample.device_model,
+                sample.source,
+            )
+            input_keys_by_identity.setdefault(identity, []).append(input_key)
+
+        output: list[HistoricalSyncCanonicalMetric] = []
+        for identity, input_keys in input_keys_by_identity.items():
+            resolved = canonical_by_identity.get(identity)
+            if resolved is None:
+                continue
+            point, source, definition = resolved
+            output.append(
+                HistoricalSyncCanonicalMetric(
+                    ow_sample_id=point.id,
+                    external_id=point.external_id,
+                    input_item_keys=sorted(set(input_keys)),
+                    normalized_series_type=definition.code,
+                    recorded_at=point.recorded_at,
+                    normalized_value=float(point.value),
+                    unit=definition.unit,
+                    source=self._canonical_source(source),
+                    is_daily_total=bool(point.is_daily_total),
+                )
+            )
+        return output
+
+    def _resolve_canonical_sleep(
+        self,
+        db_session: DbSession,
+        sleep_ids: list[UUID],
+        sleep_items_with_keys: list[tuple[SleepRecord, str]],
+    ) -> list[HistoricalSyncCanonicalSleep]:
+        if not sleep_ids:
+            return []
+        rows = (
+            db_session.query(EventRecord, DataSource)
+            .join(DataSource, DataSource.id == EventRecord.data_source_id)
+            .filter(EventRecord.id.in_(sleep_ids))
+            .all()
+        )
+        output: list[HistoricalSyncCanonicalSleep] = []
+        for record, source in rows:
+            input_keys = [
+                input_key
+                for sleep_item, input_key in sleep_items_with_keys
+                if sleep_item.startDate < record.end_datetime and sleep_item.endDate > record.start_datetime
+            ]
+            if not input_keys:
+                continue
+            detail = record.sleep_detail
+            output.append(
+                HistoricalSyncCanonicalSleep(
+                    ow_event_record_id=record.id,
+                    external_id=record.external_id,
+                    input_item_keys=input_keys,
+                    start_at=record.start_datetime,
+                    end_at=record.end_datetime,
+                    source=self._canonical_source(source, record.source_name),
+                    summary={
+                        "duration_seconds": record.duration_seconds,
+                        "total_minutes": detail.sleep_total_duration_minutes if detail else None,
+                        "in_bed_minutes": detail.sleep_time_in_bed_minutes if detail else None,
+                        "deep_minutes": detail.sleep_deep_minutes if detail else None,
+                        "rem_minutes": detail.sleep_rem_minutes if detail else None,
+                        "light_minutes": detail.sleep_light_minutes if detail else None,
+                        "awake_minutes": detail.sleep_awake_minutes if detail else None,
+                        "efficiency_percent": (
+                            float(detail.sleep_efficiency_score)
+                            if detail and detail.sleep_efficiency_score is not None
+                            else None
+                        ),
+                    },
+                )
+            )
+        return output
+
     def load_data(
         self,
         db_session: DbSession,
         raw: dict,
         user_id: str,
         batch_id: str | None = None,
+        *,
+        commit: bool = True,
     ) -> LoadDataResult:
         """
         Load data into database and return counts of saved items plus per-record failures.
@@ -353,12 +576,13 @@ class ImportService:
         # validation_ms measures the parse/per-record pass so we can watch the cost of a
         # malformed payload in the logs.
         started = time.perf_counter()
-        request, dropped = _parse_sync_request(raw)
+        request, dropped, original_indexes = _parse_sync_request(raw)
         validation_ms = round((time.perf_counter() - started) * 1000, 1)
         workouts_saved = 0
         records_saved = 0
         sleep_saved = 0
         types: set[str] = set()
+        workout_samples_with_keys: list[tuple[TimeSeriesSampleCreate, str]] = []
 
         # Process workouts in batch
         workout_bundles = list(self._build_workout_bundles(request, user_id))
@@ -367,6 +591,11 @@ class ImportService:
             details_by_id = {detail.record_id: detail for _, detail, _ in workout_bundles}
             # Flatten all time series samples from all workouts into a single list
             time_series_samples = [sample for _, _, samples in workout_bundles for sample in samples]
+            workout_samples_with_keys = [
+                (sample, f"workouts:{original_indexes['workouts'][index]}")
+                for index, (_, _, bundle_samples) in enumerate(workout_bundles)
+                for sample in bundle_samples
+            ]
 
             # Bulk create records - returns only IDs that were actually inserted
             inserted_ids = self.event_record_service.bulk_create(db_session, records)
@@ -388,18 +617,92 @@ class ImportService:
 
         # Process time series samples (records)
         samples = self._build_statistic_bundles(request, user_id)
+        record_samples_with_keys: list[tuple[TimeSeriesSampleCreate, str]] = []
+        record_keys_by_identity: dict[tuple[datetime, str, str | None, str | None], deque[str]] = {}
+        for index, record in enumerate(request.data.records):
+            series_type = get_series_type_from_metric_type(record.type or "")
+            if series_type is None:
+                continue
+            device_model, _, original_source_name = extract_device_info(record.source)
+            identity = (record.startDate, series_type.value, device_model, original_source_name)
+            record_keys_by_identity.setdefault(identity, deque()).append(
+                f"records:{original_indexes['records'][index]}"
+            )
+        for sample in samples:
+            identity = (
+                sample.recorded_at,
+                sample.series_type.value,
+                sample.device_model,
+                sample.source,
+            )
+            input_keys = record_keys_by_identity.get(identity)
+            if input_keys:
+                record_samples_with_keys.append((sample, input_keys.popleft()))
         if samples:
             self.timeseries_service.bulk_create_samples(db_session, samples)
             records_saved += len(samples)
             types.update(sample.series_type.value for sample in samples)
 
-        # Commit all workout and timeseries changes in one transaction
-        db_session.commit()
+        if commit:
+            db_session.commit()
+        else:
+            db_session.flush()
 
         # Process sleep (count sleep segments from input)
+        sleep_ids: list[UUID] = []
         if request.data.sleep:
-            handle_sleep_data(db_session, request, user_id)
+            sleep_ids = handle_sleep_data(db_session, request, user_id, commit=commit)
             sleep_saved = len(request.data.sleep)
+
+        db_session.flush()
+        canonical_workouts = self._resolve_canonical_workouts(
+            db_session,
+            request,
+            workout_bundles,
+            [f"workouts:{index}" for index in original_indexes["workouts"]],
+            UUID(user_id),
+        )
+        canonical_metrics = self._resolve_canonical_metrics(
+            db_session,
+            request,
+            workout_samples_with_keys + record_samples_with_keys,
+            UUID(user_id),
+        )
+        canonical_sleep_sessions = self._resolve_canonical_sleep(
+            db_session,
+            sleep_ids,
+            [
+                (sleep_item, f"sleep:{original_indexes['sleep'][index]}")
+                for index, sleep_item in enumerate(request.data.sleep)
+            ],
+        )
+        represented_keys = {
+            item_key
+            for row in [*canonical_workouts, *canonical_metrics, *canonical_sleep_sessions]
+            for item_key in row.input_item_keys
+        }
+        dropped_keys = {f"{item['collection']}:{item['index']}" for item in dropped}
+        raw_data = raw["data"]
+        original_keys = {
+            f"{collection}:{index}"
+            for collection, rows in (
+                ("records", raw_data.get("records", [])),
+                ("sleep", raw_data.get("sleep", [])),
+                ("workouts", raw_data.get("workouts", [])),
+            )
+            for index in range(len(rows))
+        }
+        for item_key in sorted(original_keys - represented_keys - dropped_keys):
+            collection, raw_index = item_key.split(":", 1)
+            dropped.append(
+                InvalidRecord(
+                    collection=collection,
+                    index=int(raw_index),
+                    loc="",
+                    msg="No canonical row was materialized by OW",
+                    type="not_materialized",
+                )
+            )
 
         return {
             "workouts_saved": workouts_saved,
@@ -408,6 +711,9 @@ class ImportService:
             "sleep_saved": sleep_saved,
             "dropped": dropped,
             "validation_ms": validation_ms,
+            "canonical_workouts": canonical_workouts,
+            "canonical_metrics": canonical_metrics,
+            "canonical_sleep_sessions": canonical_sleep_sessions,
         }
 
     def import_data_from_request(
@@ -417,6 +723,8 @@ class ImportService:
         content_type: str,
         user_id: str,
         batch_id: str | None = None,
+        *,
+        commit: bool = True,
     ) -> UploadDataResponse:
         provider = "unknown"
         try:
@@ -451,11 +759,20 @@ class ImportService:
             incoming_sleep = len(sleep) if isinstance(sleep, list) else 0
 
             # Load data and get saved counts
-            saved_counts = self.load_data(db_session, data, user_id=user_id, batch_id=batch_id)
+            saved_counts = self.load_data(
+                db_session,
+                data,
+                user_id=user_id,
+                batch_id=batch_id,
+                commit=commit,
+            )
 
             connection = self.user_connection_repo.get_by_user_and_provider(db_session, UUID(user_id), provider)
             if connection:
-                self.user_connection_repo.update_last_synced_at(db_session, connection)
+                if commit:
+                    self.user_connection_repo.update_last_synced_at(db_session, connection)
+                else:
+                    self.user_connection_repo.update_last_synced_at_and_flush(db_session, connection)
 
             # Log detailed processing results
             log_structured(

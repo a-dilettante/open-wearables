@@ -88,6 +88,12 @@ class Settings(BaseSettings):
     admin_email: str = "admin@admin.com"
     admin_password: SecretStr = SecretStr("your-secure-password")
 
+    # SDK APPLICATION SEED
+    # Optional local bootstrap credentials. Configure the ID and secret together.
+    sdk_application_id: str | None = Field(default=None, min_length=1, max_length=64)
+    sdk_application_secret: SecretStr | None = None
+    sdk_application_name: str = Field(default="Seeded SDK Application", min_length=1, max_length=100)
+
     # Time to live for sleep state in Redis
     redis_sleep_ttl_seconds: int = 24 * 3600  # 24 hours
 
@@ -102,15 +108,21 @@ class Settings(BaseSettings):
     # picked up. Disabled by default. Set via a compact duration string: "2d", "20h",
     # "90m", "1d12h". Capped per provider by max_historical_days.
     pull_sync_lookback: timedelta | None = None
-    # Grace-period flag: auto-dispatch historical sync after OAuth connect (default: true).
-    # Pre-0.4.2 behaviour. Set to false once your integration calls /sync/historical explicitly.
-    # Will default to false in a future release.
-    historical_sync_on_connect: bool = True
+    # Optional standalone mode. Circle owns staged historical orchestration, so automatic
+    # provider backfill is disabled unless a deployment explicitly enables it.
+    historical_sync_on_connect: bool = False
 
     # Whether to ingest per-second workout samples (speed, cadence, power, GPS, etc.) into
     # data_point_series on workout webhook arrival. Significantly increases DB storage.
     # Per-provider granularity will be added via ProviderSetting in a future release.
     ingest_workout_samples: bool = False
+
+    # iOS workout-owned detail (HealthKit routes, quantity streams, workout events and
+    # activities uploaded by the OW iOS SDK and stored against the owning workout).
+    # Independent kill switches: ingest gates staging/publication, read gates the stored
+    # detail endpoints. Both off until the storage, writer and read API are proven.
+    workout_owned_detail_ingest_enabled: bool = False
+    workout_owned_detail_read_enabled: bool = False
 
     # Whether to store raw FIT files in S3 when received via provider APIs.
     # Independent of ingest_workout_samples (DB samples) and raw_payload_storage (JSON payloads).
@@ -129,6 +141,9 @@ class Settings(BaseSettings):
 
     # API SETTINGS
     api_base_url: str = "http://localhost:8000"
+    circle_api_base_url: str | None = None
+    circle_internal_api_key: SecretStr | None = None
+    circle_historical_delivery_timeout_seconds: float = Field(default=15.0, gt=0, le=60)
 
     # SUUNTO OAUTH SETTINGS
     suunto_client_id: str | None = None

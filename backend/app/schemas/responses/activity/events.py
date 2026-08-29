@@ -13,6 +13,7 @@ from .summaries import SleepStagesSummary
 
 class Workout(BaseModel):
     id: UUID
+    external_id: str | None = None
     type: str  # Should be WorkoutType enum ideally
     name: str | None = Field(None, example="Morning Run")
     start_time: datetime

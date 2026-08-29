@@ -5,6 +5,8 @@ from decimal import Decimal
 from logging import getLogger
 from uuid import UUID, uuid4
 
+from sqlalchemy import event as sa_event
+
 from app.config import settings
 from app.constants.series_types.sdk import (
     SleepPhase,
@@ -123,6 +125,9 @@ def _apply_transition(
     source_name: str | None = None,
     device_model: str | None = None,
     zone_offset: str | None = None,
+    *,
+    commit: bool = True,
+    finalized_record_ids: list[UUID] | None = None,
 ) -> SleepState:
     """Apply a transition to the sleep state."""
 
@@ -142,7 +147,9 @@ def _apply_transition(
         delta_seconds = (start_time - state.end_time).total_seconds()
 
     if delta_seconds > settings.sleep_end_gap_minutes * 60:
-        finish_sleep(db_session, user_id, state)
+        finalized_id = finish_sleep(db_session, user_id, state, commit=commit)
+        if finalized_id is not None and finalized_record_ids is not None:
+            finalized_record_ids.append(finalized_id)
         state = _create_new_sleep_state(start_time, end_time, uuid, provider, source_name, device_model, zone_offset)
 
     if zone_offset and not state.zone_offset:
@@ -197,7 +204,9 @@ def handle_sleep_data(
     db_session: DbSession,
     request: SDKSyncRequest,
     user_id: str,
-) -> None:
+    *,
+    commit: bool = True,
+) -> list[UUID]:
     """
     Process SDK sleep data and track sleep sessions using Redis state.
 
@@ -230,12 +239,13 @@ def handle_sleep_data(
     """
     redis_client = get_redis_client()
     lock = redis_client.lock(f"sleep:lock:{user_id}", timeout=30, blocking_timeout=15)
+    finalized_record_ids: list[UUID] = []
 
     try:
         acquired = lock.acquire()
         if not acquired:
             logger.warning("Could not acquire sleep processing lock for user %s; skipping batch", user_id)
-            return
+            return []
 
         current_state = load_sleep_state(user_id)
         provider = request.provider
@@ -292,6 +302,8 @@ def handle_sleep_data(
                 original_source_name,
                 device_model,
                 sjson.zoneOffset,
+                commit=commit,
+                finalized_record_ids=finalized_record_ids,
             )
 
         # Persist the accumulated state to Redis only once after processing the entire batch
@@ -307,8 +319,12 @@ def handle_sleep_data(
             session_end = current_state.end_time
             if session_end.tzinfo is None:
                 session_end = session_end.replace(tzinfo=timezone.utc)
-            if datetime.now(timezone.utc) - session_end >= timedelta(minutes=settings.sleep_end_gap_minutes):
-                finish_sleep(db_session, user_id, current_state)
+            if not commit or datetime.now(timezone.utc) - session_end >= timedelta(
+                minutes=settings.sleep_end_gap_minutes
+            ):
+                finalized_id = finish_sleep(db_session, user_id, current_state, commit=commit)
+                if finalized_id is not None:
+                    finalized_record_ids.append(finalized_id)
 
     finally:
         with contextlib.suppress(Exception):
@@ -319,7 +335,14 @@ def handle_sleep_data(
 
     # Dispatch the stale-sleep task so sessions that have gone quiet (including
     # other users' sessions) are finalised promptly without waiting for the next beat.
-    finalize_stale_sleeps.delay()
+    if commit:
+        finalize_stale_sleeps.delay()
+    else:
+
+        @sa_event.listens_for(db_session, "after_commit", once=True)
+        def _dispatch_stale_sleep_finalizer(session: DbSession) -> None:  # noqa: ARG001
+            finalize_stale_sleeps.delay()
+    return finalized_record_ids
 
 
 def _calculate_final_metrics(stages: list[SleepStateStage]) -> tuple[dict, list[SleepStage]]:
@@ -422,7 +445,13 @@ def _calculate_final_metrics(stages: list[SleepStateStage]) -> tuple[dict, list[
     return metrics, cleaned_stages
 
 
-def finish_sleep(db_session: DbSession, user_id: str, state: SleepState) -> None:
+def finish_sleep(
+    db_session: DbSession,
+    user_id: str,
+    state: SleepState,
+    *,
+    commit: bool = True,
+) -> UUID | None:
     """Finish a sleep session and save the record to the database.
 
     Before creating a new record the function checks whether an existing adjacent
@@ -478,7 +507,10 @@ def finish_sleep(db_session: DbSession, user_id: str, state: SleepState) -> None
             end_time = max(end_time, cleaned_stages[-1].end_time)
 
         # Remove the old record before creating the merged one (cascade deletes detail).
-        event_record_service.delete(db_session, adjacent.id)
+        if commit:
+            event_record_service.delete(db_session, adjacent.id)
+        else:
+            event_record_service.delete_and_flush(db_session, adjacent)
 
     # ---
 
@@ -521,13 +553,29 @@ def finish_sleep(db_session: DbSession, user_id: str, state: SleepState) -> None
     )
 
     try:
-        created_or_existing_record = event_record_service.create(db_session, sleep_record)
+        created_or_existing_record = (
+            event_record_service.create(db_session, sleep_record)
+            if commit
+            else event_record_service.create_and_flush(db_session, sleep_record)
+        )
         # Always use the returned record's ID (whether newly created or existing)
         detail_for_record = detail.model_copy(update={"record_id": created_or_existing_record.id})
-        event_record_service.create_detail(db_session, detail_for_record, detail_type="sleep")
+        if commit:
+            event_record_service.create_detail(db_session, detail_for_record, detail_type="sleep")
+        else:
+            event_record_service.create_detail_and_flush(
+                db_session, detail_for_record, detail_type="sleep"
+            )
         # Delete from Redis only after a successful DB write so a transient error
         # keeps the session available for the next periodic finalization attempt.
-        delete_sleep_state(user_id)
+        if commit:
+            delete_sleep_state(user_id)
+        else:
+
+            @sa_event.listens_for(db_session, "after_commit", once=True)
+            def _delete_committed_sleep_state(session: DbSession) -> None:  # noqa: ARG001
+                delete_sleep_state(user_id)
+        return created_or_existing_record.id
     except Exception as e:
         log_structured(
             logger,
@@ -539,3 +587,6 @@ def finish_sleep(db_session: DbSession, user_id: str, state: SleepState) -> None
             event_record_id=sleep_record.id,
             error=str(e),
         )
+        if not commit:
+            raise
+        return None

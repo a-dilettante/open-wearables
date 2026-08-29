@@ -51,6 +51,40 @@ DEVICE_STATE_EVENT = {
 }
 
 
+# Verbatim wire payloads captured from iOS SDK 0.15.0 on 2026-08-18, when every one of
+# these was rejected with 400 union_tag_invalid because the union did not know the type.
+ENRICHMENT_PASS_START_EVENT = {
+    "eventType": "enrichment_pass_start",
+    "timestamp": "2026-08-18T22:01:28Z",
+    "schemaVersion": 1,
+    "reason": "observer",
+}
+
+ENRICHMENT_PASS_SKIPPED_EVENT = {
+    "eventType": "enrichment_pass_skipped",
+    "timestamp": "2026-08-18T22:01:28Z",
+    "schemaVersion": 1,
+    "reason": "foreground",
+    "cause": "protected_data_unavailable",
+}
+
+ENRICHMENT_PASS_END_EVENT = {
+    "eventType": "enrichment_pass_end",
+    "timestamp": "2026-08-18T22:01:28Z",
+    "schemaVersion": 1,
+    "reason": "observer",
+    "durationMs": 39,
+    "collected": 0,
+    "routePoints": 0,
+    "heartRatePoints": 0,
+    "uncompressedBytes": 0,
+    "routePending": 0,
+    "historicalProgress": 100,
+    "countsByState": {"published": 61},
+    "errorClasses": [],
+}
+
+
 def _url(user_id: str = USER_ID) -> str:
     return ENDPOINT.format(user_id=user_id)
 
@@ -278,3 +312,107 @@ class TestSDKLogsValidation:
             json={"provider": "apple", "events": [DEVICE_STATE_EVENT]},
         )
         assert response.status_code in (400, 422)
+
+
+class TestEnrichmentPassEvents:
+    """Workout-detail enrichment telemetry.
+
+    SDK 0.15.0 shipped these three event types before the backend union knew them, so
+    every pass 400'd and the only signal of what HealthKit yielded was discarded.
+    """
+
+    @patch("app.api.routes.v1.sdk_logs.store_raw_payload")
+    def test_pass_start_accepted(self, mock_store: MagicMock, client: TestClient, db: Session) -> None:
+        api_key = ApiKeyFactory()
+        response = client.post(
+            _url(),
+            headers={"X-Open-Wearables-API-Key": api_key.id},
+            json=_payload(ENRICHMENT_PASS_START_EVENT),
+        )
+        assert response.status_code == 202
+
+    @patch("app.api.routes.v1.sdk_logs.store_raw_payload")
+    def test_pass_skipped_accepted(self, mock_store: MagicMock, client: TestClient, db: Session) -> None:
+        api_key = ApiKeyFactory()
+        response = client.post(
+            _url(),
+            headers={"X-Open-Wearables-API-Key": api_key.id},
+            json=_payload(ENRICHMENT_PASS_SKIPPED_EVENT),
+        )
+        assert response.status_code == 202
+
+    @patch("app.api.routes.v1.sdk_logs.store_raw_payload")
+    def test_pass_end_accepted(self, mock_store: MagicMock, client: TestClient, db: Session) -> None:
+        api_key = ApiKeyFactory()
+        response = client.post(
+            _url(),
+            headers={"X-Open-Wearables-API-Key": api_key.id},
+            json=_payload(ENRICHMENT_PASS_END_EVENT),
+        )
+        assert response.status_code == 202
+        mock_store.assert_called_once()
+
+    @patch("app.api.routes.v1.sdk_logs.store_raw_payload")
+    def test_unknown_metric_field_does_not_reject_batch(
+        self, mock_store: MagicMock, client: TestClient, db: Session
+    ) -> None:
+        """A future SDK adding a field must not repeat the outage this test exists for."""
+        api_key = ApiKeyFactory()
+        event = {**ENRICHMENT_PASS_END_EVENT, "somethingAddedLater": 7}
+        response = client.post(
+            _url(),
+            headers={"X-Open-Wearables-API-Key": api_key.id},
+            json=_payload(event),
+        )
+        assert response.status_code == 202
+
+    @patch("app.api.routes.v1.sdk_logs.store_raw_payload")
+    def test_metrics_omitted_entirely_still_accepted(
+        self, mock_store: MagicMock, client: TestClient, db: Session
+    ) -> None:
+        api_key = ApiKeyFactory()
+        event = {"eventType": "enrichment_pass_end", "timestamp": "2026-08-18T22:01:28Z"}
+        response = client.post(
+            _url(),
+            headers={"X-Open-Wearables-API-Key": api_key.id},
+            json=_payload(event),
+        )
+        assert response.status_code == 202
+
+    def test_pass_end_metrics_are_flattened(self) -> None:
+        """These fields are the whole point: a pass that collects nothing must be
+        distinguishable in the logs from a pass that was never asked to collect."""
+        fields = _event_fields(SDKLogRequest(**_payload(ENRICHMENT_PASS_END_EVENT)))
+
+        assert fields["enrichment_reason"] == "observer"
+        assert fields["route_points"] == 0
+        assert fields["heart_rate_points"] == 0
+        assert fields["enrichment_collected"] == 0
+        assert fields["route_pending"] == 0
+        assert fields["historical_progress"] == 100
+
+    def test_pass_end_with_route_points_is_visible(self) -> None:
+        event = {**ENRICHMENT_PASS_END_EVENT, "routePoints": 1847, "collected": 1, "heartRatePoints": 2248}
+
+        fields = _event_fields(SDKLogRequest(**_payload(event)))
+
+        assert fields["route_points"] == 1847
+        assert fields["heart_rate_points"] == 2248
+        assert fields["enrichment_collected"] == 1
+
+    def test_skip_cause_is_flattened(self) -> None:
+        fields = _event_fields(SDKLogRequest(**_payload(ENRICHMENT_PASS_SKIPPED_EVENT)))
+
+        assert fields["enrichment_skip_cause"] == "protected_data_unavailable"
+        assert fields["enrichment_reason"] == "foreground"
+
+    def test_historical_progress_out_of_range_is_rejected(self, client: TestClient, db: Session) -> None:
+        """progress is a percentage; a value outside 0-100 means the SDK changed units."""
+        api_key = ApiKeyFactory()
+        event = {**ENRICHMENT_PASS_END_EVENT, "historicalProgress": 101}
+        response = client.post(
+            _url(),
+            headers={"X-Open-Wearables-API-Key": api_key.id},
+            json=_payload(event),
+        )
+        assert response.status_code == 400

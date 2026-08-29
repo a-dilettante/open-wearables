@@ -206,7 +206,6 @@ Fired once when a complete session is saved or merged.
 | `workout.created` | A new workout session was saved. |
 | `sleep.created` | A new (or merged) sleep session was saved. |
 | `menstrual_cycle.created` | A new menstrual cycle record was saved. |
-| `activity.created` | A new generic activity session was saved. |
 
 ### Timeseries Events
 
@@ -355,27 +354,6 @@ Every payload envelope has `type` (the event name as a string) and `data`.
 <Note>
   `pregnancy_snapshot` is populated (as a list with one entry) when the user is tracking a pregnancy. Garmin reuses the same summary ID for daily cycle updates — Open Wearables deduplicates by `external_id`, so the event fires only when a new record is first inserted.
 </Note>
-
-### `activity.created`
-
-```json
-{
-  "type": "activity.created",
-  "data": {
-    "id": "c3d4e5f6-a7b8-9012-cdef-012345678902",
-    "user_id": "550e8400-e29b-41d4-a716-446655440000",
-    "type": "walking",
-    "start_time": "2025-12-19T12:00:00+01:00",
-    "end_time": "2025-12-19T12:45:00+01:00",
-    "zone_offset": "+01:00",
-    "duration_seconds": 2700.0,
-    "source": {
-      "provider": "garmin",
-      "device": null
-    }
-  }
-}
-```
 
 ### Timeseries events (all share the same shape)
 

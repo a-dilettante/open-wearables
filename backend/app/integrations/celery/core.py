@@ -111,9 +111,18 @@ def create_celery() -> Celery:
             "sdk_sync": {},
             "garmin_sync": {},
             "webhook_sync": {},
+            "provider_sync": {},
+            "outgoing_webhooks": {},
         },
         task_routes={
             "app.integrations.celery.tasks.process_sdk_upload_task.process_sdk_upload": {"queue": "sdk_sync"},
+            "app.integrations.celery.tasks.sync_vendor_data_task.sync_vendor_data": {"queue": "provider_sync"},
+            "app.integrations.celery.tasks.emit_webhook_event_task.emit_webhook_event": {"queue": "outgoing_webhooks"},
+            "app.integrations.celery.tasks.historical_sync_task.drain_historical_sync_batches": {"queue": "sdk_sync"},
+            "app.integrations.celery.tasks.historical_sync_task.drain_historical_sync_outbox": {"queue": "sdk_sync"},
+            "app.integrations.celery.tasks.garmin.historical_callback_task.drain_historical_callback_receipts": {
+                "queue": "garmin_sync"
+            },
         },
     )
 
@@ -145,6 +154,26 @@ def create_celery() -> Celery:
             "args": (),
             "kwargs": {},
         },
+        "drain-durable-historical-sync": {
+            "task": "app.integrations.celery.tasks.historical_sync_task.drain_historical_sync_batches",
+            "schedule": 30.0,
+            "args": (),
+            "kwargs": {"limit": 10},
+        },
+        "deliver-durable-historical-sync-to-circle": {
+            "task": "app.integrations.celery.tasks.historical_sync_task.drain_historical_sync_outbox",
+            "schedule": 30.0,
+            "args": (),
+            "kwargs": {"limit": 10},
+        },
+        "drain-durable-garmin-historical-callbacks": {
+            "task": (
+                "app.integrations.celery.tasks.garmin.historical_callback_task.drain_historical_callback_receipts"
+            ),
+            "schedule": 30.0,
+            "args": (),
+            "kwargs": {"limit": 10},
+        },
         "run-daily-archival": {
             "task": "app.integrations.celery.tasks.archival_task.run_daily_archival",
             "schedule": crontab(hour=3, minute=0),  # Daily at 03:00 UTC
@@ -166,6 +195,15 @@ def create_celery() -> Celery:
         "renew-oura-webhooks-monthly": {
             "task": "app.integrations.celery.tasks.renew_oura_webhooks_task.renew_oura_webhooks",
             "schedule": crontab(day_of_month=1, hour=0, minute=0),  # 1st of each month at 00:00 UTC
+            "args": (),
+            "kwargs": {},
+        },
+        "sweep-expired-workout-detail-uploads": {
+            "task": "app.integrations.celery.tasks.workout_detail_sweep_task.sweep_expired_workout_detail_uploads",
+            # Hourly at :20, off the top of the hour the other jobs share.
+            # Staged chunks hold precise location data past their TTL until this
+            # runs, so it is deliberately more frequent than daily archival.
+            "schedule": crontab(minute=20),
             "args": (),
             "kwargs": {},
         },

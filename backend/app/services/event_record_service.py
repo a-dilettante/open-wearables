@@ -137,6 +137,24 @@ class EventRecordService(
                 self._emit_event_record_webhook(record, data_source, detail)
 
         return result
+    def create_and_flush(
+        self, db_session: DbSession, record: EventRecordCreate
+    ) -> EventRecord:
+        """Create a record without committing the caller-owned transaction."""
+        return self.crud.create_and_flush(db_session, record)
+
+    def create_detail_and_flush(
+        self,
+        db_session: DbSession,
+        detail: EventRecordDetailCreate,
+        detail_type: DetailType = "workout",
+    ) -> EventRecordDetail:
+        """Create record detail without committing the caller-owned transaction."""
+        return self.event_record_detail_repo.create_and_flush(db_session, detail, detail_type=detail_type)
+
+    def delete_and_flush(self, db_session: DbSession, record: EventRecord) -> None:
+        """Delete a record without committing the caller-owned transaction."""
+        self.crud.delete_flush(db_session, record)
 
     @staticmethod
     def _to_local(dt: datetime, zone_offset: str | None) -> datetime:
@@ -693,6 +711,55 @@ class EventRecordService(
             device_type=data_source.device_type,
         )
 
+    def build_workout_summary(
+        self,
+        record: EventRecord,
+        data_source: DataSource,
+        avg_heart_rate_bpm: int | None,
+    ) -> Workout:
+        """The canonical workout summary shape.
+
+        One builder for every surface that renders a workout. The stored
+        workout-owned detail endpoint embeds this verbatim, so a consumer never
+        has to reconcile two different renderings of the same session.
+        """
+        details: WorkoutDetails | None = record.workout_detail
+
+        return Workout(
+            id=record.id,
+            external_id=record.external_id,
+            type=record.type or "unknown",
+            name=None,  # Not in EventRecord currently
+            start_time=record.start_datetime,
+            end_time=record.end_datetime,
+            zone_offset=record.zone_offset,
+            duration_seconds=record.duration_seconds,
+            source=self._map_source(data_source),
+            calories_kcal=float(details.energy_burned) if details and details.energy_burned else None,
+            distance_meters=float(details.distance) if details and details.distance else None,
+            avg_heart_rate_bpm=avg_heart_rate_bpm,
+            max_heart_rate_bpm=details.heart_rate_max if details else None,
+            avg_pace_sec_per_km=None,  # Derived or in details?
+            elevation_gain_meters=float(details.total_elevation_gain)
+            if details and details.total_elevation_gain
+            else None,
+        )
+
+    def workout_summary(
+        self,
+        db_session: DbSession,
+        record: EventRecord,
+        data_source: DataSource,
+    ) -> Workout:
+        """One workout's summary, resolving average heart rate on the way.
+
+        The list route batches the heart-rate resolution across a page; a single
+        workout goes through the same helper with a one-element batch so both
+        paths answer with the same number.
+        """
+        computed = self._resolve_avg_hr(db_session, [record])
+        return self.build_workout_summary(record, data_source, computed.get(record.id))
+
     @handle_exceptions
     def get_workouts(
         self,
@@ -741,29 +808,10 @@ class EventRecordService(
 
         computed_hr = self._resolve_avg_hr(db_session, [r for r, _ in records])
 
-        data = []
-        for record, data_source in records:
-            details: WorkoutDetails | None = record.workout_detail
-
-            workout = Workout(
-                id=record.id,
-                type=record.type or "unknown",
-                name=None,  # Not in EventRecord currently
-                start_time=record.start_datetime,
-                end_time=record.end_datetime,
-                zone_offset=record.zone_offset,
-                duration_seconds=record.duration_seconds,
-                source=self._map_source(data_source),
-                calories_kcal=float(details.energy_burned) if details and details.energy_burned else None,
-                distance_meters=float(details.distance) if details and details.distance else None,
-                avg_heart_rate_bpm=computed_hr.get(record.id),
-                max_heart_rate_bpm=details.heart_rate_max if details else None,
-                avg_pace_sec_per_km=None,  # Derived or in details?
-                elevation_gain_meters=float(details.total_elevation_gain)
-                if details and details.total_elevation_gain
-                else None,
-            )
-            data.append(workout)
+        data = [
+            self.build_workout_summary(record, data_source, computed_hr.get(record.id))
+            for record, data_source in records
+        ]
 
         return PaginatedResponse(
             data=data,
@@ -811,6 +859,7 @@ class EventRecordService(
 
         return WorkoutDetailed(
             id=record.id,
+            external_id=record.external_id,
             type=record.type or "unknown",
             name=None,
             start_time=record.start_datetime,

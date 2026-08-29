@@ -4,12 +4,11 @@ Strava sends notify-only webhooks: a lightweight payload containing the athlete
 ID, object ID, and aspect type. Full activity data must be fetched via
 GET /activities/{id}.
 
-Signature scheme
-----------------
-  Header   : X-Strava-Signature: t=<unix_ts>,v1=<hex_digest>
-  Message  : {t}.{raw_request_body}
-  Algorithm: HMAC-SHA256(strava_client_secret, message)
-  Tolerance: settings.strava_webhook_signature_tolerance_seconds (default 300)
+Authenticity
+------------
+  Strava does not sign webhook events — no signature header is sent with an
+  event POST. Authenticity rests on the challenge handshake below: only a
+  server holding the verify token could have registered this callback URL.
 
 Challenge verification
 -----------------------
@@ -32,7 +31,6 @@ See: https://developers.strava.com/docs/webhooks/
 
 import json
 import logging
-import time
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -73,31 +71,13 @@ class StravaWebhookHandler(BaseWebhookHandler):
     # ------------------------------------------------------------------
 
     def verify_signature(self, request: Request, body: bytes) -> bool:
-        """Validate timestamp from X-Strava-Signature; skip HMAC.
+        """Accept the event: Strava does not sign webhook deliveries.
 
-        Security relies on the hub.challenge handshake at subscription time.
-        Replays are rejected using the timestamp in X-Strava-Signature.
+        Strava sends no signature header on event POSTs, so there is nothing
+        to verify here. Authenticity rests on the hub.challenge handshake
+        performed at subscription time — only a server holding the verify
+        token could have registered this callback URL.
         """
-        header = request.headers.get("X-Strava-Signature", "")
-        if not header:
-            return False
-
-        try:
-            parts = dict(p.split("=", 1) for p in header.split(","))
-            timestamp = int(parts["t"])
-        except (KeyError, ValueError):
-            return False
-
-        if abs(time.time() - timestamp) > settings.strava_webhook_signature_tolerance_seconds:
-            log_structured(
-                logger,
-                "warning",
-                "Strava webhook timestamp outside tolerance window",
-                provider="strava",
-                action="webhook_signature_expired",
-            )
-            return False
-
         return True
 
     def parse_payload(self, body: bytes) -> StravaWebhookEvent:

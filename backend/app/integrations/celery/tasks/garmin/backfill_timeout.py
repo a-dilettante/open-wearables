@@ -7,11 +7,14 @@ for classifying errors that should stop the entire backfill chain.
 from datetime import datetime, timezone
 from logging import getLogger
 from typing import Any
+from uuid import UUID
 
 from celery import shared_task
 
+from app.database import SessionLocal
 from app.integrations.celery.tasks.garmin.backfill_task import trigger_next_pending_type
 from app.integrations.redis_client import get_redis_client
+from app.schemas.historical_cloud_sync import HistoricalProviderRequestState
 from app.services.providers.garmin.backfill_config import (
     DELAY_BETWEEN_TYPES,
     TRIGGERED_TIMEOUT_SECONDS,
@@ -30,6 +33,7 @@ from app.services.providers.garmin.backfill_state import (
     record_timed_out_entry,
     update_window_cell,
 )
+from app.services.providers.garmin.historical_orchestration import load_request, timeout_request
 from app.utils.structured_logging import log_structured
 
 logger = getLogger(__name__)
@@ -80,14 +84,40 @@ def _finalize_chain_stop(user_id: str, current_window: int, error_msg: str) -> N
 
 
 @shared_task
-def check_triggered_timeout(user_id: str, data_type: str) -> dict[str, Any]:
+def check_triggered_timeout(request_or_user_id: str, data_type: str | None = None) -> dict[str, Any]:
     """Check if a triggered type has timed out and mark it as timed_out.
 
     Scheduled by trigger_backfill_for_type with countdown=TRIGGERED_TIMEOUT_SECONDS.
     If the type is still "triggered" after the timeout, it means Garmin never sent
     a webhook (e.g., user has no data for this type).
     """
-    user_id_str = str(user_id)
+    durable_request_id: UUID | None = None
+    if data_type is None:
+        try:
+            durable_request_id = UUID(request_or_user_id)
+        except ValueError as exc:
+            return {"error": f"Invalid request_id: {exc}"}
+        with SessionLocal() as db:
+            request = load_request(db, durable_request_id)
+            if request is None:
+                return {"error": "Historical provider request not found"}
+            if request.state not in {
+                HistoricalProviderRequestState.PROVIDER_ACCEPTED.value,
+                HistoricalProviderRequestState.RECEIVING.value,
+                HistoricalProviderRequestState.PAUSED.value,
+            }:
+                return {"status": "already_resolved", "current_status": request.state}
+            now = datetime.now(timezone.utc)
+            if now < request.deadline_at:
+                remaining = int((request.deadline_at - now).total_seconds()) + 1
+                check_triggered_timeout.apply_async(args=[str(request.id)], countdown=remaining)
+                return {"status": "rescheduled", "remaining": remaining}
+            user_id_str = str(request.user_id)
+            data_type = request.request_type
+            timeout_request(db, request)
+    else:
+        user_id_str = str(request_or_user_id)
+
     trace_id = get_trace_id(user_id_str)
     type_trace_id = get_trace_id(user_id_str, data_type)
 
@@ -108,7 +138,7 @@ def check_triggered_timeout(user_id: str, data_type: str) -> dict[str, Any]:
 
     status = get_redis_client().get(_get_key(user_id_str, "types", data_type, "status"))
 
-    if status != "triggered":
+    if durable_request_id is None and status != "triggered":
         log_structured(
             logger,
             "info",
@@ -123,7 +153,7 @@ def check_triggered_timeout(user_id: str, data_type: str) -> dict[str, Any]:
         return {"status": "already_resolved", "current_status": status}
 
     triggered_at_str = get_redis_client().get(_get_key(user_id_str, "types", data_type, "triggered_at"))
-    if triggered_at_str:
+    if durable_request_id is None and triggered_at_str:
         triggered_at = datetime.fromisoformat(triggered_at_str)  # ty:ignore[invalid-argument-type]
         elapsed = (datetime.now(timezone.utc) - triggered_at).total_seconds()
         if elapsed < TRIGGERED_TIMEOUT_SECONDS:

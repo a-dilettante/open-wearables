@@ -35,6 +35,11 @@ from .garmin.backfill_trigger import (
     trigger_backfill_for_type as trigger_garmin_backfill_for_type,
 )
 from .garmin.gc_task import gc_stuck_backfills
+from .garmin.historical_callback_task import (
+    drain_historical_callback_receipts,
+    process_historical_callback_receipt,
+)
+from .historical_sync_task import drain_historical_sync_batches, drain_historical_sync_outbox
 from .periodic_sync_task import sync_all_users
 from .process_aws_upload_task import complete_and_process_aws_upload, process_aws_upload
 from .process_sdk_upload_task import process_sdk_upload
@@ -46,6 +51,7 @@ from .seed_data_task import generate_seed_data
 from .send_email_task import send_invitation_email_task
 from .sync_vendor_data_task import sync_vendor_data
 from .webhook_push_task import process_webhook_push
+from .workout_detail_sweep_task import sweep_expired_workout_detail_uploads
 
 __all__ = [
     # Garmin backfill (30-day webhook-based sync)
@@ -60,6 +66,10 @@ __all__ = [
     "set_garmin_cancel_flag",
     "is_garmin_backfill_cancelled",
     "gc_stuck_backfills",
+    "process_historical_callback_receipt",
+    "drain_historical_callback_receipts",
+    "drain_historical_sync_batches",
+    "drain_historical_sync_outbox",
     # Archival
     "run_daily_archival",
     # Apple XML multipart uploads
@@ -83,4 +93,6 @@ __all__ = [
     "renew_oura_webhooks",
     # Outgoing webhooks
     "emit_webhook_event",
+    # iOS workout-owned detail staging TTL
+    "sweep_expired_workout_detail_uploads",
 ]

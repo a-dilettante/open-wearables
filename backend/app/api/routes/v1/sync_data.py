@@ -16,8 +16,17 @@ from app.integrations.celery.tasks import (
     trigger_garmin_backfill_for_type,
 )
 from app.schemas.enums import ProviderName
+from app.schemas.historical_cloud_sync import HistoricalPullRequestProjection
 from app.services import ApiKeyDep
+from app.services.historical_cloud_sync_service import (
+    HistoricalCloudSyncConflictError,
+    historical_cloud_sync_service,
+)
 from app.services.providers.factory import ProviderFactory
+from app.services.providers.historical_pull_orchestration import (
+    create_or_join_historical_pull,
+    historical_pull_run_id,
+)
 from app.utils.exceptions import UnsupportedProviderError
 from app.utils.sync_params import build_sync_params
 
@@ -333,7 +342,9 @@ def retry_garmin_backfill_type(
 def sync_historical_data(
     provider: Annotated[ProviderName, Path(description="Data provider")],
     user_id: UUID,
+    db: DbSession,
     _api_key: ApiKeyDep,
+    request_id: Annotated[UUID, Query(description="Circle historical sync session ID")],
     days: Annotated[
         int,
         Query(
@@ -350,32 +361,58 @@ def sync_historical_data(
     webhook backfill, etc.). The ``days`` parameter may be ignored by
     providers that enforce their own limits.
 
-    **Automatic historical sync on connect (grace period)**
+    **Optional historical sync on connect**
 
     v0.4.2 introduced this endpoint as the canonical, opt-in way to
     backfill historical data - the long-term goal is that connecting a
     provider only sets up live sync, and history is pulled on demand.
 
-    To make migration painless, the pre-0.4.2 behaviour is kept for now
-    behind a grace-period flag (``HISTORICAL_SYNC_ON_CONNECT``, default:
-    ``true``): a historical sync is auto-dispatched after a successful
+    Standalone deployments may opt into the legacy behaviour with
+    ``HISTORICAL_SYNC_ON_CONNECT=true`` (default: ``false``). When enabled,
+    a historical sync is auto-dispatched after a successful
     OAuth callback (up to 90 days for pull-based providers; up to 30
     days for Garmin, whose webhook-based backfill is capped at 30 days
     from the user's consent date).
 
-    Once your integration calls this endpoint explicitly, set
-    ``HISTORICAL_SYNC_ON_CONNECT=false``. The flag will default to
-    ``false`` in a future release and is planned for removal afterwards.
+    Orchestrators should leave the flag disabled and call this endpoint
+    explicitly so only one staged backfill owns each requested window.
     """
     strategy = factory.get_provider(provider.value)
 
     try:
+        if strategy.capabilities.rest_pull:
+            dispatch = create_or_join_historical_pull(
+                db,
+                user_id=user_id,
+                provider=provider,
+                circle_request_id=request_id,
+                days=days,
+            )
+            request = dispatch.request
+            run_id = dispatch.run_id
+            return {
+                "success": True,
+                "provider": provider.value,
+                "user_id": str(user_id),
+                "method": "pull_api",
+                "request_id": str(request.id),
+                "run_id": run_id,
+                "task_id": run_id,
+                "state": request.state,
+                "replayed": dispatch.replayed,
+                "coalesced": dispatch.coalesced,
+                "days": int((request.requested_to - request.requested_from).total_seconds() // 86400),
+                "start_date": request.requested_from.isoformat(),
+                "end_date": request.requested_to.isoformat(),
+            }
         result = strategy.start_historical_sync(user_id, days)
     except UnsupportedProviderError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=exc.detail,
         )
+    except (HistoricalCloudSyncConflictError, ValueError) as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
 
     return {
         "success": True,
@@ -388,3 +425,25 @@ def sync_historical_data(
         **({"start_date": result.start_date} if result.start_date is not None else {}),
         **({"end_date": result.end_date} if result.end_date is not None else {}),
     }
+
+
+@router.get(
+    "/{provider}/users/{user_id}/sync/historical/requests/{request_id}",
+)
+def get_historical_pull_request(
+    provider: Annotated[ProviderName, Path(description="Data provider")],
+    user_id: UUID,
+    request_id: UUID,
+    db: DbSession,
+    _api_key: ApiKeyDep,
+) -> HistoricalPullRequestProjection:
+    request = historical_cloud_sync_service.requests.get(db, request_id)
+    if request is None or request.user_id != user_id or request.provider != provider.value:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Historical request not found")
+    return HistoricalPullRequestProjection.model_validate(
+        {
+            **request.__dict__,
+            "run_id": historical_pull_run_id(request.id),
+            "task_id": historical_pull_run_id(request.id),
+        }
+    )

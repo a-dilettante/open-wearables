@@ -8,6 +8,7 @@ Timeout detection lives in ``backfill_timeout``.
 Redis state management lives in ``app.services.providers.garmin.backfill_state``.
 """
 
+from datetime import timedelta
 from logging import getLogger
 from typing import Any
 from uuid import UUID
@@ -20,6 +21,7 @@ from app.integrations.redis_client import get_redis_client
 from app.repositories.user_connection_repository import UserConnectionRepository
 from app.schemas.sync_status import SyncSource, SyncStatus
 from app.services.providers.garmin.backfill_config import (
+    BACKFILL_CHUNK_DAYS,
     BACKFILL_DATA_TYPES,
     BACKFILL_WINDOW_COUNT,
     DELAY_BETWEEN_TYPES,
@@ -51,6 +53,10 @@ from app.services.providers.garmin.backfill_state import (
     setup_retry_window,
     update_window_cell,
 )
+from app.services.providers.garmin.historical_orchestration import (
+    create_or_resume_cloud_session,
+    create_window_request,
+)
 from app.services.sync_coordination import (
     clear_secondaries,
     get_secondary_user_ids,
@@ -63,6 +69,41 @@ from app.services.sync_status_service import cancelled, completed, progress, sta
 from app.utils.structured_logging import log_structured
 
 logger = getLogger(__name__)
+
+
+def _provider_identity(connection: Any, user_id: str) -> str:
+    provider_user_id = connection.provider_user_id
+    return provider_user_id if isinstance(provider_user_id, str) and provider_user_id else f"user:{user_id}"
+
+
+def _queue_durable_type_request(
+    user_id: str, data_type: str, *, window_index: int, countdown: int
+) -> str:
+    """Persist the provider request, then enqueue only its durable identity."""
+    with SessionLocal() as db:
+        user_uuid = UUID(user_id)
+        connection = UserConnectionRepository().get_by_user_and_provider(db, user_uuid, "garmin")
+        if connection is None:
+            raise ValueError("No Garmin connection")
+        provider_user_id = _provider_identity(connection, user_id)
+        session = create_or_resume_cloud_session(
+            db, user_id=user_uuid, provider_user_id=provider_user_id
+        )
+        requested_to = session.requested_to - timedelta(days=window_index * BACKFILL_CHUNK_DAYS)
+        requested_from = max(
+            session.requested_from, requested_to - timedelta(days=BACKFILL_CHUNK_DAYS)
+        )
+        request = create_window_request(
+            db,
+            session=session,
+            provider_user_id=provider_user_id,
+            data_type=data_type,
+            requested_from=requested_from,
+            requested_to=requested_to,
+            window_index=window_index,
+        )
+    trigger_backfill_for_type.apply_async(args=[str(request.id)], countdown=countdown)
+    return str(request.id)
 
 
 def _release_shared_backfill_primary(user_id: str, *, overall_status: SyncStatus = SyncStatus.SUCCESS) -> None:
@@ -153,6 +194,12 @@ def start_full_backfill(user_id: str) -> dict[str, Any]:
                 scope=connection.scope,
             )
             return {"status": "skipped", "reason": "HISTORICAL_DATA_EXPORT permission not granted"}
+        provider_user_id = _provider_identity(connection, user_id)
+        create_or_resume_cloud_session(
+            db,
+            user_id=UUID(user_id),
+            provider_user_id=provider_user_id,
+        )
 
     # Reject re-trigger if permanently failed
     if get_redis_client().get(_get_key(user_id, "permanently_failed")) == "1":
@@ -301,7 +348,9 @@ def start_full_backfill(user_id: str) -> dict[str, Any]:
         )
 
         if pending:
-            trigger_backfill_for_type.apply_async(args=[user_id, pending[0]], countdown=1)
+            _queue_durable_type_request(
+                user_id, pending[0], window_index=current_window, countdown=1
+            )
         else:
             trigger_next_pending_type.apply_async(args=[user_id], countdown=1)
 
@@ -345,7 +394,7 @@ def start_full_backfill(user_id: str) -> dict[str, Any]:
         reset_type_status(user_id, data_type)
 
     first_type = BACKFILL_DATA_TYPES[0]
-    trigger_backfill_for_type.apply_async(args=[user_id, first_type], countdown=1)
+    _queue_durable_type_request(user_id, first_type, window_index=0, countdown=1)
 
     return {
         "status": "started",
@@ -410,8 +459,10 @@ def trigger_next_pending_type(user_id: str) -> dict[str, Any]:
                 setup_retry_window(user_id, next_entry["window"])
                 get_redis_client().setex(_get_key(user_id, "retry_current_type"), REDIS_TTL, next_entry["type"])
                 reset_type_status(user_id, next_entry["type"])
-                trigger_backfill_for_type.apply_async(
-                    args=[user_id, next_entry["type"]],
+                _queue_durable_type_request(
+                    user_id,
+                    next_entry["type"],
+                    window_index=next_entry["window"],
                     countdown=DELAY_BETWEEN_TYPES,
                 )
                 log_structured(
@@ -476,7 +527,12 @@ def trigger_next_pending_type(user_id: str) -> dict[str, Any]:
                 metadata={"trace_id": trace_id, "window": current_window, "total_windows": total_windows},
             )
             first_type = BACKFILL_DATA_TYPES[0]
-            trigger_backfill_for_type.apply_async(args=[user_id, first_type], countdown=DELAY_BETWEEN_TYPES)
+            _queue_durable_type_request(
+                user_id,
+                first_type,
+                window_index=current_window,
+                countdown=DELAY_BETWEEN_TYPES,
+            )
             return {"status": "advancing_window", "window": current_window}
 
         retry_entries = get_retry_targets(user_id)
@@ -491,8 +547,10 @@ def trigger_next_pending_type(user_id: str) -> dict[str, Any]:
                     first_entry["type"],
                 )
                 reset_type_status(user_id, first_entry["type"])
-                trigger_backfill_for_type.apply_async(
-                    args=[user_id, first_entry["type"]],
+                _queue_durable_type_request(
+                    user_id,
+                    first_entry["type"],
+                    window_index=first_entry["window"],
                     countdown=DELAY_BETWEEN_TYPES,
                 )
                 log_structured(
@@ -545,7 +603,12 @@ def trigger_next_pending_type(user_id: str) -> dict[str, Any]:
         remaining=len(pending_types),
     )
 
-    trigger_backfill_for_type.apply_async(args=[user_id, next_type], countdown=DELAY_BETWEEN_TYPES)
+    _queue_durable_type_request(
+        user_id,
+        next_type,
+        window_index=get_current_window(user_id),
+        countdown=DELAY_BETWEEN_TYPES,
+    )
 
     return {"status": "continuing", "next_type": next_type, "pending_count": len(pending_types)}
 

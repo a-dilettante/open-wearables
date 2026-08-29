@@ -95,9 +95,9 @@ def oauth_callback(
     # timestamp as its live-sync cursor and won't attempt to pull all history.
     user_connection_service.stamp_last_synced_at(db, oauth_state.user_id, provider.value)
 
-    # Grace-period flag: automatically kick off a historical sync so integrators
-    # who haven't yet adopted the explicit /sync/historical call still get backfill.
-    # Controlled by HISTORICAL_SYNC_ON_CONNECT (default: true).
+    # Optional standalone mode. Orchestrators such as Circle leave this disabled
+    # and dispatch the staged historical windows explicitly.
+    # Controlled by HISTORICAL_SYNC_ON_CONNECT (default: false).
     if settings.historical_sync_on_connect:
         caps = strategy.capabilities
         if caps.webhook_callback:

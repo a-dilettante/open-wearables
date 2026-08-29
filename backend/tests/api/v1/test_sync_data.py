@@ -8,6 +8,7 @@ Tests the following endpoints:
 
 from collections.abc import Generator
 from unittest.mock import MagicMock, patch
+from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
@@ -231,6 +232,7 @@ class TestSyncHistoricalEndpoint:
         api_key = ApiKeyFactory()
 
         mock_strategy = MagicMock()
+        mock_strategy.capabilities.rest_pull = False
         mock_strategy.start_historical_sync.return_value = HistoricalSyncResult(
             task_id="task-abc",
             method="pull_api",
@@ -244,6 +246,7 @@ class TestSyncHistoricalEndpoint:
         response = client.post(
             f"/api/v1/providers/oura/users/{user.id}/sync/historical",
             headers={"X-Open-Wearables-API-Key": api_key.id},
+            params={"request_id": str(uuid4())},
         )
 
         assert response.status_code == 200
@@ -262,6 +265,7 @@ class TestSyncHistoricalEndpoint:
         api_key = ApiKeyFactory()
 
         mock_strategy = MagicMock()
+        mock_strategy.capabilities.rest_pull = False
         mock_strategy.start_historical_sync.return_value = HistoricalSyncResult(
             task_id="task-xyz",
             method="pull_api",
@@ -273,7 +277,7 @@ class TestSyncHistoricalEndpoint:
         response = client.post(
             f"/api/v1/providers/oura/users/{user.id}/sync/historical",
             headers={"X-Open-Wearables-API-Key": api_key.id},
-            params={"days": 30},
+            params={"days": 30, "request_id": str(uuid4())},
         )
 
         assert response.status_code == 200
@@ -287,12 +291,14 @@ class TestSyncHistoricalEndpoint:
         api_key = ApiKeyFactory()
 
         mock_strategy = MagicMock()
+        mock_strategy.capabilities.rest_pull = False
         mock_strategy.start_historical_sync.side_effect = UnsupportedProviderError("apple", "historical sync")
         mock_provider_factory.get_provider.return_value = mock_strategy
 
         response = client.post(
             f"/api/v1/providers/apple/users/{user.id}/sync/historical",
             headers={"X-Open-Wearables-API-Key": api_key.id},
+            params={"request_id": str(uuid4())},
         )
 
         assert response.status_code == 400
@@ -302,6 +308,17 @@ class TestSyncHistoricalEndpoint:
         """Missing API key should return 401."""
         user = UserFactory()
 
-        response = client.post(f"/api/v1/providers/oura/users/{user.id}/sync/historical")
+        response = client.post(
+            f"/api/v1/providers/oura/users/{user.id}/sync/historical",
+            params={"request_id": str(uuid4())},
+        )
 
         assert response.status_code == 401
+
+    def test_openapi_exposes_required_request_id_and_exact_request_projection(self, client: TestClient) -> None:
+        schema = client.get("/openapi.json").json()
+        post_path = schema["paths"]["/api/v1/providers/{provider}/users/{user_id}/sync/historical"]["post"]
+        request_id = next(item for item in post_path["parameters"] if item["name"] == "request_id")
+
+        assert request_id["required"] is True
+        assert "/api/v1/providers/{provider}/users/{user_id}/sync/historical/requests/{request_id}" in schema["paths"]

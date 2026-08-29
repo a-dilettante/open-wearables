@@ -60,6 +60,74 @@ class TestApplicationServiceCreate:
         assert app.updated_at is not None
 
 
+class TestApplicationServiceSeed:
+    """Tests for idempotent application bootstrap credentials."""
+
+    def test_creates_application_with_configured_credentials(self, db: Session) -> None:
+        developer = DeveloperFactory()
+
+        app, created = application_service.ensure_seeded_application(
+            db,
+            developer.id,
+            app_id="app_stable_local_id",
+            app_secret="secret_stable_local_value",
+            name="Local Mobile App",
+        )
+
+        assert created is True
+        assert app.app_id == "app_stable_local_id"
+        assert app.app_secret_hash != "secret_stable_local_value"
+        assert application_service.validate_credentials(db, app.app_id, "secret_stable_local_value").id == app.id
+
+    def test_is_idempotent_for_matching_credentials(self, db: Session) -> None:
+        developer = DeveloperFactory()
+        first, first_created = application_service.ensure_seeded_application(
+            db,
+            developer.id,
+            app_id="app_stable_local_id",
+            app_secret="secret_stable_local_value",
+            name="Local Mobile App",
+        )
+
+        second, second_created = application_service.ensure_seeded_application(
+            db,
+            developer.id,
+            app_id="app_stable_local_id",
+            app_secret="secret_stable_local_value",
+            name="Renamed Local App",
+        )
+
+        assert first_created is True
+        assert second_created is False
+        assert second.id == first.id
+        assert second.name == "Local Mobile App"
+        assert len(application_service.list_applications(db, developer.id)) == 1
+
+    def test_rejects_mismatched_secret_without_leaking_or_rotating(self, db: Session) -> None:
+        developer = DeveloperFactory()
+        app, _ = application_service.ensure_seeded_application(
+            db,
+            developer.id,
+            app_id="app_stable_local_id",
+            app_secret="secret_original_value",
+            name="Local Mobile App",
+        )
+
+        with pytest.raises(ValueError, match="Configured secret does not match") as exc_info:
+            application_service.ensure_seeded_application(
+                db,
+                developer.id,
+                app_id=app.app_id,
+                app_secret="secret_mismatched_value",
+                name="Local Mobile App",
+            )
+
+        error = str(exc_info.value)
+        assert "secret_original_value" not in error
+        assert "secret_mismatched_value" not in error
+        assert application_service.validate_credentials(db, app.app_id, "secret_original_value").id == app.id
+
+
 class TestApplicationServiceValidate:
     """Tests for validating application credentials."""
 

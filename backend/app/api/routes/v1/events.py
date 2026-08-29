@@ -4,6 +4,7 @@ from uuid import UUID
 from fastapi import APIRouter, HTTPException, Query, status
 
 from app.database import DbSession
+from app.schemas.enums import ProviderName
 from app.schemas.model_crud.activities import EventRecordQueryParams
 from app.schemas.responses.activity import (
     MenstrualCycleRecord,
@@ -26,6 +27,7 @@ def list_workouts(
     db: DbSession,
     _api_key: ApiKeyDep,
     record_type: str | None = None,
+    provider: ProviderName | None = None,
     cursor: str | None = None,
     limit: Annotated[int, Query(ge=1, le=100)] = 50,
 ) -> PaginatedResponse[Workout]:
@@ -36,6 +38,7 @@ def list_workouts(
         cursor=cursor,
         limit=limit,
         record_type=record_type,
+        provider=provider.value if provider is not None else None,
     )
     return event_record_service.get_workouts(db, user_id, params)
 

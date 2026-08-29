@@ -50,8 +50,58 @@ class DeviceStateEvent(BaseModel):
     totalRamBytes: int | None = None
 
 
+class EnrichmentPassStartEvent(BaseModel):
+    """A workout-detail enrichment pass began."""
+
+    eventType: Literal["enrichment_pass_start"]
+    timestamp: datetime
+    schemaVersion: int | None = None
+    # observer | manual | foreground | sync — kept open so a new trigger cannot 400 a batch.
+    reason: str | None = None
+
+
+class EnrichmentPassSkippedEvent(BaseModel):
+    """A pass declined to run. Most often the device has not been unlocked since boot,
+    so HealthKit would return empty families over good published data."""
+
+    eventType: Literal["enrichment_pass_skipped"]
+    timestamp: datetime
+    schemaVersion: int | None = None
+    reason: str | None = None
+    cause: str | None = None
+
+
+class EnrichmentPassEndEvent(BaseModel):
+    """A pass finished. Carries the only server-visible signal of what HealthKit
+    actually yielded, so an all-zero routePoints across many passes is the symptom
+    of a route family that is never being collected.
+
+    Every metric is optional: this endpoint is diagnostic, and a stricter contract is
+    what previously rejected the whole batch when the SDK added these event types.
+    """
+
+    eventType: Literal["enrichment_pass_end"]
+    timestamp: datetime
+    schemaVersion: int | None = None
+    reason: str | None = None
+    durationMs: int | None = None
+    collected: int | None = Field(None, ge=0)
+    routePoints: int | None = Field(None, ge=0)
+    heartRatePoints: int | None = Field(None, ge=0)
+    uncompressedBytes: int | None = Field(None, ge=0)
+    routePending: int | None = Field(None, ge=0)
+    historicalProgress: int | None = Field(None, ge=0, le=100)
+    countsByState: dict[str, int] = Field(default_factory=dict)
+    errorClasses: list[str] = Field(default_factory=list)
+
+
 SDKLogEvent = Annotated[
-    HistoricalDataSyncStartEvent | HistoricalDataTypeSyncEndEvent | DeviceStateEvent,
+    HistoricalDataSyncStartEvent
+    | HistoricalDataTypeSyncEndEvent
+    | DeviceStateEvent
+    | EnrichmentPassStartEvent
+    | EnrichmentPassSkippedEvent
+    | EnrichmentPassEndEvent,
     Field(discriminator="eventType"),
 ]
 

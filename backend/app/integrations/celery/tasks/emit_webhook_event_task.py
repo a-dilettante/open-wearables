@@ -24,6 +24,8 @@ logger = getLogger(__name__)
     max_retries=2,
     default_retry_delay=5,
     acks_late=True,
+    ignore_result=True,
+    compression="gzip",
 )
 def emit_webhook_event(
     self: Any,

@@ -11,8 +11,10 @@ from app.database import SessionLocal
 from app.repositories.provider_settings_repository import ProviderSettingsRepository
 from app.repositories.user_connection_repository import UserConnectionRepository
 from app.schemas.auth import LiveSyncMode
+from app.schemas.historical_cloud_sync import HistoricalProviderRequestState
 from app.schemas.responses.upload import ProviderSyncResult, SyncVendorDataResult
 from app.schemas.sync_status import SyncSource, SyncStage, SyncStatus
+from app.services.historical_cloud_sync_service import historical_cloud_sync_service
 from app.services.providers.factory import ProviderFactory
 from app.services.sync_coordination import release_primary, release_stale_primary, try_become_primary
 from app.services.sync_status_service import completed, failed, new_run_id, progress, started
@@ -58,6 +60,8 @@ def sync_vendor_data(
     end_date: str | None = None,
     providers: list[str] | None = None,
     is_historical: bool = False,
+    run_id: str | None = None,
+    historical_request_id: str | None = None,
     _skip_linked_fan_out: bool = False,
     _linked_primary_user_id: str | None = None,
 ) -> dict[str, Any]:
@@ -79,6 +83,7 @@ def sync_vendor_data(
     Returns:
         dict with sync results per provider
     """
+    requested_run_id = run_id
     factory = ProviderFactory()
     user_connection_repo = UserConnectionRepository()
     provider_settings_repo = ProviderSettingsRepository()
@@ -116,6 +121,14 @@ def sync_vendor_data(
 
     with SessionLocal() as db:
         try:
+            durable_request_id = UUID(historical_request_id) if historical_request_id else None
+            if durable_request_id is not None:
+                if not historical_cloud_sync_service.claim_pull_request(db, durable_request_id):
+                    result.message = "Historical request already claimed"
+                    return result.model_dump()
+                historical_cloud_sync_service.transition_request(
+                    db, durable_request_id, HistoricalProviderRequestState.RECEIVING
+                )
             connections = user_connection_repo.get_all_active_by_user(db, user_uuid)
 
             if providers:
@@ -148,6 +161,13 @@ def sync_vendor_data(
                     user_id=user_id,
                 )
                 result.message = "No active provider connections found"
+                if durable_request_id is not None:
+                    historical_cloud_sync_service.transition_request(
+                        db,
+                        durable_request_id,
+                        HistoricalProviderRequestState.FAILED,
+                        error_code="connection_not_found",
+                    )
                 return result.model_dump()
 
             log_structured(
@@ -169,7 +189,7 @@ def sync_vendor_data(
                     user_id=user_id,
                 )
 
-                run_id = new_run_id(prefix="pull")
+                run_id = requested_run_id or new_run_id(prefix="pull")
                 primary_uuid: UUID | None = None
                 if _linked_primary_user_id:
                     with suppress(ValueError):
@@ -515,6 +535,7 @@ def sync_vendor_data(
                         run_id=run_id,
                         error=str(e),
                         message=f"Sync from {provider_name} failed",
+                        primary_user_id=primary_uuid,
                         metadata={"is_historical": is_historical},
                     )
                     log_and_capture_error(
@@ -531,9 +552,24 @@ def sync_vendor_data(
                     result.errors[provider_name] = str(e)
                     continue
 
+            if durable_request_id is not None:
+                target = (
+                    HistoricalProviderRequestState.PARTIAL
+                    if result.errors
+                    else HistoricalProviderRequestState.COMPLETED
+                )
+                historical_cloud_sync_service.transition_request(db, durable_request_id, target)
             return result.model_dump()
 
         except Exception as e:
+            if historical_request_id:
+                with suppress(Exception):
+                    historical_cloud_sync_service.transition_request(
+                        db,
+                        UUID(historical_request_id),
+                        HistoricalProviderRequestState.FAILED,
+                        error_code="worker_error",
+                    )
             log_and_capture_error(
                 e,
                 logger,

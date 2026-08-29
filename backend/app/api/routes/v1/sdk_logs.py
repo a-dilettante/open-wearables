@@ -7,6 +7,8 @@ from fastapi import APIRouter, HTTPException, status
 from app.constants.series_types.sdk import get_series_type_from_metric_type
 from app.schemas.providers.mobile_sdk import (
     DeviceStateEvent,
+    EnrichmentPassEndEvent,
+    EnrichmentPassSkippedEvent,
     HistoricalDataSyncStartEvent,
     HistoricalDataTypeSyncEndEvent,
     SDKLogRequest,
@@ -51,6 +53,23 @@ def _event_fields(body: SDKLogRequest) -> dict[str, Any]:
                 fields |= {
                     "types_declared": len(populated),
                     "samples_expected": sum(count.count for count in populated),
+                }
+            case EnrichmentPassEndEvent():
+                # What HealthKit actually yielded. Without these the only record of a
+                # pass is that it happened, and a route family that never collects
+                # anything is indistinguishable from one that was never asked for.
+                fields |= {
+                    "enrichment_reason": event.reason,
+                    "enrichment_collected": event.collected,
+                    "route_points": event.routePoints,
+                    "heart_rate_points": event.heartRatePoints,
+                    "route_pending": event.routePending,
+                    "historical_progress": event.historicalProgress,
+                }
+            case EnrichmentPassSkippedEvent():
+                fields |= {
+                    "enrichment_reason": event.reason,
+                    "enrichment_skip_cause": event.cause,
                 }
             case HistoricalDataTypeSyncEndEvent() if flatten_outcome:
                 # Sleep and workout identifiers have no series type, so they keep the native one.

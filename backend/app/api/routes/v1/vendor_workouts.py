@@ -1,4 +1,4 @@
-from typing import Annotated
+from typing import Annotated, Any
 from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, Path, Query, status
@@ -116,3 +116,38 @@ def get_user_workout_detail(
     }
 
     return strategy.workouts.get_workout_detail_from_api(db, user_id, workout_id, **params)
+
+
+@router.get("/{provider}/users/{user_id}/workouts/{workout_id}/streams")
+def get_user_workout_streams(
+    provider: Annotated[ProviderName, Path(description="Workout data provider")],
+    user_id: UUID,
+    workout_id: str,
+    db: DbSession,
+    _api_key: ApiKeyDep,
+    keys: Annotated[
+        str | None,
+        Query(description="Comma-separated native stream types to fetch"),
+    ] = None,
+) -> list[dict[str, Any]]:
+    """Get native per-sample streams for a provider workout."""
+    strategy = factory.get_provider(provider.value)
+
+    if not strategy.workouts:
+        raise HTTPException(
+            status_code=status.HTTP_501_NOT_IMPLEMENTED,
+            detail=f"Provider '{provider.value}' does not support workout streams",
+        )
+
+    try:
+        return strategy.workouts.get_workout_streams_from_api(
+            db,
+            user_id,
+            workout_id,
+            keys=keys,
+        )
+    except NotImplementedError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_501_NOT_IMPLEMENTED,
+            detail=str(exc),
+        ) from exc

@@ -171,6 +171,70 @@ class TestAppleSDKImport:
         assert details.energy_burned == Decimal("180.00")  # 131.41 + 48.59
         assert details.total_elevation_gain == Decimal("15.57")
 
+    def test_partial_invalid_metrics_keep_original_indexes(
+        self,
+        db: Session,
+        import_service: ImportService,
+    ) -> None:
+        user = UserFactory()
+        payload = {
+            **SDK_ENVELOPE,
+            "data": {
+                "records": [
+                    {
+                        "id": "invalid-zero",
+                        "type": "HKQuantityTypeIdentifierStepCount",
+                        "unit": "count",
+                        "value": "not-a-number",
+                        "startDate": "2025-04-10T10:00:00Z",
+                        "endDate": "2025-04-10T10:01:00Z",
+                    },
+                    {
+                        "id": "valid-one",
+                        "type": "HKQuantityTypeIdentifierStepCount",
+                        "unit": "count",
+                        "value": 42,
+                        "startDate": "2025-04-10T11:00:00Z",
+                        "endDate": "2025-04-10T11:01:00Z",
+                    },
+                ]
+            },
+        }
+
+        result = import_service.load_data(db, payload, str(user.id))
+
+        assert [(item["collection"], item["index"]) for item in result["dropped"]] == [("records", 0)]
+        assert result["canonical_metrics"][0].input_item_keys == ["records:1"]
+
+    def test_duplicate_metric_identity_maps_every_original_input_key(
+        self,
+        db: Session,
+        import_service: ImportService,
+    ) -> None:
+        user = UserFactory()
+        payload = {
+            **SDK_ENVELOPE,
+            "data": {
+                "records": [
+                    {
+                        "id": f"duplicate-{index}",
+                        "type": "HKQuantityTypeIdentifierStepCount",
+                        "unit": "count",
+                        "value": 40 + index,
+                        "startDate": "2025-04-10T11:00:00Z",
+                        "endDate": "2025-04-10T11:01:00Z",
+                    }
+                    for index in range(2)
+                ]
+            },
+        }
+
+        result = import_service.load_data(db, payload, str(user.id))
+
+        assert result["dropped"] == []
+        assert len(result["canonical_metrics"]) == 1
+        assert result["canonical_metrics"][0].input_item_keys == ["records:0", "records:1"]
+
     def test_import_workout_without_heart_rate(
         self,
         db: Session,

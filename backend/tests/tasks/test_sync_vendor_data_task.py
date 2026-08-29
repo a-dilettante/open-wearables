@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 
 from app.integrations.celery.tasks.sync_vendor_data_task import sync_vendor_data
 from app.schemas.auth import ConnectionStatus
+from app.schemas.sync_status import SyncStatus
 from app.utils.sync_params import build_sync_params
 from tests.factories import UserConnectionFactory, UserFactory
 
@@ -340,6 +341,54 @@ class TestSyncVendorDataTask:
         assert "apple" not in result["providers_synced"]
         assert result["errors"] == {}
         assert result["message"] == "No active provider connections found"
+
+    @patch("app.integrations.celery.tasks.sync_vendor_data_task.SessionLocal")
+    @patch("app.services.providers.factory.ProviderFactory.get_provider")
+    def test_historical_sync_emits_exactly_one_terminal_status_for_each_outcome(
+        self,
+        mock_get_provider: MagicMock,
+        mock_session_local: MagicMock,
+        db: Session,
+        mock_celery_app: MagicMock,
+    ) -> None:
+        """Success, failure, and partial runs all emit their matching terminal event."""
+        success_user = UserFactory()
+        failed_user = UserFactory()
+        partial_user = UserFactory()
+        for user in (success_user, failed_user, partial_user):
+            UserConnectionFactory(user=user, provider="strava", status=ConnectionStatus.ACTIVE)
+
+        mock_session_local.return_value.__enter__.return_value = db
+        mock_session_local.return_value.__exit__.return_value = None
+
+        mock_workouts = MagicMock()
+        mock_strategy = MagicMock()
+        mock_strategy.capabilities.rest_pull = True
+        mock_strategy.workouts = mock_workouts
+        del mock_strategy.data_247
+        mock_get_provider.return_value = mock_strategy
+
+        with (
+            patch("app.integrations.celery.tasks.sync_vendor_data_task.completed") as mock_completed,
+            patch("app.integrations.celery.tasks.sync_vendor_data_task.failed") as mock_failed,
+        ):
+            mock_workouts.load_data.return_value = True
+            sync_vendor_data(str(success_user.id), providers=["strava"], is_historical=True)
+
+            mock_workouts.load_data.return_value = False
+            sync_vendor_data(str(failed_user.id), providers=["strava"], is_historical=True)
+
+            mock_strategy.data_247 = MagicMock()
+            mock_strategy.data_247.load_and_save_all.return_value = {}
+            sync_vendor_data(str(partial_user.id), providers=["strava"], is_historical=True)
+
+        assert [call.kwargs["status"] for call in mock_completed.call_args_list] == [
+            SyncStatus.SUCCESS,
+            SyncStatus.PARTIAL,
+        ]
+        mock_failed.assert_called_once()
+        assert mock_failed.call_args.kwargs["primary_user_id"] is None
+        assert mock_failed.call_args.kwargs["metadata"]["is_historical"] is True
 
     def test_sync_vendor_data_invalid_user_id(self, mock_celery_app: MagicMock) -> None:
         """Test handling of invalid user ID format."""

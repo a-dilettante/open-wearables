@@ -6,10 +6,11 @@ from app.database import DbSession
 from app.models import UserConnection
 from app.repositories.data_source_repository import DataSourceRepository
 from app.repositories.user_connection_repository import UserConnectionRepository
+from app.schemas.auth import ConnectionStatus
 from app.schemas.enums import ProviderName
 from app.schemas.model_crud.user_management import UserConnectionCreate, UserConnectionUpdate
 from app.schemas.responses.upload import ConnectionsCoverage, ProviderConnectionCount
-from app.services.outgoing_webhooks.events import on_connection_revoked
+from app.services.outgoing_webhooks.events import on_connection_created, on_connection_revoked
 from app.services.providers.templates.base_oauth import BaseOAuthTemplate
 from app.services.services import AppService
 from app.utils.exceptions import ResourceNotFoundError, handle_exceptions
@@ -57,6 +58,31 @@ class UserConnectionService(
     ) -> dict[tuple[str, str], list[UUID]]:
         """Return other active OW users sharing the same external account, grouped by (provider, provider_user_id)."""
         return self.crud.get_linked_user_ids(db_session, user_id, provider_pairs)
+
+    def ensure_sdk_connection(
+        self,
+        db_session: DbSession,
+        user_id: UUID,
+        provider: str,
+    ) -> UserConnection:
+        """Persist SDK connectivity and announce only real transitions.
+
+        A durable SDK historical session is valid connection evidence even when
+        the device returns no readable samples, so creation cannot wait for the
+        first data batch. Replays of an active connection remain silent, while a
+        revoked connection emits a fresh transition after it is committed.
+        """
+        existing = self.crud.get_by_user_and_provider(db_session, user_id, provider)
+        was_active = existing is not None and existing.status == ConnectionStatus.ACTIVE
+        connection = self.crud.ensure_sdk_connection(db_session, user_id, provider)
+        if not was_active:
+            on_connection_created(
+                user_id=user_id,
+                provider=provider,
+                connection_id=connection.id,
+                connected_at=connection.updated_at.isoformat(),
+            )
+        return connection
 
     @handle_exceptions
     def disconnect(

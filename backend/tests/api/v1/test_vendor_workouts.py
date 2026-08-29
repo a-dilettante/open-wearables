@@ -4,6 +4,7 @@ Tests for vendor workouts endpoints.
 Tests the following endpoints:
 - GET /api/v1/providers/{provider}/users/{user_id}/workouts
 - GET /api/v1/providers/{provider}/users/{user_id}/workouts/{workout_id}
+- GET /api/v1/providers/{provider}/users/{user_id}/workouts/{workout_id}/streams
 """
 
 from typing import Generator
@@ -35,6 +36,15 @@ class TestVendorWorkoutsEndpoints:
                 "duration": 3600,
                 "details": {"distance": 5000, "calories": 350},
             }
+            mock_strategy.workouts.get_workout_streams_from_api.return_value = [
+                {
+                    "type": "heartrate",
+                    "data": [140, 141, 142],
+                    "series_type": "distance",
+                    "original_size": 3,
+                    "resolution": "high",
+                }
+            ]
             mock_factory.get_provider.return_value = mock_strategy
             yield mock_factory
 
@@ -262,6 +272,86 @@ class TestVendorWorkoutsEndpoints:
 
         # Assert
         assert response.status_code == 404
+
+    def test_get_workout_streams_success(
+        self,
+        client: TestClient,
+        db: Session,
+        mock_provider_factory: MagicMock,
+    ) -> None:
+        """Return Strava's native stream array and forward requested keys."""
+        user = UserFactory()
+        api_key = ApiKeyFactory()
+        workout_id = "123456789"
+        UserConnectionFactory(user=user, provider="strava", status=ConnectionStatus.ACTIVE)
+
+        response = client.get(
+            f"/api/v1/providers/strava/users/{user.id}/workouts/{workout_id}/streams",
+            headers={"X-Open-Wearables-API-Key": api_key.id},
+            params={"keys": "heartrate,time"},
+        )
+
+        assert response.status_code == 200
+        assert response.json() == [
+            {
+                "type": "heartrate",
+                "data": [140, 141, 142],
+                "series_type": "distance",
+                "original_size": 3,
+                "resolution": "high",
+            }
+        ]
+        mock_provider_factory.get_provider.assert_called_once_with("strava")
+        mock_provider_factory.get_provider.return_value.workouts.get_workout_streams_from_api.assert_called_once_with(
+            db,
+            user.id,
+            workout_id,
+            keys="heartrate,time",
+        )
+
+    def test_get_workout_streams_unsupported_provider(
+        self,
+        client: TestClient,
+        db: Session,
+        mock_provider_factory: MagicMock,
+    ) -> None:
+        """Map a provider's unsupported stream operation to HTTP 501."""
+        user = UserFactory()
+        api_key = ApiKeyFactory()
+        UserConnectionFactory(user=user, provider="garmin", status=ConnectionStatus.ACTIVE)
+        streams = mock_provider_factory.get_provider.return_value.workouts.get_workout_streams_from_api
+        streams.side_effect = NotImplementedError("Garmin does not support workout streams")
+
+        response = client.get(
+            f"/api/v1/providers/garmin/users/{user.id}/workouts/123/streams",
+            headers={"X-Open-Wearables-API-Key": api_key.id},
+        )
+
+        assert response.status_code == 501
+        assert response.json()["detail"] == "Garmin does not support workout streams"
+
+    def test_get_workout_streams_propagates_upstream_error(
+        self,
+        client: TestClient,
+        db: Session,
+        mock_provider_factory: MagicMock,
+    ) -> None:
+        """Preserve the provider client's HTTP status when Strava rejects the request."""
+        from fastapi import HTTPException
+
+        user = UserFactory()
+        api_key = ApiKeyFactory()
+        UserConnectionFactory(user=user, provider="strava", status=ConnectionStatus.ACTIVE)
+        streams = mock_provider_factory.get_provider.return_value.workouts.get_workout_streams_from_api
+        streams.side_effect = HTTPException(status_code=429, detail="Strava API error: rate limited")
+
+        response = client.get(
+            f"/api/v1/providers/strava/users/{user.id}/workouts/123/streams",
+            headers={"X-Open-Wearables-API-Key": api_key.id},
+        )
+
+        assert response.status_code == 429
+        assert response.json()["detail"] == "Strava API error: rate limited"
 
     def test_invalid_provider_returns_422(self, client: TestClient, db: Session) -> None:
         """Test that invalid provider enum value returns 400."""
