@@ -79,7 +79,16 @@ def save_sleep_state(user_id: str, state: SleepState) -> None:
     get_redis_client().sadd(active_users_key(), user_id)
 
 
-def delete_sleep_state(user_id: str) -> None:
+def delete_sleep_state(user_id: str, expected_uuid: str) -> None:
+    """Delete only the state that was actually finalized.
+
+    A source switch or a large gap can finalize one state and create another in
+    the same database transaction. The after-commit callback for the old state
+    must not delete the newer state saved under the user's Redis key.
+    """
+    current = load_sleep_state(user_id)
+    if current is None or current.uuid != expected_uuid:
+        return
     get_redis_client().delete(key(user_id))
     get_redis_client().srem(active_users_key(), user_id)
 
@@ -275,6 +284,23 @@ def handle_sleep_data(
 
             if sleep_phase is None:
                 continue
+
+            incoming_lineage = (
+                provider,
+                original_source_name or "unknown",
+                device_model,
+            )
+            if current_state is not None:
+                active_lineage = (
+                    current_state.provider,
+                    current_state.source_name or "unknown",
+                    current_state.device_model,
+                )
+                if active_lineage != incoming_lineage:
+                    finalized_id = finish_sleep(db_session, user_id, current_state, commit=commit)
+                    if finalized_id is not None:
+                        finalized_record_ids.append(finalized_id)
+                    current_state = None
 
             if not current_state:
                 if sleep_phase not in SLEEP_START_STATES:
@@ -485,6 +511,7 @@ def finish_sleep(
         settings.sleep_end_gap_minutes,
         source=source_for_lookup,
         provider=state.provider,
+        device_model=state.device_model,
     )
 
     if adjacent is not None:
@@ -522,6 +549,13 @@ def finish_sleep(
     sleep_efficiency = (
         Decimal(str(total_sleep_seconds / time_in_bed_seconds * 100)) if time_in_bed_seconds > 0 else None
     )
+    reported_stage_types = {stage.stage for stage in cleaned_stages}
+
+    def reported_stage_minutes(stage: SleepStageType, metric: str) -> int | None:
+        """Keep an unreported stage distinct from a measured zero-minute stage."""
+        if stage not in reported_stage_types:
+            return None
+        return int(metrics[metric] // 60)
 
     sleep_record = EventRecordCreate(
         id=uuid4(),
@@ -543,10 +577,10 @@ def finish_sleep(
         record_id=sleep_record.id,
         sleep_total_duration_minutes=int(total_sleep_seconds // 60),
         sleep_time_in_bed_minutes=int(time_in_bed_seconds // 60),
-        sleep_deep_minutes=int(metrics["deep_seconds"] // 60),
-        sleep_rem_minutes=int(metrics["rem_seconds"] // 60),
-        sleep_light_minutes=int(metrics["light_seconds"] // 60),
-        sleep_awake_minutes=int(metrics["awake_seconds"] // 60),
+        sleep_deep_minutes=reported_stage_minutes(SleepStageType.DEEP, "deep_seconds"),
+        sleep_rem_minutes=reported_stage_minutes(SleepStageType.REM, "rem_seconds"),
+        sleep_light_minutes=reported_stage_minutes(SleepStageType.LIGHT, "light_seconds"),
+        sleep_awake_minutes=reported_stage_minutes(SleepStageType.AWAKE, "awake_seconds"),
         sleep_efficiency_score=sleep_efficiency,
         is_nap=False,
         sleep_stages=cleaned_stages or None,
@@ -569,12 +603,12 @@ def finish_sleep(
         # Delete from Redis only after a successful DB write so a transient error
         # keeps the session available for the next periodic finalization attempt.
         if commit:
-            delete_sleep_state(user_id)
+            delete_sleep_state(user_id, state.uuid)
         else:
 
             @sa_event.listens_for(db_session, "after_commit", once=True)
             def _delete_committed_sleep_state(session: DbSession) -> None:  # noqa: ARG001
-                delete_sleep_state(user_id)
+                delete_sleep_state(user_id, state.uuid)
         return created_or_existing_record.id
     except Exception as e:
         log_structured(

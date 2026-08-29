@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from app.schemas.enums import ProviderName
 from app.schemas.providers.mobile_sdk import SyncRequestData
+from app.utils.dates import ZoneOffset
 
 
 def historical_materialization_delivery_checksum(payload: dict[str, Any]) -> str:
@@ -414,6 +415,7 @@ class HistoricalSyncCanonicalSource(BaseModel):
     provider: str = Field(min_length=1, max_length=32)
     source_name: str | None = Field(default=None, max_length=255)
     device_model: str | None = Field(default=None, max_length=255)
+    device_type: str | None = Field(max_length=32)
 
 
 class HistoricalSyncWorkoutSummary(BaseModel):
@@ -457,6 +459,7 @@ class HistoricalSyncCanonicalMetric(BaseModel):
     input_item_keys: list[str] = Field(min_length=1)
     normalized_series_type: str = Field(min_length=1, max_length=64)
     recorded_at: datetime
+    zone_offset: ZoneOffset = ...
     normalized_value: float
     unit: str | None = Field(default=None, max_length=32)
     source: HistoricalSyncCanonicalSource
@@ -491,6 +494,8 @@ class HistoricalSyncCanonicalSleep(BaseModel):
     input_item_keys: list[str] = Field(min_length=1)
     start_at: datetime
     end_at: datetime
+    zone_offset: ZoneOffset = ...
+    is_nap: bool | None
     source: HistoricalSyncCanonicalSource
     summary: HistoricalSyncSleepSummary
 

@@ -70,7 +70,7 @@ class SleepSession(BaseModel):
     efficiency_percent: float | None = None
     stages: SleepStagesSummary | None = None
     sleep_stage_intervals: list[SleepStage] | None = None
-    is_nap: bool = False
+    is_nap: bool | None = None
 
 
 class MenstrualCycleRecord(BaseModel):

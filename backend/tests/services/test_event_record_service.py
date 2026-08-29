@@ -440,6 +440,50 @@ class TestCreateOrMergeSleep:
         assert d.sleep_awake_minutes == 52  # 22 + 30
         assert d.sleep_total_duration_minutes == 378  # 8 + 370
 
+    def test_merge_preserves_unreported_stage_nulls(self, db: Session) -> None:
+        """Merging fragments must not turn two missing stage facts into zeroes."""
+        user = UserFactory()
+        data_source = DataSourceFactory(user=user)
+        existing = EventRecordFactory(
+            mapping=data_source,
+            category="sleep",
+            type_="sleep_session",
+            start_datetime=self._dt(20, 56),
+            end_datetime=self._dt(21, 26),
+        )
+        SleepDetailsFactory(
+            event_record=existing,
+            sleep_deep_minutes=None,
+            sleep_light_minutes=None,
+            sleep_rem_minutes=None,
+            sleep_awake_minutes=None,
+            sleep_total_duration_minutes=30,
+        )
+        record = self._record(data_source, self._dt(22, 25), self._dt(7, 40, day=22))
+        detail = EventRecordDetailCreate(
+            record_id=record.id,
+            sleep_deep_minutes=None,
+            sleep_light_minutes=None,
+            sleep_rem_minutes=None,
+            sleep_awake_minutes=None,
+            sleep_total_duration_minutes=400,
+        )
+
+        result = event_record_service.create_or_merge_sleep(
+            db,
+            user.id,
+            record,
+            detail,
+            self.THRESHOLD,
+        )
+
+        db.refresh(result)
+        assert result.sleep_detail.sleep_deep_minutes is None
+        assert result.sleep_detail.sleep_light_minutes is None
+        assert result.sleep_detail.sleep_rem_minutes is None
+        assert result.sleep_detail.sleep_awake_minutes is None
+        assert result.sleep_detail.sleep_total_duration_minutes == 430
+
     def test_merge_calculates_weighted_efficiency(self, db: Session) -> None:
         """Efficiency is a time-in-bed weighted average of both sessions."""
         user = UserFactory()
@@ -624,6 +668,36 @@ class TestCreateOrMergeSleep:
         result = event_record_service.create_or_merge_sleep(db, user.id, garmin_record, detail, self.THRESHOLD)
 
         assert result.id == garmin_record.id
+        assert event_record_service.get(db, existing.id) is not None
+
+    def test_same_writer_different_device_not_merged(self, db: Session) -> None:
+        """One writer's adjacent sessions remain isolated by exact device lineage."""
+        user = UserFactory()
+        watch = DataSourceFactory(user=user, provider="apple", source="Health", device_model="Watch7,1")
+        phone = DataSourceFactory(user=user, provider="apple", source="Health", device_model="iPhone15,2")
+
+        existing = EventRecordFactory(
+            mapping=watch,
+            category="sleep",
+            type_="sleep_session",
+            start_datetime=self._dt(20, 56),
+            end_datetime=self._dt(21, 26),
+            duration_seconds=1800,
+        )
+        SleepDetailsFactory(event_record=existing)
+
+        phone_record = self._record(phone, self._dt(22, 25), self._dt(7, 40, day=22))
+        detail = self._detail(phone_record.id)
+
+        result = event_record_service.create_or_merge_sleep(
+            db,
+            user.id,
+            phone_record,
+            detail,
+            self.THRESHOLD,
+        )
+
+        assert result.id == phone_record.id
         assert event_record_service.get(db, existing.id) is not None
 
     def test_overlapping_sessions_handled_safely(self, db: Session) -> None:
@@ -868,6 +942,45 @@ class TestGetSleepSessions:
         session = next(s for s in response.data if s.id == record.id)
         assert session.duration_seconds == 28800
         assert session.sleep_duration_seconds is None
+        assert session.is_nap is None
+
+    def test_missing_stage_measurements_remain_null(self, db: Session) -> None:
+        """Unreported stages must not be projected as measured zeroes."""
+        user = UserFactory()
+        mapping = DataSourceFactory(user=user, source="oura")
+        record = EventRecordFactory(
+            mapping=mapping,
+            category="sleep",
+            type_="sleep",
+            duration_seconds=28800,
+            start_datetime=datetime(2026, 4, 15, tzinfo=timezone.utc),
+        )
+        SleepDetailsFactory(
+            event_record=record,
+            sleep_total_duration_minutes=450,
+            sleep_awake_minutes=30,
+            sleep_deep_minutes=None,
+            sleep_light_minutes=None,
+            sleep_rem_minutes=None,
+            sleep_efficiency_score=Decimal("0"),
+        )
+
+        response = event_record_service.get_sleep_sessions(
+            db,
+            user.id,
+            EventRecordQueryParams(
+                start_datetime=datetime(2026, 4, 1, tzinfo=timezone.utc),
+                end_datetime=datetime(2026, 4, 30, tzinfo=timezone.utc),
+            ),
+        )
+
+        session = next(s for s in response.data if s.id == record.id)
+        assert session.stages is not None
+        assert session.stages.awake_minutes == 30
+        assert session.stages.deep_minutes is None
+        assert session.stages.light_minutes is None
+        assert session.stages.rem_minutes is None
+        assert session.efficiency_percent == 0.0
 
     def _sleep_record(self, mapping: DataSource) -> EventRecord:
         """Create a sleep session ending 2026-04-11 (UTC) for the given source."""
@@ -881,7 +994,7 @@ class TestGetSleepSessions:
         )
 
     def test_returns_all_sources_by_default(self, db: Session) -> None:
-        """Without the flag, sessions from every source are returned (backwards compatible)."""
+        """The raw candidate feed returns sessions from every source by default."""
         user = UserFactory()
         oura = DataSourceFactory(user=user, provider="oura", source="oura")
         garmin = DataSourceFactory(user=user, provider="garmin", source="garmin")

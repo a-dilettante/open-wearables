@@ -633,6 +633,7 @@ def _materialization_delivery_case() -> HistoricalSyncFixtureCase:
         provider="apple",
         source_name="Apple Watch",
         device_model="Watch7,1",
+        device_type="watch",
     )
 
     original_data = SyncRequestData(
@@ -728,6 +729,7 @@ def _materialization_delivery_case() -> HistoricalSyncFixtureCase:
                     input_item_keys=["records:0"],
                     normalized_series_type="steps",
                     recorded_at=FIXTURE_TIME,
+                    zone_offset="+01:00",
                     normalized_value=Decimal("42"),
                     unit="count",
                     source=source,
@@ -741,6 +743,8 @@ def _materialization_delivery_case() -> HistoricalSyncFixtureCase:
                     input_item_keys=["sleep:0"],
                     start_at=source_from,
                     end_at=FIXTURE_TIME,
+                    zone_offset="+01:00",
+                    is_nap=False,
                     source=source,
                     summary=HistoricalSyncSleepSummary(duration_seconds=86400),
                 )

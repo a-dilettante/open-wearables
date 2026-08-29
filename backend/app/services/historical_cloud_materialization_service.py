@@ -128,6 +128,7 @@ class HistoricalCloudMaterializationService:
             provider="garmin",
             source_name=source_name or data_source.original_source_name or data_source.source,
             device_model=data_source.device_model,
+            device_type=data_source.device_type,
         )
 
     @staticmethod
@@ -208,6 +209,7 @@ class HistoricalCloudMaterializationService:
                     input_item_keys=sorted(set(input_keys)),
                     normalized_series_type=series_type.code,
                     recorded_at=sample.recorded_at,
+                    zone_offset=sample.zone_offset,
                     normalized_value=float(sample.value),
                     unit=series_type.unit,
                     source=self._source(source),
@@ -242,6 +244,8 @@ class HistoricalCloudMaterializationService:
                     input_item_keys=sorted(set(input_keys)),
                     start_at=record.start_datetime,
                     end_at=record.end_datetime,
+                    zone_offset=record.zone_offset,
+                    is_nap=detail.is_nap if detail else None,
                     source=self._source(source, record.source_name),
                     summary=HistoricalSyncSleepSummary(
                         duration_seconds=record.duration_seconds,

@@ -937,6 +937,8 @@ class EventRecordRepository(
         threshold_minutes: int,
         source: str | None = None,
         provider: str | None = None,
+        device_model: str | None = None,
+        data_source_id: UUID | None = None,
     ) -> EventRecord | None:
         """Return the most-recent sleep session adjacent to [start_time, end_time].
 
@@ -948,7 +950,10 @@ class EventRecordRepository(
         When *provider* is provided the query is restricted to records whose
         DataSource has the same provider, preventing cross-provider merges
         (e.g. Oura sessions being merged with Garmin sessions).
-        When *source* is provided an additional filter on DataSource.source is applied.
+        When *data_source_id* is provided, it is the exact lineage boundary. Otherwise,
+        provider/source/device form that boundary, including explicit NULL source or
+        device values. This prevents adjacent sessions from different lineages being
+        merged and relabelled as one bundle.
         """
         threshold = timedelta(minutes=threshold_minutes)
         filters = [
@@ -958,10 +963,17 @@ class EventRecordRepository(
             self.model.start_datetime <= end_time + threshold,
             self.model.end_datetime >= start_time - threshold,
         ]
-        if provider is not None:
-            filters.append(DataSource.provider == provider)
-        if source is not None:
-            filters.append(DataSource.source == source)
+        if data_source_id is not None:
+            filters.append(self.model.data_source_id == data_source_id)
+        else:
+            if provider is not None:
+                filters.append(DataSource.provider == provider)
+            filters.extend(
+                [
+                    func.coalesce(DataSource.source, "") == (source or ""),
+                    func.coalesce(DataSource.device_model, "") == (device_model or ""),
+                ]
+            )
         return (
             db_session.query(self.model)
             .join(DataSource, self.model.data_source_id == DataSource.id)

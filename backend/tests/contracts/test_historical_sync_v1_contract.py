@@ -85,11 +85,30 @@ def test_materialization_schema_is_derived_from_the_canonical_envelope() -> None
     assert "HistoricalSyncCanonicalWorkout" in schema["$defs"]
     assert "HistoricalSyncCanonicalMetric" in schema["$defs"]
     assert "HistoricalSyncCanonicalSleep" in schema["$defs"]
+    source_schema = schema["$defs"]["HistoricalSyncCanonicalSource"]
+    metric_schema = schema["$defs"]["HistoricalSyncCanonicalMetric"]
+    sleep_schema = schema["$defs"]["HistoricalSyncCanonicalSleep"]
+    assert "device_type" in source_schema["required"]
+    assert "zone_offset" in metric_schema["required"]
+    assert "zone_offset" in sleep_schema["required"]
+    assert "is_nap" in sleep_schema["required"]
 
 
 def test_materialization_fixture_never_marks_batch_coverage_proven() -> None:
     delivery = _case("materialization-delivery").steps[0].request
     assert delivery["coverage_proven"] is False
+
+
+def test_materialization_fixture_preserves_source_and_local_time_context() -> None:
+    canonical = _case("materialization-delivery").steps[0].request["canonical"]
+    metric = canonical["metrics"][0]
+    sleep = canonical["sleep_sessions"][0]
+
+    assert metric["source"]["device_type"] == "watch"
+    assert metric["zone_offset"] == "+01:00"
+    assert sleep["source"]["device_type"] == "watch"
+    assert sleep["zone_offset"] == "+01:00"
+    assert sleep["is_nap"] is False
 
 
 def test_session_outcome_schema_locks_revision_idempotency_and_source_counts() -> None:

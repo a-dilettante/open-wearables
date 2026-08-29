@@ -235,10 +235,20 @@ class EventRecordService(
         threshold_minutes: int,
         source: str | None = None,
         provider: str | None = None,
+        device_model: str | None = None,
+        data_source_id: UUID | None = None,
     ) -> EventRecord | None:
         """Find an existing sleep session adjacent to [start_time, end_time]."""
         return self.crud.find_adjacent_sleep_record(
-            db_session, user_id, start_time, end_time, threshold_minutes, source=source, provider=provider
+            db_session,
+            user_id,
+            start_time,
+            end_time,
+            threshold_minutes,
+            source=source,
+            provider=provider,
+            device_model=device_model,
+            data_source_id=data_source_id,
         )
 
     def create_or_merge_sleep(
@@ -310,6 +320,8 @@ class EventRecordService(
             threshold_minutes,
             source=record.source,
             provider=record.provider,
+            device_model=record.device_model,
+            data_source_id=record.data_source_id,
         )
 
         if adjacent is not None:
@@ -343,22 +355,29 @@ class EventRecordService(
 
             adj_detail: SleepDetails | None = adjacent.sleep_detail
 
-            def _adj_int(attr: str) -> int:
-                return (getattr(adj_detail, attr) or 0) if adj_detail else 0
+            def _adj_value(attr: str) -> int | None:
+                return getattr(adj_detail, attr) if adj_detail else None
 
-            adj_in_bed = _adj_int("sleep_time_in_bed_minutes")
-            new_in_bed = detail.sleep_time_in_bed_minutes or 0
-            merged_in_bed = adj_in_bed + new_in_bed
+            def _sum_reported(existing: int | None, incoming: int | None) -> int | None:
+                if existing is None and incoming is None:
+                    return None
+                return (existing or 0) + (incoming or 0)
+
+            adj_in_bed_value = _adj_value("sleep_time_in_bed_minutes")
+            new_in_bed_value = detail.sleep_time_in_bed_minutes
+            adj_in_bed = adj_in_bed_value or 0
+            new_in_bed = new_in_bed_value or 0
+            merged_in_bed = _sum_reported(adj_in_bed_value, new_in_bed_value)
 
             # Weighted efficiency: only include sessions that have a non-None score
             # so a missing score on one session does not dilute the merged average.
             merged_efficiency: Decimal | None = None
             eff_numerator = 0.0
             eff_denominator = 0
-            if adj_detail and adj_detail.sleep_efficiency_score and adj_in_bed > 0:
+            if adj_detail and adj_detail.sleep_efficiency_score is not None and adj_in_bed > 0:
                 eff_numerator += float(adj_detail.sleep_efficiency_score) * adj_in_bed
                 eff_denominator += adj_in_bed
-            if detail.sleep_efficiency_score and new_in_bed > 0:
+            if detail.sleep_efficiency_score is not None and new_in_bed > 0:
                 eff_numerator += float(detail.sleep_efficiency_score) * new_in_bed
                 eff_denominator += new_in_bed
             if eff_denominator > 0:
@@ -409,17 +428,21 @@ class EventRecordService(
                     elif stage_str == "sleeping":
                         sleeping_secs += dur
                     last_end = s_end
-                merged_deep = int(deep_secs / 60)
-                merged_light = int(light_secs / 60)
-                merged_rem = int(rem_secs / 60)
-                merged_awake = int(awake_secs / 60)
-                merged_total = merged_deep + merged_light + merged_rem + int(sleeping_secs / 60)
+                reported_stage_types = {str(stage.stage) for stage in merged_stages}
+                merged_deep = int(deep_secs / 60) if "deep" in reported_stage_types else None
+                merged_light = int(light_secs / 60) if "light" in reported_stage_types else None
+                merged_rem = int(rem_secs / 60) if "rem" in reported_stage_types else None
+                merged_awake = int(awake_secs / 60) if "awake" in reported_stage_types else None
+                merged_total = int((deep_secs + light_secs + rem_secs + sleeping_secs) / 60)
             else:
-                merged_deep = _adj_int("sleep_deep_minutes") + (detail.sleep_deep_minutes or 0)
-                merged_light = _adj_int("sleep_light_minutes") + (detail.sleep_light_minutes or 0)
-                merged_rem = _adj_int("sleep_rem_minutes") + (detail.sleep_rem_minutes or 0)
-                merged_awake = _adj_int("sleep_awake_minutes") + (detail.sleep_awake_minutes or 0)
-                merged_total = _adj_int("sleep_total_duration_minutes") + (detail.sleep_total_duration_minutes or 0)
+                merged_deep = _sum_reported(_adj_value("sleep_deep_minutes"), detail.sleep_deep_minutes)
+                merged_light = _sum_reported(_adj_value("sleep_light_minutes"), detail.sleep_light_minutes)
+                merged_rem = _sum_reported(_adj_value("sleep_rem_minutes"), detail.sleep_rem_minutes)
+                merged_awake = _sum_reported(_adj_value("sleep_awake_minutes"), detail.sleep_awake_minutes)
+                merged_total = _sum_reported(
+                    _adj_value("sleep_total_duration_minutes"),
+                    detail.sleep_total_duration_minutes,
+                )
 
             self.logger.info(
                 "Merging adjacent sleep records: %s (%s – %s) + %s (%s – %s)",
@@ -956,15 +979,15 @@ class EventRecordService(
                 duration_seconds=record.duration_seconds or 0,
                 sleep_duration_seconds=sleep_duration_seconds,
                 efficiency_percent=float(details.sleep_efficiency_score)
-                if details and details.sleep_efficiency_score
+                if details and details.sleep_efficiency_score is not None
                 else None,
-                is_nap=details.is_nap if (details and details.is_nap is not None) else False,
+                is_nap=details.is_nap if details else None,
                 sleep_stage_intervals=details.sleep_stages if details else None,
                 stages=SleepStagesSummary(
-                    deep_minutes=details.sleep_deep_minutes or 0 if details else 0,
-                    light_minutes=details.sleep_light_minutes or 0 if details else 0,
-                    rem_minutes=details.sleep_rem_minutes or 0 if details else 0,
-                    awake_minutes=details.sleep_awake_minutes or 0 if details else 0,
+                    deep_minutes=details.sleep_deep_minutes,
+                    light_minutes=details.sleep_light_minutes,
+                    rem_minutes=details.sleep_rem_minutes,
+                    awake_minutes=details.sleep_awake_minutes,
                 )
                 if details
                 else None,

@@ -28,6 +28,7 @@ from app.schemas.providers.mobile_sdk import (
 )
 from app.services.apple.healthkit.sleep_service import (
     _calculate_final_metrics,
+    delete_sleep_state,
     finish_sleep,
     handle_sleep_data,
 )
@@ -390,6 +391,29 @@ class TestCalculateFinalMetrics:
         assert stage_types == {SleepStageType.DEEP, SleepStageType.LIGHT}
 
 
+class TestSleepStateDeletion:
+    @patch("app.services.apple.healthkit.sleep_service.get_redis_client")
+    def test_old_finalizer_cannot_delete_newer_lineage_state(self, mock_redis_func: MagicMock) -> None:
+        state = SleepState(
+            uuid="new-lineage-state",
+            source_name="Health",
+            device_model="Watch7,1",
+            provider="apple",
+            start_time=_dt("2026-03-10T23:00:00Z"),
+            end_time=_dt("2026-03-11T07:00:00Z"),
+            last_start_timestamp=_dt("2026-03-10T23:00:00Z"),
+            last_end_timestamp=_dt("2026-03-11T07:00:00Z"),
+        )
+        redis = MagicMock()
+        redis.get.return_value = state.model_dump_json()
+        mock_redis_func.return_value = redis
+
+        delete_sleep_state("user-1", "old-lineage-state")
+
+        redis.delete.assert_not_called()
+        redis.srem.assert_not_called()
+
+
 class TestFinishSleep:
     """Tests for finish_sleep with different stage compositions."""
 
@@ -449,10 +473,12 @@ class TestFinishSleep:
 
         # Total duration should include sleeping time
         assert detail.sleep_total_duration_minutes > 0
-        # Deep/rem/light should all be 0 (no breakdown available)
-        assert detail.sleep_deep_minutes == 0
-        assert detail.sleep_rem_minutes == 0
-        assert detail.sleep_light_minutes == 0
+        # Detailed stages were not reported; absence must not masquerade as a
+        # measured zero-minute stage.
+        assert detail.sleep_deep_minutes is None
+        assert detail.sleep_rem_minutes is None
+        assert detail.sleep_light_minutes is None
+        assert detail.sleep_awake_minutes is None
         # Stages should be present
         assert detail.sleep_stages is not None
         assert len(detail.sleep_stages) == 3
@@ -539,12 +565,13 @@ class TestHandleSleepDataIntegration:
         mock_finalize: MagicMock,
         db: Session,
     ) -> None:
-        """Process a synthetic payload with in_bed + sleeping stages.
+        """Process a synthetic payload with independently sourced sleep stages.
 
         Modeled after older Apple Watch pattern:
         - 3 sleeping segments (Watch3,3)
         - 1 in_bed segment (iPhone15,2)
-        All within gap threshold → single session.
+        The phone and watch must remain separate sessions even though their
+        windows overlap.
         """
         user_id = str(uuid4())
 
@@ -579,11 +606,17 @@ class TestHandleSleepDataIntegration:
         assert state.light_seconds == 0
         assert state.rem_seconds == 0
 
-        # All entries are within the gap threshold so they merge into one session.
+        # The Redis state belongs only to the watch lineage. The phone in-bed
+        # wrapper was finalized before the source switch and was never blended.
         sleeping_stages = [s for s in state.stages if s.stage == SleepStageType.SLEEPING]
         in_bed_stages = [s for s in state.stages if s.stage == SleepStageType.IN_BED]
         assert len(sleeping_stages) >= 1
-        assert len(in_bed_stages) == 1
+        assert in_bed_stages == []
+        assert state.device_model == "Watch3,3"
+
+        finalized_phone_record: EventRecordCreate = mock_event_service.create.call_args_list[0].args[1]
+        assert finalized_phone_record.device_model == "iPhone15,2"
+        assert finalized_phone_record.end_datetime == _dt("2026-03-11T01:35:00Z")
 
     @patch("app.integrations.celery.tasks.finalize_stale_sleep_task.finalize_stale_sleeps")
     @patch("app.services.apple.healthkit.sleep_service.event_record_service")

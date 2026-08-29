@@ -374,6 +374,7 @@ class ImportService:
             provider=provider,
             source_name=source_name or data_source.original_source_name or data_source.source,
             device_model=data_source.device_model,
+            device_type=data_source.device_type,
         )
 
     def _resolve_canonical_workouts(
@@ -501,6 +502,7 @@ class ImportService:
                     input_item_keys=sorted(set(input_keys)),
                     normalized_series_type=definition.code,
                     recorded_at=point.recorded_at,
+                    zone_offset=point.zone_offset,
                     normalized_value=float(point.value),
                     unit=definition.unit,
                     source=self._canonical_source(source),
@@ -540,6 +542,8 @@ class ImportService:
                     input_item_keys=input_keys,
                     start_at=record.start_datetime,
                     end_at=record.end_datetime,
+                    zone_offset=record.zone_offset,
+                    is_nap=detail.is_nap if detail else None,
                     source=self._canonical_source(source, record.source_name),
                     summary={
                         "duration_seconds": record.duration_seconds,
