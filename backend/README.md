@@ -96,6 +96,15 @@ uv run fastapi run app/main.py --reload
 
 ### Database Migrations
 
+Before applying migrations, verify that the migration graph has one head:
+
+```bash
+uv run alembic heads
+```
+
+If Alembic reports multiple heads, create and review a merge migration before running
+`upgrade head`; the application startup script intentionally uses the single-head target.
+
 **Create a new migration:**
 ```bash
 # Using Docker

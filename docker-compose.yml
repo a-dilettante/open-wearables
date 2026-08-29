@@ -36,7 +36,7 @@ services:
       db:
         condition: service_healthy
       redis:
-        condition: service_started
+        condition: service_healthy
     develop:
       watch:
         - action: sync
@@ -72,9 +72,12 @@ services:
       - CELERY_CONCURRENCY=4
       - CELERY_PREFETCH_MULTIPLIER=1
     depends_on:
-      - redis
-      - db
-      - app
+      redis:
+        condition: service_healthy
+      db:
+        condition: service_started
+      app:
+        condition: service_started
     develop:
       watch:
         - action: sync+restart
@@ -99,9 +102,12 @@ services:
       - CELERY_CONCURRENCY=4
       - CELERY_PREFETCH_MULTIPLIER=1
     depends_on:
-      - redis
-      - db
-      - app
+      redis:
+        condition: service_healthy
+      db:
+        condition: service_started
+      app:
+        condition: service_started
     develop:
       watch:
         - action: sync+restart
@@ -124,9 +130,12 @@ services:
       - REDIS_HOST=redis
       - CELERY_QUEUES=default,sdk_sync,garmin_sync,webhook_sync
     depends_on:
-      - redis
-      - db
-      - app
+      redis:
+        condition: service_healthy
+      db:
+        condition: service_started
+      app:
+        condition: service_started
     develop:
       watch:
         - action: sync+restart
@@ -147,9 +156,12 @@ services:
       - DB_HOST=db
       - REDIS_HOST=redis
     depends_on:
-      - redis
-      - db
-      - app
+      redis:
+        condition: service_healthy
+      db:
+        condition: service_started
+      app:
+        condition: service_started
     develop:
       watch:
         - action: sync+restart
@@ -172,9 +184,12 @@ services:
     ports:
       - "${FLOWER_PORT:-5555}:5555"
     depends_on:
-      - redis
-      - db
-      - app
+      redis:
+        condition: service_healthy
+      db:
+        condition: service_started
+      app:
+        condition: service_started
     develop:
       watch:
         - action: sync
@@ -207,6 +222,12 @@ services:
       - "${REDIS_PORT:-6379}:6379"
     volumes:
       - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: on-failure
 
   svix-server:
     container_name: svix-server__open-wearables
@@ -240,7 +261,7 @@ services:
       db:
         condition: service_healthy
       redis:
-        condition: service_started
+        condition: service_healthy
     healthcheck:
       test: ["CMD", "svix-server", "healthcheck", "http://localhost:8071"]
       interval: 5s

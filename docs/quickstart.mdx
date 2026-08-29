@@ -66,6 +66,10 @@ Get Open Wearables running locally and start integrating wearable device data.
     ```bash
     docker compose up -d
     ```
+
+    If a root `.env` file defines `API_PORT`, `FRONTEND_PORT`, or other host-port
+    overrides, those values replace the defaults shown below. Use `docker compose ps`
+    to see the actual host ports.
     
     For development with hot-reloading, use the `--watch` flag:
     
@@ -93,6 +97,24 @@ Get Open Wearables running locally and start integrating wearable device data.
     - 🔐 **Developer Panel**: http://localhost:3000
     
     <Tip>Use `docker compose logs -f` to view logs from all services.</Tip>
+
+    <Warning>
+      If local Redis data is disposable and Redis refuses to start because of a corrupt
+      AOF, stop the stack and remove only the Compose Redis volume before starting again.
+      This clears Redis queues and cache but preserves PostgreSQL data; do not use
+      `docker compose down -v` unless you also intend to delete the database volume.
+
+      With the default Compose project name, the reset is:
+
+      ```bash
+      docker compose down
+      docker volume rm open-wearables_redis_data
+      docker compose up -d
+      ```
+
+      If `COMPOSE_PROJECT_NAME` is customized, replace `open-wearables_redis_data` with
+      the corresponding `<project>_redis_data` volume.
+    </Warning>
   </Accordion>
   <Accordion icon="rectangle-terminal" title="Local development setup">
     For local development without Docker:
