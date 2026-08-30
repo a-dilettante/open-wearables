@@ -47,6 +47,35 @@ class HealthScoreRepository(CrudRepository[HealthScore, HealthScoreCreate, Healt
         results = query.order_by(desc(HealthScore.recorded_at)).offset(params.offset).limit(params.limit).all()
         return results, total_count
 
+    def get_with_filters_and_sources(
+        self,
+        db_session: DbSession,
+        user_id: UUID,
+        params: HealthScoreQueryParams,
+    ) -> tuple[list[tuple[HealthScore, DataSource | None]], int]:
+        """Return scores with the exact DataSource that authored each row."""
+        filters = [HealthScore.user_id == user_id]
+
+        if params.category:
+            filters.append(HealthScore.category == params.category)
+        if params.provider:
+            filters.append(HealthScore.provider == params.provider)
+        if params.data_source_id:
+            filters.append(HealthScore.data_source_id == params.data_source_id)
+        if params.start_datetime:
+            filters.append(HealthScore.recorded_at >= params.start_datetime)
+        if params.end_datetime:
+            filters.append(HealthScore.recorded_at < params.end_datetime)
+
+        query = (
+            db_session.query(HealthScore, DataSource)
+            .outerjoin(DataSource, HealthScore.data_source_id == DataSource.id)
+            .filter(and_(*filters))
+        )
+        total_count = query.count()
+        results = query.order_by(desc(HealthScore.recorded_at)).offset(params.offset).limit(params.limit).all()
+        return results, total_count
+
     def bulk_create(self, db_session: DbSession, creators: list[HealthScoreCreate]) -> None:
         """Bulk insert health scores, doing nothing on conflict with the unique constraint."""
         if not creators:

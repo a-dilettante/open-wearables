@@ -2,7 +2,7 @@ from logging import Logger, getLogger
 from uuid import UUID
 
 from app.database import DbSession
-from app.models import HealthScore
+from app.models import DataSource, HealthScore
 from app.repositories import HealthScoreRepository
 from app.schemas.enums import HealthScoreCategory
 from app.schemas.model_crud.activities import HealthScoreCreate, HealthScoreQueryParams, HealthScoreUpdate
@@ -55,6 +55,16 @@ class HealthScoreService(
         params: HealthScoreQueryParams,
     ) -> tuple[list[HealthScore], int]:
         return self.crud.get_with_filters(db_session, user_id, params)
+
+    @handle_exceptions
+    def get_scores_with_sources(
+        self,
+        db_session: DbSession,
+        user_id: UUID,
+        params: HealthScoreQueryParams,
+    ) -> tuple[list[tuple[HealthScore, DataSource | None]], int]:
+        """Return scores together with their source-lineage rows."""
+        return self.crud.get_with_filters_and_sources(db_session, user_id, params)
 
 
 health_score_service = HealthScoreService(log=getLogger(__name__))

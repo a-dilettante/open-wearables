@@ -37,6 +37,80 @@ class TestHealthScoresEndpoint:
         assert any(s["id"] == str(score1.id) for s in data)
         assert any(s["id"] == str(score2.id) for s in data)
 
+    def test_whoop_and_oura_scores_expose_full_source_lineage(
+        self,
+        client: TestClient,
+        db: Session,
+    ) -> None:
+        user = UserFactory()
+        whoop_source = DataSourceFactory(
+            user=user,
+            provider=ProviderName.WHOOP,
+            source_key=f"ow-source-v1:{'a' * 64}",
+            writer_id="whoop",
+            device_id="whoop-device-5",
+            device_model="WHOOP 5.0",
+            device_type="band",
+            original_source_name="WHOOP",
+            recording_method="automatic",
+        )
+        oura_source = DataSourceFactory(
+            user=user,
+            provider=ProviderName.OURA,
+            source_key=f"ow-source-v1:{'b' * 64}",
+            writer_id="oura",
+            device_id="oura-ring-4",
+            device_model="Oura Ring 4",
+            device_type="ring",
+            original_source_name="Oura",
+            recording_method="automatic",
+        )
+        whoop_score = HealthScoreFactory(
+            data_source=whoop_source,
+            provider=ProviderName.WHOOP,
+            category=HealthScoreCategory.RECOVERY,
+            provider_resource_id="whoop-cycle-42",
+        )
+        oura_score = HealthScoreFactory(
+            data_source=oura_source,
+            provider=ProviderName.OURA,
+            category=HealthScoreCategory.READINESS,
+            provider_resource_id="oura-readiness-84",
+        )
+        api_key = ApiKeyFactory()
+
+        response = client.get(
+            f"/api/v1/users/{user.id}/health-scores",
+            headers=api_key_headers(api_key.id),
+        )
+
+        assert response.status_code == 200
+        by_id = {row["id"]: row for row in response.json()["data"]}
+        assert by_id[str(whoop_score.id)]["provider_resource_id"] == "whoop-cycle-42"
+        assert by_id[str(whoop_score.id)]["source"] == {
+            "provider": "whoop",
+            "source": "whoop",
+            "device": "whoop-device-5",
+            "device_type": "band",
+            "source_name": "WHOOP",
+            "device_model": "WHOOP 5.0",
+            "upstream_source_key": f"ow-source-v1:{'a' * 64}",
+            "recording_method": "automatic",
+            "device_name": "WHOOP 5.0",
+        }
+        assert by_id[str(oura_score.id)]["provider_resource_id"] == "oura-readiness-84"
+        assert by_id[str(oura_score.id)]["source"] == {
+            "provider": "oura",
+            "source": "oura",
+            "device": "oura-ring-4",
+            "device_type": "ring",
+            "source_name": "Oura",
+            "device_model": "Oura Ring 4",
+            "upstream_source_key": f"ow-source-v1:{'b' * 64}",
+            "recording_method": "automatic",
+            "device_name": "Oura Ring 4",
+        }
+
     def test_list_health_scores_empty(self, client: TestClient, db: Session) -> None:
         user = UserFactory()
         api_key = ApiKeyFactory()

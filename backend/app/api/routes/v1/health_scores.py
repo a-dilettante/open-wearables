@@ -4,9 +4,9 @@ from uuid import UUID
 from fastapi import APIRouter, Query
 
 from app.database import DbSession
-from app.schemas.enums import HealthScoreCategory, ProviderName
+from app.schemas.enums import DeviceType, HealthScoreCategory, ProviderName
 from app.schemas.model_crud.activities import HealthScoreQueryParams, HealthScoreResponse
-from app.schemas.utils import PaginatedResponse, Pagination
+from app.schemas.utils import PaginatedResponse, Pagination, SourceMetadata
 from app.schemas.utils.metadata import TimeseriesMetadata
 from app.services import ApiKeyDep
 from app.services.health_score_service import health_score_service
@@ -36,9 +36,33 @@ def list_health_scores(
         limit=limit,
         offset=offset,
     )
-    scores, total_count = health_score_service.get_scores_with_filters(db, user_id, params)
+    rows, total_count = health_score_service.get_scores_with_sources(
+        db,
+        user_id,
+        params,
+    )
 
-    data = [HealthScoreResponse.model_validate(s) for s in scores]
+    data = [
+        HealthScoreResponse.model_validate(score).model_copy(
+            update={
+                "source": (
+                    SourceMetadata(
+                        provider=data_source.provider,
+                        source=data_source.writer_id,
+                        device=data_source.device_id or data_source.device_model,
+                        device_type=(DeviceType(data_source.device_type) if data_source.device_type else None),
+                        source_name=data_source.original_source_name,
+                        device_model=data_source.device_model,
+                        upstream_source_key=data_source.source_key,
+                        recording_method=data_source.recording_method,
+                    )
+                    if data_source is not None
+                    else None
+                )
+            }
+        )
+        for score, data_source in rows
+    ]
     has_more = (offset + len(data)) < total_count
 
     return PaginatedResponse(

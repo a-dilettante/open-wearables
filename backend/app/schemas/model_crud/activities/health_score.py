@@ -6,6 +6,7 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from app.schemas.enums import HealthScoreCategory, ProviderName
+from app.schemas.utils import SourceMetadata
 from app.utils.dates import ZoneOffset
 
 
@@ -65,6 +66,7 @@ class HealthScoreResponse(HealthScoreBase):
     id: UUID
     data_source_id: UUID | None
     provider: ProviderName | None
+    source: SourceMetadata | None = None
     provider_resource_id: str | None = None
     event_record_id: UUID | None = Field(
         None, description="The sleep session or workout this score describes. Null for whole-day scores."
