@@ -126,9 +126,13 @@ class HistoricalCloudMaterializationService:
     def _source(data_source: DataSource, source_name: str | None = None) -> HistoricalSyncCanonicalSource:
         return HistoricalSyncCanonicalSource(
             provider="garmin",
+            source=data_source.writer_id,
+            device=data_source.device_id or data_source.device_model,
+            device_type=data_source.device_type,
             source_name=source_name or data_source.original_source_name or data_source.source,
             device_model=data_source.device_model,
-            device_type=data_source.device_type,
+            upstream_source_key=data_source.source_key,
+            recording_method=data_source.recording_method,
         )
 
     @staticmethod
@@ -213,6 +217,9 @@ class HistoricalCloudMaterializationService:
                     normalized_value=float(sample.value),
                     unit=series_type.unit,
                     source=self._source(source),
+                    measurement_definition=sample.measurement_definition,
+                    measurement_context=sample.measurement_context,
+                    provider_resource_id=sample.provider_resource_id,
                     is_daily_total=bool(sample.is_daily_total),
                 )
             )

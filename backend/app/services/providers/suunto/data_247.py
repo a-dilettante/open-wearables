@@ -18,7 +18,7 @@ from app.models import DataPointSeries, DataSource, EventRecord
 from app.repositories import EventRecordRepository, UserConnectionRepository
 from app.repositories.data_point_series_repository import DataPointSeriesRepository
 from app.repositories.data_source_repository import DataSourceRepository
-from app.schemas.enums import HealthScoreCategory, ProviderName, SeriesType, daily_total_flag
+from app.schemas.enums import HealthScoreCategory, MeasurementContext, ProviderName, SeriesType, daily_total_flag
 from app.schemas.model_crud.activities import (
     EventRecordCreate,
     EventRecordDetailCreate,
@@ -309,6 +309,11 @@ class Suunto247Data(Base247DataTemplate):
             id=uuid4(),
             user_id=user_id,
             source=self.provider_name,
+            provider_resource_id=(
+                str(normalized_sleep["suunto_sleep_id"]) if normalized_sleep.get("suunto_sleep_id") else None
+            ),
+            measurement_definition="sleep_heart_rate_lowest",
+            measurement_context=MeasurementContext.SLEEP_HR_PROXY,
             recorded_at=recorded_at,
             value=Decimal(str(rhr)),
             series_type=SeriesType.resting_heart_rate,

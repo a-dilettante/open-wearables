@@ -53,7 +53,7 @@ from app.services.timeseries_service import timeseries_service
 from app.utils.sentry_helpers import log_and_capture_error
 from app.utils.structured_logging import log_structured
 
-from .device_resolution import extract_device_info
+from .device_resolution import ResolvedSourceIdentity, extract_device_info
 from .sleep_service import handle_sleep_data
 
 # Health Connect's own mg/dL converter uses exactly 18.0, so values written to HC
@@ -176,17 +176,15 @@ class ImportService:
             workout_id = uuid4()
             external_id = wjson.id if wjson.id else None
 
-            device_model, software_version, original_source_name = extract_device_info(wjson.source)
+            source_identity = extract_device_info(wjson.source)
 
             metrics, time_series_samples, duration = self._extract_metrics_from_workout_stats(
                 wjson.values,
                 user_uuid,
-                device_model,
-                software_version,
+                source_identity,
                 wjson.endDate,
                 wjson.zoneOffset,
                 provider,
-                original_source_name,
             )
 
             if duration is None:
@@ -198,16 +196,20 @@ class ImportService:
             record = EventRecordCreate(
                 category="workout",
                 type=type,
-                source_name=original_source_name or "unknown",
-                device_model=device_model,
+                source_name=source_identity.source_name or "unknown",
+                device_model=source_identity.device_model,
                 duration_seconds=int(duration),
                 start_datetime=wjson.startDate,
                 end_datetime=wjson.endDate,
                 zone_offset=wjson.zoneOffset,
                 id=workout_id,
                 external_id=external_id,
-                source=original_source_name,
-                software_version=software_version,
+                source=source_identity.writer_id,
+                writer_id=source_identity.writer_id,
+                device_id=source_identity.device_id,
+                device_type=source_identity.device_type,
+                recording_method=source_identity.recording_method,
+                software_version=source_identity.software_version,
                 provider=provider,
                 user_id=user_uuid,
             )
@@ -262,15 +264,20 @@ class ImportService:
                 value = value * MMOL_L_TO_MG_DL
 
             # Extract device info
-            device_model, software_version, original_source_name = extract_device_info(rjson.source)
+            source_identity = extract_device_info(rjson.source)
 
             sample = TimeSeriesSampleCreate(
                 id=uuid4(),
                 external_id=rjson.id,
                 user_id=user_uuid,
-                source=original_source_name,
-                device_model=device_model,
-                software_version=software_version,
+                source=source_identity.writer_id,
+                source_name=source_identity.source_name,
+                writer_id=source_identity.writer_id,
+                device_id=source_identity.device_id,
+                device_model=source_identity.device_model,
+                device_type=source_identity.device_type,
+                recording_method=source_identity.recording_method,
+                software_version=source_identity.software_version,
                 provider=provider,
                 recorded_at=rjson.startDate,
                 zone_offset=rjson.zoneOffset,
@@ -301,12 +308,10 @@ class ImportService:
         self,
         stats: list[WorkoutStatistic] | None,
         user_uuid: UUID,
-        device_model: str | None,
-        software_version: str | None,
+        source_identity: ResolvedSourceIdentity,
         end_date: datetime,
         zone_offset: str | None,
         provider: str,
-        source_name: str | None,
     ) -> tuple[EventRecordMetrics, list[TimeSeriesSampleCreate], int | float | None]:
         """
         Returns a tuple with the metrics, time series samples, and duration.
@@ -331,9 +336,14 @@ class ImportService:
                         id=uuid4(),
                         external_id=None,
                         user_id=user_uuid,
-                        source=source_name,
-                        device_model=device_model,
-                        software_version=software_version,
+                        source=source_identity.writer_id,
+                        source_name=source_identity.source_name,
+                        writer_id=source_identity.writer_id,
+                        device_id=source_identity.device_id,
+                        device_model=source_identity.device_model,
+                        device_type=source_identity.device_type,
+                        recording_method=source_identity.recording_method,
+                        software_version=source_identity.software_version,
                         provider=provider,
                         recorded_at=end_date,
                         zone_offset=zone_offset,
@@ -372,9 +382,13 @@ class ImportService:
         )
         return HistoricalSyncCanonicalSource(
             provider=provider,
+            source=data_source.writer_id,
+            device=data_source.device_id or data_source.device_model,
+            device_type=data_source.device_type,
             source_name=source_name or data_source.original_source_name or data_source.source,
             device_model=data_source.device_model,
-            device_type=data_source.device_type,
+            upstream_source_key=data_source.source_key,
+            recording_method=data_source.recording_method,
         )
 
     def _resolve_canonical_workouts(
@@ -403,14 +417,26 @@ class ImportService:
         )
         by_external = {record.external_id: (record, source) for record, source in rows if record.external_id}
         by_identity = {
-            (record.start_datetime, record.end_datetime, source.device_model, source.source): (record, source)
+            (
+                record.start_datetime,
+                record.end_datetime,
+                source.device_id,
+                source.device_model,
+                source.writer_id,
+            ): (record, source)
             for record, source in rows
         }
         output: list[HistoricalSyncCanonicalWorkout] = []
         for input_item_key, (candidate, _, _) in zip(input_item_keys, workout_bundles, strict=True):
             resolved = by_external.get(candidate.external_id) if candidate.external_id else None
             resolved = resolved or by_identity.get(
-                (candidate.start_datetime, candidate.end_datetime, candidate.device_model, candidate.source)
+                (
+                    candidate.start_datetime,
+                    candidate.end_datetime,
+                    candidate.device_id,
+                    candidate.device_model,
+                    candidate.writer_id,
+                )
             )
             if resolved is None:
                 continue
@@ -472,20 +498,33 @@ class ImportService:
             .all()
         )
         canonical_by_identity = {
-            (point.recorded_at, definition.code, source.device_model, source.source): (
+            (
+                point.recorded_at,
+                definition.code,
+                source.device_id,
+                source.device_model,
+                source.writer_id,
+                point.measurement_definition,
+                point.measurement_context,
+                point.provider_resource_id,
+            ): (
                 point,
                 source,
                 definition,
             )
             for point, source, definition in rows
         }
-        input_keys_by_identity: dict[tuple[datetime, str, str | None, str | None], list[str]] = {}
+        input_keys_by_identity: dict[tuple[object, ...], list[str]] = {}
         for sample, input_key in samples_with_keys:
             identity = (
                 sample.recorded_at,
                 sample.series_type.value,
+                sample.device_id,
                 sample.device_model,
-                sample.source,
+                sample.writer_id,
+                sample.measurement_definition or sample.series_type.value,
+                sample.measurement_context.value,
+                sample.provider_resource_id,
             )
             input_keys_by_identity.setdefault(identity, []).append(input_key)
 
@@ -506,6 +545,9 @@ class ImportService:
                     normalized_value=float(point.value),
                     unit=definition.unit,
                     source=self._canonical_source(source),
+                    measurement_definition=point.measurement_definition,
+                    measurement_context=point.measurement_context,
+                    provider_resource_id=point.provider_resource_id,
                     is_daily_total=bool(point.is_daily_total),
                 )
             )
@@ -527,11 +569,17 @@ class ImportService:
         )
         output: list[HistoricalSyncCanonicalSleep] = []
         for record, source in rows:
-            input_keys = [
-                input_key
-                for sleep_item, input_key in sleep_items_with_keys
-                if sleep_item.startDate < record.end_datetime and sleep_item.endDate > record.start_datetime
-            ]
+            input_keys = []
+            for sleep_item, input_key in sleep_items_with_keys:
+                input_source = extract_device_info(sleep_item.source)
+                if (
+                    sleep_item.startDate < record.end_datetime
+                    and sleep_item.endDate > record.start_datetime
+                    and source.writer_id == input_source.writer_id
+                    and source.device_id == input_source.device_id
+                    and source.device_model == input_source.device_model
+                ):
+                    input_keys.append(input_key)
             if not input_keys:
                 continue
             detail = record.sleep_detail
@@ -622,13 +670,19 @@ class ImportService:
         # Process time series samples (records)
         samples = self._build_statistic_bundles(request, user_id)
         record_samples_with_keys: list[tuple[TimeSeriesSampleCreate, str]] = []
-        record_keys_by_identity: dict[tuple[datetime, str, str | None, str | None], deque[str]] = {}
+        record_keys_by_identity: dict[tuple[datetime, str, str | None, str | None, str | None], deque[str]] = {}
         for index, record in enumerate(request.data.records):
             series_type = get_series_type_from_metric_type(record.type or "")
             if series_type is None:
                 continue
-            device_model, _, original_source_name = extract_device_info(record.source)
-            identity = (record.startDate, series_type.value, device_model, original_source_name)
+            source_identity = extract_device_info(record.source)
+            identity = (
+                record.startDate,
+                series_type.value,
+                source_identity.device_id,
+                source_identity.device_model,
+                source_identity.writer_id,
+            )
             record_keys_by_identity.setdefault(identity, deque()).append(
                 f"records:{original_indexes['records'][index]}"
             )
@@ -636,8 +690,9 @@ class ImportService:
             identity = (
                 sample.recorded_at,
                 sample.series_type.value,
+                sample.device_id,
                 sample.device_model,
-                sample.source,
+                sample.writer_id,
             )
             input_keys = record_keys_by_identity.get(identity)
             if input_keys:

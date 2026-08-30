@@ -22,6 +22,9 @@ def test_get_timeseries_returns_every_source_lineage(client: TestClient, db: Ses
         user=user,
         provider=ProviderName.SENSORBIO,
         source="sensorbio",
+        writer_id="sensorbio",
+        source_key="ow-source-v1:sensorbio",
+        device_id="ring-2-serial",
         device_model="Ring 2",
         device_type="ring",
     )
@@ -29,6 +32,10 @@ def test_get_timeseries_returns_every_source_lineage(client: TestClient, db: Ses
         user=user,
         provider=ProviderName.APPLE,
         source="apple_health_sdk",
+        writer_id="com.apple.health",
+        source_key="ow-source-v1:apple-watch",
+        device_id="watch-serial-1",
+        original_source_name="Apple Health",
         device_model="Watch7,1",
         device_type="watch",
     )
@@ -55,9 +62,11 @@ def test_get_timeseries_returns_every_source_lineage(client: TestClient, db: Ses
             item["source"]["source"],
             item["source"]["device"],
             item["source"]["device_type"],
+            item["measurement_definition"],
+            item["measurement_context"],
         )
         for item in response.json()["data"]
     } == {
-        (55.0, "sensorbio", "sensorbio", "Ring 2", "ring"),
-        (75.0, "apple", "apple_health_sdk", "Watch7,1", "watch"),
+        (55.0, "sensorbio", "sensorbio", "ring-2-serial", "ring", "heart_rate", "unknown"),
+        (75.0, "apple", "com.apple.health", "watch-serial-1", "watch", "heart_rate", "unknown"),
     }

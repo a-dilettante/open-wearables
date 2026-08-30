@@ -17,7 +17,14 @@ from app.repositories import (
     UserConnectionRepository,
 )
 from app.repositories.data_point_series_repository import DataPointSeriesRepository
-from app.schemas.enums import HealthScoreCategory, ProviderName, SeriesType, daily_total_flag, get_series_type_id
+from app.schemas.enums import (
+    HealthScoreCategory,
+    MeasurementContext,
+    ProviderName,
+    SeriesType,
+    daily_total_flag,
+    get_series_type_id,
+)
 from app.schemas.model_crud.activities import (
     EventRecordCreate,
     EventRecordDetailCreate,
@@ -92,6 +99,29 @@ class Garmin247Data(Base247DataTemplate):
     def _from_epoch_seconds(self, ts: int) -> datetime:
         """Convert UTC Unix timestamp (seconds) to datetime."""
         return datetime.fromtimestamp(ts, tz=timezone.utc)
+
+    @staticmethod
+    def _positive_decimal(value: Any, *, maximum: Decimal | None = None) -> Decimal | None:
+        """Return a finite, positive provider measurement or ``None``."""
+        if value is None or isinstance(value, bool):
+            return None
+        try:
+            result = Decimal(str(value))
+        except (ArithmeticError, TypeError, ValueError):
+            return None
+        if not result.is_finite() or result <= 0 or (maximum is not None and result > maximum):
+            return None
+        return result
+
+    @classmethod
+    def _first_positive_decimal(cls, value: Any, keys: tuple[str, ...]) -> Decimal | None:
+        """Extract the first explicitly named positive value from a provider object."""
+        if not isinstance(value, dict):
+            return cls._positive_decimal(value)
+        for key in keys:
+            if key in value and (result := cls._positive_decimal(value[key])) is not None:
+                return result
+        return None
 
     def _make_api_request(
         self,
@@ -309,6 +339,123 @@ class Garmin247Data(Base247DataTemplate):
             "raw": raw_sleep,
         }
         return normalized, self._normalize_sleep_health_score(normalized, user_id)
+
+    def _build_sleep_physiology_samples(
+        self,
+        user_id: UUID,
+        raw_sleep: dict[str, Any],
+    ) -> list[TimeSeriesSampleCreate]:
+        """Build source-specific physiology carried by one Garmin sleep summary.
+
+        These facts remain linked to the provider sleep resource so consumers can
+        select a complete nightly bundle without inferring context from timestamps.
+        Garmin's provider baseline is retained as contextual data, but is explicitly
+        distinct from the observed nightly RMSSD fact.
+        """
+        start_ts = raw_sleep.get("startTimeInSeconds", 0)
+        summary_id = raw_sleep.get("summaryId")
+        if not start_ts or not summary_id:
+            return []
+
+        recorded_at = self._from_epoch_seconds(start_ts)
+        zone_offset = offset_to_iso(raw_sleep.get("startTimeOffsetInSeconds"))
+        measurements: list[tuple[SeriesType, str, MeasurementContext, Decimal | None]] = [
+            (
+                SeriesType.heart_rate,
+                "sleep_heart_rate_average",
+                MeasurementContext.OVERNIGHT,
+                self._positive_decimal(raw_sleep.get("averageHeartRate")),
+            ),
+            (
+                SeriesType.heart_rate,
+                "sleep_heart_rate_lowest",
+                MeasurementContext.OVERNIGHT,
+                self._positive_decimal(raw_sleep.get("lowestHeartRate")),
+            ),
+            (
+                SeriesType.heart_rate,
+                "sleep_heart_rate_highest",
+                MeasurementContext.OVERNIGHT,
+                self._positive_decimal(raw_sleep.get("highestHeartRate")),
+            ),
+            (
+                SeriesType.respiratory_rate,
+                "respiratory_rate_average",
+                MeasurementContext.OVERNIGHT,
+                self._positive_decimal(raw_sleep.get("respirationAvg")),
+            ),
+            (
+                SeriesType.respiratory_rate,
+                "respiratory_rate_low",
+                MeasurementContext.OVERNIGHT,
+                self._positive_decimal(raw_sleep.get("respirationLow")),
+            ),
+            (
+                SeriesType.respiratory_rate,
+                "respiratory_rate_high",
+                MeasurementContext.OVERNIGHT,
+                self._positive_decimal(raw_sleep.get("respirationHigh")),
+            ),
+            (
+                SeriesType.oxygen_saturation,
+                "oxygen_saturation_average",
+                MeasurementContext.OVERNIGHT,
+                self._positive_decimal(
+                    raw_sleep.get("avgOxygenSaturation")
+                    if raw_sleep.get("avgOxygenSaturation") is not None
+                    else raw_sleep.get("avgOxygenSaturationPercentage"),
+                    maximum=Decimal("100"),
+                ),
+            ),
+            (
+                SeriesType.oxygen_saturation,
+                "oxygen_saturation_low",
+                MeasurementContext.OVERNIGHT,
+                self._positive_decimal(raw_sleep.get("lowOxygenSaturationPercentage"), maximum=Decimal("100")),
+            ),
+            (
+                SeriesType.oxygen_saturation,
+                "oxygen_saturation_high",
+                MeasurementContext.OVERNIGHT,
+                self._positive_decimal(raw_sleep.get("highOxygenSaturationPercentage"), maximum=Decimal("100")),
+            ),
+            (
+                SeriesType.heart_rate_variability_rmssd,
+                "hrv_rmssd",
+                MeasurementContext.OVERNIGHT,
+                self._first_positive_decimal(
+                    raw_sleep.get("sleepHRV"),
+                    ("lastNightAvg", "average", "averageValue", "avg", "avgValue", "value"),
+                ),
+            ),
+            (
+                SeriesType.heart_rate_variability_rmssd,
+                "provider_hrv_rmssd_baseline",
+                MeasurementContext.PROVIDER_RECOVERY,
+                self._first_positive_decimal(
+                    raw_sleep.get("baselineSleepHRV"),
+                    ("weeklyAvg", "average", "averageValue", "avg", "avgValue", "value", "lastNightAvg"),
+                ),
+            ),
+        ]
+
+        return [
+            TimeSeriesSampleCreate(
+                id=uuid4(),
+                user_id=user_id,
+                source=self.provider_name,
+                recorded_at=recorded_at,
+                zone_offset=zone_offset,
+                value=value,
+                series_type=series_type,
+                external_id=f"{summary_id}:{measurement_definition}",
+                measurement_definition=measurement_definition,
+                measurement_context=measurement_context,
+                provider_resource_id=str(summary_id),
+            )
+            for series_type, measurement_definition, measurement_context, value in measurements
+            if value is not None
+        ]
 
     def _build_nap_record(
         self,
@@ -539,10 +686,12 @@ class Garmin247Data(Base247DataTemplate):
             return samples
 
         zone_offset = normalized_daily.get("zone_offset")
+        summary_id = normalized_daily.get("garmin_summary_id")
 
         for field, series_type in DAILIES_SERIES:
             value = normalized_daily.get(field)
             if value is not None:
+                is_resting_heart_rate = series_type == SeriesType.resting_heart_rate
                 samples.append(
                     TimeSeriesSampleCreate(
                         id=uuid4(),
@@ -552,7 +701,12 @@ class Garmin247Data(Base247DataTemplate):
                         zone_offset=zone_offset,
                         value=Decimal(str(value)),
                         series_type=series_type,
-                        external_id=normalized_daily.get("garmin_summary_id"),
+                        external_id=summary_id,
+                        measurement_definition=(
+                            "resting_heart_rate_daily" if is_resting_heart_rate else series_type.value
+                        ),
+                        measurement_context=MeasurementContext.DAILY,
+                        provider_resource_id=summary_id,
                         is_daily_total=daily_total_flag(series_type, is_daily=True),
                     )
                 )
@@ -927,9 +1081,33 @@ class Garmin247Data(Base247DataTemplate):
                     value=Decimal(str(last_night_avg)),
                     series_type=SeriesType.heart_rate_variability_rmssd,
                     external_id=summary_id,
+                    measurement_definition="hrv_rmssd",
+                    measurement_context=MeasurementContext.OVERNIGHT,
+                    provider_resource_id=summary_id,
                 )
             )
             self.logger.debug(f"Collecting HRV nightly avg={last_night_avg}ms for {calendar_date}")
+
+        # Garmin's weekly baseline is provider context, not another observed
+        # nightly autonomic fact. Preserve it under a definition/context that
+        # keeps it ineligible for Circle's RMSSD baseline selection.
+        weekly_avg = raw_hrv.get("weeklyAvg")
+        if weekly_avg is not None:
+            samples.append(
+                TimeSeriesSampleCreate(
+                    id=uuid4(),
+                    user_id=user_id,
+                    source=self.provider_name,
+                    recorded_at=self._from_epoch_seconds(start_ts),
+                    zone_offset=zone_offset,
+                    value=Decimal(str(weekly_avg)),
+                    series_type=SeriesType.heart_rate_variability_rmssd,
+                    external_id=f"{summary_id}:weekly_avg" if summary_id else None,
+                    measurement_definition="provider_hrv_rmssd_baseline",
+                    measurement_context=MeasurementContext.PROVIDER_RECOVERY,
+                    provider_resource_id=summary_id,
+                )
+            )
 
         # Collect individual HRV readings from hrvValues
         hrv_values = raw_hrv.get("hrvValues", {})
@@ -947,6 +1125,9 @@ class Garmin247Data(Base247DataTemplate):
                         value=Decimal(str(hrv_ms)),
                         series_type=SeriesType.heart_rate_variability_rmssd,
                         external_id=f"{summary_id}:{offset_str}" if summary_id else None,
+                        measurement_definition="hrv_rmssd",
+                        measurement_context=MeasurementContext.OVERNIGHT,
+                        provider_resource_id=summary_id,
                     )
                     samples.append(sample)
                 except Exception as e:
@@ -1239,10 +1420,15 @@ class Garmin247Data(Base247DataTemplate):
                     value=Decimal(str(avg_respiration)),
                     series_type=SeriesType.respiratory_rate,
                     external_id=summary_id,
+                    measurement_definition="respiratory_rate_average",
+                    measurement_context=MeasurementContext.WAKING,
+                    provider_resource_id=summary_id,
                 )
             )
 
-        respiration_values = raw_respiration.get("timeOffsetEpochToBreaths", {})
+        respiration_values = raw_respiration.get("timeOffsetEpochToBreaths")
+        if respiration_values is None:
+            respiration_values = raw_respiration.get("timeOffsetRespirationValues", {})
         if respiration_values and isinstance(respiration_values, dict):
             for offset_str, resp_value in respiration_values.items():
                 try:
@@ -1259,6 +1445,10 @@ class Garmin247Data(Base247DataTemplate):
                             zone_offset=zone_offset,
                             value=Decimal(str(resp_value)),
                             series_type=SeriesType.respiratory_rate,
+                            external_id=f"{summary_id}:{offset_str}" if summary_id else None,
+                            measurement_definition="respiratory_rate",
+                            measurement_context=MeasurementContext.RAW,
+                            provider_resource_id=summary_id,
                         )
                     )
                 except Exception:
@@ -1315,6 +1505,9 @@ class Garmin247Data(Base247DataTemplate):
                     value=Decimal(str(avg_spo2)),
                     series_type=SeriesType.oxygen_saturation,
                     external_id=summary_id,
+                    measurement_definition="oxygen_saturation_average",
+                    measurement_context=MeasurementContext.RAW,
+                    provider_resource_id=summary_id,
                 )
             )
 
@@ -1336,6 +1529,10 @@ class Garmin247Data(Base247DataTemplate):
                             zone_offset=zone_offset,
                             value=Decimal(str(spo2_value)),
                             series_type=SeriesType.oxygen_saturation,
+                            external_id=f"{summary_id}:{offset_str}" if summary_id else None,
+                            measurement_definition="oxygen_saturation",
+                            measurement_context=MeasurementContext.RAW,
+                            provider_resource_id=summary_id,
                         )
                     )
                 except Exception:
@@ -1611,6 +1808,9 @@ class Garmin247Data(Base247DataTemplate):
                     value=Decimal(str(rmssd)),
                     series_type=SeriesType.heart_rate_variability_rmssd,
                     external_id=f"{summary_id}:rmssd_hrv" if summary_id else None,
+                    measurement_definition="hrv_rmssd",
+                    measurement_context=MeasurementContext.SPOT,
+                    provider_resource_id=summary_id,
                 )
             )
 
@@ -1626,6 +1826,9 @@ class Garmin247Data(Base247DataTemplate):
                     value=Decimal(str(sdrr)),
                     series_type=SeriesType.heart_rate_variability_sdnn,
                     external_id=f"{summary_id}:sdrr_hrv" if summary_id else None,
+                    measurement_definition="hrv_sdnn",
+                    measurement_context=MeasurementContext.SPOT,
+                    provider_resource_id=summary_id,
                 )
             )
 
@@ -1658,6 +1861,9 @@ class Garmin247Data(Base247DataTemplate):
                     value=Decimal(str(spo2)),
                     series_type=SeriesType.oxygen_saturation,
                     external_id=f"{summary_id}:spo2" if summary_id else None,
+                    measurement_definition="oxygen_saturation_average",
+                    measurement_context=MeasurementContext.SPOT,
+                    provider_resource_id=summary_id,
                 )
             )
 
@@ -1673,6 +1879,9 @@ class Garmin247Data(Base247DataTemplate):
                     value=Decimal(str(respiration)),
                     series_type=SeriesType.respiratory_rate,
                     external_id=f"{summary_id}:resp" if summary_id else None,
+                    measurement_definition="respiratory_rate_average",
+                    measurement_context=MeasurementContext.SPOT,
+                    provider_resource_id=summary_id,
                 )
             )
 
@@ -1858,6 +2067,7 @@ class Garmin247Data(Base247DataTemplate):
         """Resolve canonical IDs after an upsert, including pre-existing rows."""
         resolved: list[UUID] = []
         for sample in samples:
+            measurement_definition = sample.measurement_definition or sample.series_type.value
             row_id = (
                 db.query(DataPointSeries.id)
                 .join(DataSource, DataPointSeries.data_source_id == DataSource.id)
@@ -1867,6 +2077,9 @@ class Garmin247Data(Base247DataTemplate):
                     DataSource.source == sample.source,
                     DataPointSeries.series_type_definition_id == get_series_type_id(sample.series_type),
                     DataPointSeries.recorded_at == sample.recorded_at,
+                    DataPointSeries.measurement_definition == measurement_definition,
+                    DataPointSeries.measurement_context == sample.measurement_context.value,
+                    DataPointSeries.provider_resource_id == sample.provider_resource_id,
                 )
                 .scalar()
             )
@@ -1883,6 +2096,9 @@ class Garmin247Data(Base247DataTemplate):
                 {
                     "recorded_at": sample.recorded_at.isoformat(),
                     "series_type": sample.series_type.value,
+                    "measurement_definition": sample.measurement_definition or sample.series_type.value,
+                    "measurement_context": sample.measurement_context.value,
+                    "provider_resource_id": sample.provider_resource_id,
                     "value": str(sample.value),
                 }
                 for sample in samples
@@ -1903,6 +2119,10 @@ class Garmin247Data(Base247DataTemplate):
                 samples = self._build_dailies_samples(user_id, normalized)
             elif summary_type == "hrv":
                 samples = self._build_hrv_samples(user_id, item.payload)
+            elif summary_type == "allDayRespiration":
+                samples = self._build_respiration_samples(user_id, item.payload)
+            elif summary_type == "pulseox":
+                samples = self._build_pulse_ox_samples(user_id, item.payload)
             else:
                 return dropped_item(item, "unsupported_type", f"unsupported Garmin historical type: {summary_type}")
         except (ArithmeticError, KeyError, OSError, TypeError, ValueError) as exc:
@@ -1937,6 +2157,7 @@ class Garmin247Data(Base247DataTemplate):
         try:
             normalized, health_score = self.normalize_sleep(item.payload, user_id)
             built_main = self._build_sleep_record(user_id, normalized)
+            physiology_samples = self._build_sleep_physiology_samples(user_id, item.payload)
         except (ArithmeticError, KeyError, OSError, TypeError, ValueError) as exc:
             return dropped_item(item, "validation_error", str(exc) or type(exc).__name__)
         if built_main is None:
@@ -1960,21 +2181,30 @@ class Garmin247Data(Base247DataTemplate):
 
         if health_score:
             health_score_service.bulk_create(db, [health_score])
+        canonical_metric_ids: tuple[UUID, ...] = ()
+        if physiology_samples:
+            self.data_point_repo.bulk_create(db, physiology_samples)
         db.flush()
+        if physiology_samples:
+            canonical_metric_ids = self._resolve_persisted_metric_ids(db, user_id, physiology_samples)
+        normalized_values = {
+            "sleep": {
+                "start_time": normalized["start_time"],
+                "end_time": normalized["end_time"],
+                "duration_seconds": normalized["duration_seconds"],
+                "is_nap": normalized["is_nap"],
+            }
+        }
+        if physiology_samples:
+            normalized_values.update(self._normalized_metric_values(physiology_samples))
         return ItemMaterializationResult(
             original_index=item.original_index,
             item_key=item.item_key,
             provider_item_id=item.provider_item_id,
             disposition="canonicalized",
             canonical_sleep_ids=tuple(canonical_ids),
-            normalized_values={
-                "sleep": {
-                    "start_time": normalized["start_time"],
-                    "end_time": normalized["end_time"],
-                    "duration_seconds": normalized["duration_seconds"],
-                    "is_nap": normalized["is_nap"],
-                }
-            },
+            canonical_metric_ids=canonical_metric_ids,
+            normalized_values=normalized_values,
         )
 
     def process_historical_items(
@@ -1992,7 +2222,7 @@ class Garmin247Data(Base247DataTemplate):
         """
         results: list[ItemMaterializationResult] = []
         seen_provider_ids: set[str] = set()
-        supported_types = {"dailies", "hrv", "sleeps"}
+        supported_types = {"dailies", "hrv", "sleeps", "allDayRespiration", "pulseox"}
 
         for item in items:
             if summary_type not in supported_types:
@@ -2079,6 +2309,7 @@ class Garmin247Data(Base247DataTemplate):
                     # EventRecord types - accumulate records + details
                     case "sleeps":
                         normalized, health_score = self.normalize_sleep(item, user_id)
+                        all_samples.extend(self._build_sleep_physiology_samples(user_id, item))
                         result = self._build_sleep_record(user_id, normalized)
                         if result:
                             record, detail = result

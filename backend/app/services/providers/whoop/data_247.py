@@ -11,7 +11,7 @@ from app.database import DbSession
 from app.models import DataPointSeries, DataSource, EventRecord
 from app.repositories import EventRecordRepository, UserConnectionRepository
 from app.repositories.data_source_repository import DataSourceRepository
-from app.schemas.enums import HealthScoreCategory, ProviderName, SeriesType, get_series_type_id
+from app.schemas.enums import HealthScoreCategory, MeasurementContext, ProviderName, SeriesType, get_series_type_id
 from app.schemas.model_crud.activities import (
     EventRecordCreate,
     EventRecordDetailCreate,
@@ -27,6 +27,7 @@ from app.services.providers.templates.base_oauth import BaseOAuthTemplate
 from app.services.providers.whoop.coverage import RECOVERY_SERIES
 from app.services.raw_payload_storage import store_raw_payload
 from app.services.timeseries_service import timeseries_service
+from app.services.wellness_source_invalidation_service import wellness_source_invalidation_service
 from app.utils.conversion import kilojoules_to_kcal
 from app.utils.dates import to_rfc3339
 from app.utils.structured_logging import log_structured
@@ -206,6 +207,7 @@ class Whoop247Data(Base247DataTemplate):
             user_id=user_id,
             provider=ProviderName.WHOOP,
             category=HealthScoreCategory.SLEEP,
+            provider_resource_id=str(normalized.get("whoop_sleep_id")) if normalized.get("whoop_sleep_id") else None,
             value=performance,
             recorded_at=timestamp,
             components=components or None,
@@ -295,9 +297,18 @@ class Whoop247Data(Base247DataTemplate):
         db: DbSession,
         user_id: UUID,
         normalized_sleep: dict[str, Any],
-    ) -> None:
+    ) -> bool:
         """Save normalized sleep data to database as EventRecord with SleepDetails."""
         sleep_id = normalized_sleep["id"]
+        provider_resource_id = normalized_sleep.get("whoop_sleep_id")
+        if provider_resource_id and wellness_source_invalidation_service.is_tombstoned(
+            db,
+            user_id=user_id,
+            provider=ProviderName.WHOOP,
+            resource_type="sleep",
+            provider_resource_id=str(provider_resource_id),
+        ):
+            return False
 
         # Parse start and end times
         start_dt = None
@@ -325,7 +336,7 @@ class Whoop247Data(Base247DataTemplate):
                 task="save_sleep_data",
                 user_id=str(user_id),
             )
-            return
+            return False
 
         # Create EventRecord for sleep
         record = EventRecordCreate(
@@ -370,6 +381,7 @@ class Whoop247Data(Base247DataTemplate):
 
         try:
             event_record_service.create_or_merge_sleep(db, user_id, record, detail, settings.sleep_end_gap_minutes)
+            return True
         except Exception as e:
             log_structured(
                 self.logger,
@@ -379,6 +391,7 @@ class Whoop247Data(Base247DataTemplate):
                 task="save_sleep_data",
                 user_id=str(user_id),
             )
+            return False
 
     def get_sleep_record(
         self,
@@ -415,10 +428,10 @@ class Whoop247Data(Base247DataTemplate):
         cycle_id = str(cycle_id) if cycle_id else None
         try:
             normalized, health_score = self.normalize_sleep(raw, user_id)
-            self.save_sleep_data(db, user_id, normalized)
-            if health_score:
+            saved = self.save_sleep_data(db, user_id, normalized)
+            if saved and health_score:
                 health_score_service.create(db, health_score)
-            return 1, cycle_id
+            return int(saved), cycle_id
         except Exception as e:
             log_structured(
                 self.logger,
@@ -443,9 +456,9 @@ class Whoop247Data(Base247DataTemplate):
         for item in raw_data:
             try:
                 normalized, health_score = self.normalize_sleep(item, user_id)
-                self.save_sleep_data(db, user_id, normalized)
-                count += 1
-                if health_score:
+                saved = self.save_sleep_data(db, user_id, normalized)
+                count += int(saved)
+                if saved and health_score:
                     health_scores.append(health_score)
             except Exception as e:
                 db.rollback()
@@ -734,6 +747,7 @@ class Whoop247Data(Base247DataTemplate):
             user_id=user_id,
             provider=ProviderName.WHOOP,
             category=HealthScoreCategory.RECOVERY,
+            provider_resource_id=str(normalized.get("cycle_id")) if normalized.get("cycle_id") else None,
             value=recovery_score,
             recorded_at=timestamp,
             components=components or None,
@@ -811,17 +825,35 @@ class Whoop247Data(Base247DataTemplate):
         timestamp = normalized_recovery.get("timestamp")
         if not timestamp:
             return 0
+        provider_resource_id = normalized_recovery.get("cycle_id")
+        if provider_resource_id and wellness_source_invalidation_service.is_tombstoned(
+            db,
+            user_id=user_id,
+            provider=ProviderName.WHOOP,
+            resource_type="recovery",
+            provider_resource_id=str(provider_resource_id),
+        ):
+            return 0
 
         samples_to_create: list[TimeSeriesSampleCreate] = []
         for field_name, series_type in RECOVERY_SERIES.items():
             value = normalized_recovery.get(field_name)
             if value is not None:
                 try:
+                    measurement_definition = {
+                        "resting_heart_rate": "resting_heart_rate_daily",
+                        "hrv_rmssd_milli": "hrv_rmssd",
+                        "spo2_percentage": "oxygen_saturation_average",
+                        "skin_temp_celsius": "skin_temperature_average",
+                    }[field_name]
                     samples_to_create.append(
                         TimeSeriesSampleCreate(
                             id=uuid4(),
                             user_id=user_id,
                             source=self.provider_name,
+                            provider_resource_id=str(provider_resource_id) if provider_resource_id else None,
+                            measurement_definition=measurement_definition,
+                            measurement_context=MeasurementContext.OVERNIGHT,
                             recorded_at=timestamp,
                             value=Decimal(str(value)),
                             series_type=series_type,
@@ -875,6 +907,15 @@ class Whoop247Data(Base247DataTemplate):
             normalized, health_score = self.normalize_recovery(raw, user_id)
             if not normalized:
                 return 0
+            provider_resource_id = normalized.get("cycle_id")
+            if provider_resource_id and wellness_source_invalidation_service.is_tombstoned(
+                db,
+                user_id=user_id,
+                provider=ProviderName.WHOOP,
+                resource_type="recovery",
+                provider_resource_id=str(provider_resource_id),
+            ):
+                return 0
             count = self.save_recovery_data(db, user_id, normalized)
             if health_score:
                 health_score_service.create(db, health_score)
@@ -908,6 +949,15 @@ class Whoop247Data(Base247DataTemplate):
             try:
                 normalized, health_score = self.normalize_recovery(item, user_id)
                 if normalized:  # Skip unscored records
+                    provider_resource_id = normalized.get("cycle_id")
+                    if provider_resource_id and wellness_source_invalidation_service.is_tombstoned(
+                        db,
+                        user_id=user_id,
+                        provider=ProviderName.WHOOP,
+                        resource_type="recovery",
+                        provider_resource_id=str(provider_resource_id),
+                    ):
+                        continue
                     total_count += self.save_recovery_data(db, user_id, normalized)
                     if health_score:
                         health_scores.append(health_score)

@@ -12,6 +12,8 @@ from app.models import DataPointSeries
 from app.repositories import DataPointSeriesRepository
 from app.repositories.data_point_series_repository import WriteCounts
 from app.schemas.enums import (
+    DeviceType,
+    MeasurementContext,
     SeriesType,
     get_series_type_from_id,
     get_series_type_unit,
@@ -194,9 +196,13 @@ class TimeSeriesService(
             if data_source:
                 source = SourceMetadata(
                     provider=data_source.provider or "unknown",
-                    source=data_source.source,
-                    device=data_source.device_model,
-                    device_type=data_source.device_type,
+                    source=data_source.writer_id,
+                    device=data_source.device_id or data_source.device_model,
+                    device_type=DeviceType(data_source.device_type) if data_source.device_type else None,
+                    source_name=data_source.original_source_name,
+                    device_model=data_source.device_model,
+                    upstream_source_key=data_source.source_key,
+                    recording_method=data_source.recording_method,
                 )
 
             item = TimeSeriesSample(
@@ -206,6 +212,9 @@ class TimeSeriesService(
                 value=float(sample.value),
                 unit=unit,
                 source=source,
+                measurement_definition=sample.measurement_definition,
+                measurement_context=MeasurementContext(sample.measurement_context),
+                provider_resource_id=sample.provider_resource_id,
                 is_daily_total=sample.is_daily_total,
             )
             data.append(item)

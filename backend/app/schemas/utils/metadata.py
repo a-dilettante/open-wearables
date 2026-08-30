@@ -13,15 +13,19 @@ class SourceMetadata(BaseModel):
     # HealthKit/Health Connect data ("Connect", "Zepp Life"), or the provider key
     # itself for native API integrations.
     provider: str = Field(..., example="apple")
-    source: str | None = Field(None, example="Connect")
-    device: str | None = Field(None, example="iPhone15,2")
+    source: str | None = Field(None, description="Stable writer app or bundle identifier")
+    device: str | None = Field(None, description="Stable provider device identifier, when supplied")
     device_type: DeviceType | None = Field(None, example="phone")
+    source_name: str | None = Field(None, description="Mutable writer display name")
+    device_model: str | None = Field(None, example="iPhone15,2")
+    upstream_source_key: str | None = Field(None, description="OW lineage key; not a selection-policy key")
+    recording_method: str | None = None
 
     @computed_field
     @property
     def device_name(self) -> str | None:
         """Marketing name for ``device``, derived so it cannot drift from the raw model."""
-        return resolve_device_name(self.device)
+        return resolve_device_name(self.device_model)
 
 
 class TimeseriesMetadata(BaseModel):

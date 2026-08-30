@@ -25,7 +25,7 @@ from app.repositories import (
     EventRecordRepository,
     HealthScoreRepository,
 )
-from app.schemas.enums import WORKOUTS_WITH_PACE, HealthScoreCategory
+from app.schemas.enums import WORKOUTS_WITH_PACE, DeviceType, HealthScoreCategory
 from app.schemas.model_crud.activities import (
     EventRecordCreate,
     EventRecordDetailCreate,
@@ -116,7 +116,12 @@ class EventRecordService(
             zone_offset=record.zone_offset,
             data_source_id=record.data_source_id,
             user_id=data_source.user_id,
-            source=data_source.source,
+            source=data_source.writer_id,
+            source_key=data_source.source_key,
+            writer_id=data_source.writer_id,
+            device_id=data_source.device_id,
+            device_type=data_source.device_type,
+            recording_method=data_source.recording_method,
         )
 
     def create_detail(
@@ -137,9 +142,8 @@ class EventRecordService(
                 self._emit_event_record_webhook(record, data_source, detail)
 
         return result
-    def create_and_flush(
-        self, db_session: DbSession, record: EventRecordCreate
-    ) -> EventRecord:
+
+    def create_and_flush(self, db_session: DbSession, record: EventRecordCreate) -> EventRecord:
         """Create a record without committing the caller-owned transaction."""
         return self.crud.create_and_flush(db_session, record)
 
@@ -233,6 +237,7 @@ class EventRecordService(
         start_time: datetime,
         end_time: datetime,
         threshold_minutes: int,
+        source_key: str | None = None,
         source: str | None = None,
         provider: str | None = None,
         device_model: str | None = None,
@@ -245,6 +250,7 @@ class EventRecordService(
             start_time,
             end_time,
             threshold_minutes,
+            source_key=source_key,
             source=source,
             provider=provider,
             device_model=device_model,
@@ -318,6 +324,7 @@ class EventRecordService(
             record.start_datetime,
             record.end_datetime,
             threshold_minutes,
+            source_key=record.source_key,
             source=record.source,
             provider=record.provider,
             device_model=record.device_model,
@@ -729,9 +736,13 @@ class EventRecordService(
     def _map_source(self, data_source: DataSource) -> DataSourceSchema:
         return DataSourceSchema(
             provider=data_source.provider or "unknown",
-            source=data_source.source,
-            device=data_source.device_model,
-            device_type=data_source.device_type,
+            source=data_source.writer_id,
+            device=data_source.device_id or data_source.device_model,
+            device_type=DeviceType(data_source.device_type) if data_source.device_type else None,
+            source_name=data_source.original_source_name,
+            device_model=data_source.device_model,
+            upstream_source_key=data_source.source_key,
+            recording_method=data_source.recording_method,
         )
 
     def build_workout_summary(

@@ -36,6 +36,7 @@ class HealthScoreCreate(HealthScoreBase):
     user_id: UUID
     data_source_id: UUID | None = None
     provider: ProviderName
+    provider_resource_id: str | None = Field(None, max_length=255)
     event_record_id: UUID | None = None
 
 
@@ -64,6 +65,7 @@ class HealthScoreResponse(HealthScoreBase):
     id: UUID
     data_source_id: UUID | None
     provider: ProviderName | None
+    provider_resource_id: str | None = None
     event_record_id: UUID | None = Field(
         None, description="The sleep session or workout this score describes. Null for whole-day scores."
     )

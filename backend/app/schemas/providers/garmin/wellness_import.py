@@ -271,6 +271,7 @@ class GarminPulseOxJSON(BaseModel):
     calendarDate: str | None = None
 
     # SpO2 data: {"0": 98, "300": 97, ...} - offset in seconds -> SpO2 percentage
+    avgSpo2: float | None = None
     timeOffsetSpo2Values: dict[str, int] | None = None
 
     # On-demand readings
@@ -299,4 +300,6 @@ class GarminRespirationJSON(BaseModel):
     calendarDate: str | None = None
 
     # Respiration data: {"0": 15.5, "300": 14.8, ...} - offset in seconds -> breaths/min
+    avgWakingRespirationValue: float | None = None
+    timeOffsetEpochToBreaths: dict[str, float] | None = None
     timeOffsetRespirationValues: dict[str, float] | None = None

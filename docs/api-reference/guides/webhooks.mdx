@@ -268,6 +268,35 @@ Every payload envelope has `type` (the event name as a string) and `data`.
 }
 ```
 
+### `wellness_source.invalidated`
+
+Fired after OW has deleted every local fact linked to a provider resource. The receipt is durable and revisioned;
+consumers should invalidate source candidates in the half-open `[affected_start, affected_end)` range. A `null` range
+means the provider object was already absent locally, so OW cannot safely invent its historical bounds.
+
+```json
+{
+  "type": "wellness_source.invalidated",
+  "data": {
+    "schema_version": 1,
+    "receipt_id": "00000000-0000-4000-8000-000000000123",
+    "revision": 1,
+    "user_id": "550e8400-e29b-41d4-a716-446655440000",
+    "provider": "oura",
+    "resource_type": "sleep",
+    "provider_resource_id": "oura-sleep-123",
+    "invalidated_at": "2025-12-20T08:00:00+00:00",
+    "affected_start": "2025-12-19T22:15:00+00:00",
+    "affected_end": "2025-12-20T06:45:00.000001+00:00",
+    "deleted": {
+      "event_records": 1,
+      "data_points": 96,
+      "health_scores": 1
+    }
+  }
+}
+```
+
 ### `workout.created`
 
 ```json

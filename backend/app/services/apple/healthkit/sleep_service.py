@@ -15,6 +15,7 @@ from app.constants.series_types.sdk import (
 from app.constants.sleep import SleepStageType
 from app.database import DbSession
 from app.integrations.redis_client import get_redis_client
+from app.schemas.enums import ProviderName
 from app.schemas.model_crud.activities import (
     EventRecordCreate,
     EventRecordDetailCreate,
@@ -28,8 +29,9 @@ from app.schemas.providers.mobile_sdk import (
 from app.schemas.providers.mobile_sdk import (
     SyncRequest as SDKSyncRequest,
 )
-from app.services.apple.healthkit.device_resolution import extract_device_info
+from app.services.apple.healthkit.device_resolution import ResolvedSourceIdentity, extract_device_info
 from app.services.event_record_service import event_record_service
+from app.utils.source_identity import build_upstream_source_key
 from app.utils.structured_logging import log_structured
 
 logger = getLogger(__name__)
@@ -98,14 +100,19 @@ def _create_new_sleep_state(
     end_time: datetime,
     id: str | None = None,
     provider: str | None = None,
-    source_name: str | None = None,
-    device_model: str | None = None,
+    source_identity: ResolvedSourceIdentity | None = None,
     zone_offset: str | None = None,
 ) -> SleepState:
+    identity = source_identity or ResolvedSourceIdentity(None, None, None, None, None, None, None)
     return SleepState(
         uuid=id or str(uuid4()),
-        source_name=source_name or "unknown",
-        device_model=device_model,
+        writer_id=identity.writer_id,
+        source_name=identity.source_name or "unknown",
+        device_id=identity.device_id,
+        device_model=identity.device_model,
+        device_type=identity.device_type,
+        software_version=identity.software_version,
+        recording_method=identity.recording_method,
         provider=provider,
         zone_offset=zone_offset,
         start_time=start_time,
@@ -131,8 +138,7 @@ def _apply_transition(
     end_time: datetime,
     provider: str,
     uuid: str | None = None,
-    source_name: str | None = None,
-    device_model: str | None = None,
+    source_identity: ResolvedSourceIdentity | None = None,
     zone_offset: str | None = None,
     *,
     commit: bool = True,
@@ -159,7 +165,7 @@ def _apply_transition(
         finalized_id = finish_sleep(db_session, user_id, state, commit=commit)
         if finalized_id is not None and finalized_record_ids is not None:
             finalized_record_ids.append(finalized_id)
-        state = _create_new_sleep_state(start_time, end_time, uuid, provider, source_name, device_model, zone_offset)
+        state = _create_new_sleep_state(start_time, end_time, uuid, provider, source_identity, zone_offset)
 
     if zone_offset and not state.zone_offset:
         state.zone_offset = zone_offset
@@ -278,7 +284,7 @@ def handle_sleep_data(
 
         for sjson in unique_data:
             # Extract device info
-            device_model, software_version, original_source_name = extract_device_info(sjson.source)
+            source_identity = extract_device_info(sjson.source)
 
             sleep_phase = get_apple_sleep_phase(sjson.stage)
 
@@ -287,14 +293,16 @@ def handle_sleep_data(
 
             incoming_lineage = (
                 provider,
-                original_source_name or "unknown",
-                device_model,
+                source_identity.writer_id,
+                source_identity.device_id or source_identity.device_model,
+                source_identity.device_type,
             )
             if current_state is not None:
                 active_lineage = (
                     current_state.provider,
-                    current_state.source_name or "unknown",
-                    current_state.device_model,
+                    current_state.writer_id,
+                    current_state.device_id or current_state.device_model,
+                    current_state.device_type,
                 )
                 if active_lineage != incoming_lineage:
                     finalized_id = finish_sleep(db_session, user_id, current_state, commit=commit)
@@ -311,8 +319,7 @@ def handle_sleep_data(
                     sjson.endDate,
                     sjson.id,
                     provider,
-                    original_source_name,
-                    device_model,
+                    source_identity,
                     sjson.zoneOffset,
                 )
 
@@ -325,8 +332,7 @@ def handle_sleep_data(
                 sjson.endDate,
                 provider,
                 sjson.id,
-                original_source_name,
-                device_model,
+                source_identity,
                 sjson.zoneOffset,
                 commit=commit,
                 finalized_record_ids=finalized_record_ids,
@@ -368,6 +374,7 @@ def handle_sleep_data(
         @sa_event.listens_for(db_session, "after_commit", once=True)
         def _dispatch_stale_sleep_finalizer(session: DbSession) -> None:  # noqa: ARG001
             finalize_stale_sleeps.delay()
+
     return finalized_record_ids
 
 
@@ -502,14 +509,21 @@ def finish_sleep(
         start_time = state.start_time
 
     # --- Merge with an adjacent existing session if one exists ---
-    source_for_lookup = state.source_name if state.source_name != "unknown" else None
+    provider = ProviderName.from_source_string(state.provider)
+    source_key = build_upstream_source_key(
+        provider=provider,
+        writer_id=state.writer_id,
+        device_id=state.device_id,
+        device_model=state.device_model,
+        device_type=state.device_type,
+    )
     adjacent = event_record_service.find_adjacent_sleep_record(
         db_session,
         UUID(user_id),
         start_time,
         end_time,
         settings.sleep_end_gap_minutes,
-        source=source_for_lookup,
+        source_key=source_key,
         provider=state.provider,
         device_model=state.device_model,
     )
@@ -568,7 +582,13 @@ def finish_sleep(
         category="sleep",
         type="sleep_session",
         source_name=state.source_name or "unknown",
-        source=source_for_lookup,
+        source=state.writer_id,
+        source_key=source_key,
+        writer_id=state.writer_id,
+        device_id=state.device_id,
+        device_type=state.device_type,
+        recording_method=state.recording_method,
+        software_version=state.software_version,
         provider=state.provider,
         device_model=state.device_model,
     )
@@ -597,9 +617,7 @@ def finish_sleep(
         if commit:
             event_record_service.create_detail(db_session, detail_for_record, detail_type="sleep")
         else:
-            event_record_service.create_detail_and_flush(
-                db_session, detail_for_record, detail_type="sleep"
-            )
+            event_record_service.create_detail_and_flush(db_session, detail_for_record, detail_type="sleep")
         # Delete from Redis only after a successful DB write so a transient error
         # keeps the session available for the next periodic finalization attempt.
         if commit:
@@ -609,6 +627,7 @@ def finish_sleep(
             @sa_event.listens_for(db_session, "after_commit", once=True)
             def _delete_committed_sleep_state(session: DbSession) -> None:  # noqa: ARG001
                 delete_sleep_state(user_id, state.uuid)
+
         return created_or_existing_record.id
     except Exception as e:
         log_structured(

@@ -27,7 +27,7 @@ from sqlalchemy.orm import Query, selectinload
 
 from app.database import DbSession
 from app.models import DataPointSeries, DataSource, EventRecord, SleepDetails, WorkoutDetails
-from app.repositories.data_source_repository import DataSourceRepository
+from app.repositories.data_source_repository import DataSourceIdentity, DataSourceRepository
 from app.repositories.repositories import CrudRepository
 from app.schemas.enums import ProviderName, SeriesType, get_series_type_id
 from app.schemas.model_crud.activities import (
@@ -37,9 +37,7 @@ from app.schemas.model_crud.activities import (
 )
 from app.utils.exceptions import handle_exceptions
 from app.utils.pagination import decode_cursor
-
-# Identity tuple: (user_id, device_model, source)
-DataSourceIdentity = tuple[UUID, str | None, str | None]
+from app.utils.source_identity import build_upstream_source_key
 
 
 class EventRecordRepository(
@@ -63,9 +61,15 @@ class EventRecordRepository(
                 user_id=creator.user_id,
                 provider=provider,
                 user_connection_id=creator.user_connection_id,
+                source_key=creator.source_key,
+                writer_id=creator.writer_id,
+                device_id=creator.device_id,
                 device_model=creator.device_model,
+                device_type=creator.device_type,
                 source=creator.source,
                 software_version=creator.software_version,
+                original_source_name=creator.source_name,
+                recording_method=creator.recording_method,
             )
             data_source_id = data_source.id
 
@@ -74,7 +78,12 @@ class EventRecordRepository(
         for redundant_key in (
             "user_id",
             "source",
+            "source_key",
+            "writer_id",
+            "device_id",
             "device_model",
+            "device_type",
+            "recording_method",
             "provider",
             "user_connection_id",
             "software_version",
@@ -197,18 +206,19 @@ class EventRecordRepository(
 
         for provider, provider_creators in by_provider.items():
             unique_identities: set[DataSourceIdentity] = set()
-            user_connection_id = provider_creators[0].user_connection_id if provider_creators else None
             for c in provider_creators:
-                unique_identities.add((c.user_id, c.device_model, c.source))
+                unique_identities.add(self._source_identity(c, provider))
 
-            batch_result = self.data_source_repo.batch_ensure_data_sources(
-                db_session, provider, user_connection_id, unique_identities
-            )
+            batch_result = self.data_source_repo.batch_ensure_data_sources(db_session, provider, unique_identities)
             identity_to_source_id.update(batch_result)
 
         values_list = []
         for creator in creators:
-            identity: DataSourceIdentity = (creator.user_id, creator.device_model, creator.source)
+            provider = self.data_source_repo.infer_provider_from_source(creator.source)
+            if creator.provider:
+                with contextlib.suppress(ValueError):
+                    provider = ProviderName(creator.provider)
+            identity = self._source_identity(creator, provider)
             source_id = identity_to_source_id.get(identity)
 
             if not source_id:
@@ -248,6 +258,29 @@ class EventRecordRepository(
         # NOTE: Caller should commit - allows batching multiple operations
 
         return list(inserted_ids)
+
+    @staticmethod
+    def _source_identity(creator: EventRecordCreate, provider: ProviderName) -> DataSourceIdentity:
+        source_key = creator.source_key or build_upstream_source_key(
+            provider=provider,
+            writer_id=creator.writer_id or creator.source,
+            device_id=creator.device_id,
+            device_model=creator.device_model,
+            device_type=creator.device_type,
+        )
+        return DataSourceIdentity(
+            user_id=creator.user_id,
+            source_key=source_key,
+            writer_id=creator.writer_id or creator.source,
+            source=creator.source,
+            device_id=creator.device_id,
+            device_model=creator.device_model,
+            device_type=creator.device_type,
+            original_source_name=creator.source_name,
+            recording_method=creator.recording_method,
+            software_version=creator.software_version,
+            user_connection_id=creator.user_connection_id,
+        )
 
     def get_record_with_details(
         self,
@@ -935,6 +968,7 @@ class EventRecordRepository(
         start_time: datetime,
         end_time: datetime,
         threshold_minutes: int,
+        source_key: str | None = None,
         source: str | None = None,
         provider: str | None = None,
         device_model: str | None = None,
@@ -965,6 +999,8 @@ class EventRecordRepository(
         ]
         if data_source_id is not None:
             filters.append(self.model.data_source_id == data_source_id)
+        elif source_key is not None:
+            filters.append(DataSource.source_key == source_key)
         else:
             if provider is not None:
                 filters.append(DataSource.provider == provider)

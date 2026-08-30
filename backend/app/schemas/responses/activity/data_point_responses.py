@@ -3,7 +3,7 @@ from typing import TypedDict
 
 from pydantic import BaseModel
 
-from app.schemas.enums import SeriesType
+from app.schemas.enums import MeasurementContext, SeriesType
 from app.schemas.utils import SourceMetadata
 from app.utils.dates import ZoneOffset
 
@@ -15,6 +15,9 @@ class TimeSeriesSample(BaseModel):
     value: float | int
     unit: str
     source: SourceMetadata | None = None
+    measurement_definition: str
+    measurement_context: MeasurementContext
+    provider_resource_id: str | None = None
     # True = daily total. False/None = not a daily total (summable sample); None is a
     # legacy row and is treated as False by the aggregation.
     is_daily_total: bool | None = None

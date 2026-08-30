@@ -9,10 +9,11 @@ from uuid import uuid4
 import pytest
 from sqlalchemy.orm import Session
 
-from app.models import SleepDetails
+from app.models import DataPointSeries, DataSource, SleepDetails
 from app.repositories.data_point_series_repository import WriteCounts
 from app.repositories.event_record_detail_repository import EventRecordDetailRepository
 from app.repositories.user_connection_repository import UserConnectionRepository
+from app.schemas.enums import MeasurementContext
 from app.schemas.enums.series_types import SeriesType
 from app.services.providers.garmin.data_247 import Garmin247Data
 from app.services.providers.garmin.oauth import GarminOAuth
@@ -585,10 +586,22 @@ class TestGarmin247Data:
             "summaryId": "hrv-123",
             "startTimeInSeconds": 1768340715,
             "lastNightAvg": 84,
+            "weeklyAvg": 79,
             "hrvValues": {"265": 70, "565": 73},
         }
         samples = garmin_247._build_hrv_samples(user_id, hrv_data)
-        assert len(samples) == 3  # 1 avg + 2 values
+        assert len(samples) == 4  # nightly avg + provider baseline + 2 readings
+        assert [sample.measurement_definition for sample in samples].count("hrv_rmssd") == 3
+        provider_baseline = next(
+            sample for sample in samples if sample.measurement_definition == "provider_hrv_rmssd_baseline"
+        )
+        assert provider_baseline.measurement_context == MeasurementContext.PROVIDER_RECOVERY
+        assert all(
+            sample.measurement_context == MeasurementContext.OVERNIGHT
+            for sample in samples
+            if sample is not provider_baseline
+        )
+        assert all(sample.provider_resource_id == "hrv-123" for sample in samples)
 
     def test_build_stress_samples(self, garmin_247: Garmin247Data) -> None:
         """Test _build_stress_samples returns samples without DB call."""
@@ -618,6 +631,133 @@ class TestGarmin247Data:
         assert first.recorded_at == datetime(2026, 6, 24, 16, 30, tzinfo=timezone.utc)
         assert first.value == Decimal("11.33")
         assert first.zone_offset == "+02:00"
+        assert all(s.measurement_definition == "respiratory_rate" for s in samples)
+        assert all(s.measurement_context == MeasurementContext.RAW for s in samples)
+        assert all(s.provider_resource_id == "x36bc70e-6a3c0608" for s in samples)
+
+    def test_build_sleep_physiology_preserves_definition_context_and_resource(
+        self,
+        garmin_247: Garmin247Data,
+        sample_sleep: dict[str, Any],
+    ) -> None:
+        raw_sleep = {
+            **sample_sleep,
+            "averageHeartRate": 52,
+            "lowestHeartRate": 43,
+            "highestHeartRate": 78,
+            "respirationAvg": 13.4,
+            "respirationLow": 9.8,
+            "respirationHigh": 18.2,
+            "avgOxygenSaturationPercentage": 96,
+            "lowOxygenSaturationPercentage": 91,
+            "highOxygenSaturationPercentage": 99,
+            "sleepHRV": {"lastNightAvg": 47},
+            "baselineSleepHRV": {"weeklyAvg": 44},
+        }
+
+        samples = garmin_247._build_sleep_physiology_samples(uuid4(), raw_sleep)
+        by_definition = {sample.measurement_definition: sample for sample in samples}
+
+        assert set(by_definition) == {
+            "sleep_heart_rate_average",
+            "sleep_heart_rate_lowest",
+            "sleep_heart_rate_highest",
+            "respiratory_rate_average",
+            "respiratory_rate_low",
+            "respiratory_rate_high",
+            "oxygen_saturation_average",
+            "oxygen_saturation_low",
+            "oxygen_saturation_high",
+            "hrv_rmssd",
+            "provider_hrv_rmssd_baseline",
+        }
+        assert all(sample.provider_resource_id == "sleep_123" for sample in samples)
+        assert by_definition["hrv_rmssd"].measurement_context == MeasurementContext.OVERNIGHT
+        assert by_definition["provider_hrv_rmssd_baseline"].measurement_context == (
+            MeasurementContext.PROVIDER_RECOVERY
+        )
+        assert all(
+            sample.measurement_context == MeasurementContext.OVERNIGHT
+            for definition, sample in by_definition.items()
+            if definition != "provider_hrv_rmssd_baseline"
+        )
+
+    def test_live_sleep_persists_source_specific_physiology(
+        self,
+        garmin_247: Garmin247Data,
+        db: Session,
+        sample_sleep: dict[str, Any],
+    ) -> None:
+        user_id = uuid4()
+        raw_sleep = {
+            **sample_sleep,
+            "averageHeartRate": 52,
+            "respirationAvg": 13.4,
+            "avgOxygenSaturation": 96,
+            "sleepHRV": {"lastNightAvg": 47},
+        }
+        captured_samples: list[Any] = []
+
+        def persist_samples(_db: Session, samples: list[Any]) -> WriteCounts:
+            captured_samples.extend(samples)
+            return WriteCounts(len(samples), 0)
+
+        with (
+            patch.object(garmin_247.data_point_repo, "bulk_create", side_effect=persist_samples),
+            patch(
+                "app.services.providers.garmin.data_247.event_record_service.bulk_create",
+                side_effect=lambda _db, records: [record.id for record in records],
+            ),
+            patch("app.services.providers.garmin.data_247.event_record_service.bulk_create_details"),
+        ):
+            count = garmin_247.process_items_batch(db, user_id, "sleeps", [raw_sleep])
+
+        assert count == 5
+        assert {sample.measurement_definition for sample in captured_samples} == {
+            "sleep_heart_rate_average",
+            "respiratory_rate_average",
+            "oxygen_saturation_average",
+            "hrv_rmssd",
+        }
+        assert all(sample.provider_resource_id == "sleep_123" for sample in captured_samples)
+
+    def test_sleep_physiology_definitions_do_not_collapse_at_the_same_timestamp(
+        self,
+        garmin_247: Garmin247Data,
+        db: Session,
+        sample_sleep: dict[str, Any],
+    ) -> None:
+        user = UserFactory()
+        raw_sleep = {
+            **sample_sleep,
+            "averageHeartRate": 52,
+            "lowestHeartRate": 43,
+            "highestHeartRate": 78,
+            "respirationAvg": 13.4,
+            "respirationLow": 9.8,
+            "respirationHigh": 18.2,
+            "avgOxygenSaturation": 96,
+            "lowOxygenSaturationPercentage": 91,
+            "highOxygenSaturationPercentage": 99,
+            "sleepHRV": {"lastNightAvg": 47},
+            "baselineSleepHRV": {"weeklyAvg": 44},
+        }
+        samples = garmin_247._build_sleep_physiology_samples(user.id, raw_sleep)
+
+        assert garmin_247.data_point_repo.bulk_create(db, samples) == 11
+        db.flush()
+        rows = (
+            db.query(DataPointSeries)
+            .join(DataSource, DataPointSeries.data_source_id == DataSource.id)
+            .filter(
+                DataSource.user_id == user.id,
+                DataPointSeries.provider_resource_id == "sleep_123",
+            )
+            .all()
+        )
+
+        assert len(rows) == 11
+        assert {row.measurement_definition for row in rows} == {sample.measurement_definition for sample in samples}
 
     def test_build_sleep_record(self, garmin_247: Garmin247Data, sample_sleep: dict[str, Any]) -> None:
         """Test _build_sleep_record returns record + detail without DB call."""

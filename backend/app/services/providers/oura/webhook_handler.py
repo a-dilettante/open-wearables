@@ -30,6 +30,8 @@ See: https://cloud.ouraring.com/v2/docs#tag/Webhook-Subscription-Routes
 
 import json
 import logging
+from contextlib import suppress
+from datetime import datetime, timezone
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -45,6 +47,7 @@ from app.services.providers.oura.data_247 import Oura247Data
 from app.services.providers.oura.workouts import OuraWorkouts
 from app.services.providers.templates.base_webhook_handler import BaseWebhookHandler
 from app.services.raw_payload_storage import store_raw_payload
+from app.services.wellness_source_invalidation_service import wellness_source_invalidation_service
 from app.utils.structured_logging import LogContext, log_structured
 
 logger = logging.getLogger(__name__)
@@ -202,18 +205,6 @@ class OuraWebhookHandler(BaseWebhookHandler):
             )
             return {"status": "error", "error": f"Invalid payload: {exc}"}
 
-        if notification.event_type == "delete":
-            log_structured(
-                logger,
-                "info",
-                "Ignoring Oura delete event",
-                provider="oura",
-                trace_id=trace_id,
-                provider_user_id=notification.user_id,
-                data_type=notification.data_type,
-            )
-            return {"status": "ignored", "reason": "delete_event"}
-
         connection = self.connection_repo.get_by_provider_user_id(db, "oura", notification.user_id)
         if not connection:
             log_structured(
@@ -247,6 +238,50 @@ class OuraWebhookHandler(BaseWebhookHandler):
         )
 
         self.connection_repo.update_last_synced_at(db, connection)
+
+        if notification.event_type == "delete":
+            if not notification.object_id:
+                return {
+                    "status": "ignored",
+                    "reason": "delete_event_missing_object_id",
+                    "user_id": str(user_id),
+                }
+            invalidated_at = datetime.now(timezone.utc)
+            if notification.event_time:
+                with suppress(TypeError, ValueError):
+                    invalidated_at = datetime.fromisoformat(notification.event_time.replace("Z", "+00:00"))
+            result = wellness_source_invalidation_service.invalidate(
+                db,
+                user_id=user_id,
+                provider="oura",
+                resource_type=notification.data_type,
+                provider_resource_id=notification.object_id,
+                invalidated_at=invalidated_at,
+            )
+            log_structured(
+                logger,
+                "info",
+                "Invalidated Oura provider resource",
+                provider="oura",
+                action="oura_webhook_resource_invalidated",
+                trace_id=trace_id,
+                user_id=str(user_id),
+                provider_user_id=notification.user_id,
+                data_type=notification.data_type,
+                resource_id=notification.object_id,
+                receipt_id=str(result.receipt.receipt_id),
+                receipt_revision=result.receipt.revision,
+                deleted_records=result.deleted_total,
+            )
+            return {
+                "status": "deleted",
+                "data_type": notification.data_type,
+                "resource_id": notification.object_id,
+                "records_saved": result.deleted_total,
+                "receipt_id": str(result.receipt.receipt_id),
+                "receipt_revision": result.receipt.revision,
+                "user_id": str(user_id),
+            }
 
         count = self._dispatch_data_type(db, notification, user_id, trace_id)
 

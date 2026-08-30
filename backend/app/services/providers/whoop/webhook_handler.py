@@ -44,6 +44,7 @@ from app.services.providers.templates.base_webhook_handler import BaseWebhookHan
 from app.services.providers.whoop.data_247 import Whoop247Data
 from app.services.providers.whoop.workouts import WhoopWorkouts
 from app.services.raw_payload_storage import store_raw_payload
+from app.services.wellness_source_invalidation_service import wellness_source_invalidation_service
 from app.utils.structured_logging import log_structured
 
 logger = logging.getLogger(__name__)
@@ -287,45 +288,54 @@ class WhoopWebhookHandler(BaseWebhookHandler):
         user_id: UUID,
         resource_id: str,
     ) -> dict[str, Any]:
-        """Delete the EventRecord matching external_id.
-
-        Recovery is stored as DataPointSeries (no external_id index), so
-        recovery.deleted is logged but not actioned.
-        """
+        """Delete every fact derived from one Whoop resource and retain its tombstone."""
+        resource_type = event_type.value.partition(".")[0]
+        provider_resource_id = resource_id
         if event_type == WhoopWebhookNotificationType.RECOVERY_DELETED:
-            log_structured(
-                logger,
-                "info",
-                "Ignoring recovery.deleted (recovery stored as time-series, no external_id index)",
-                provider="whoop",
-                action="whoop_webhook_recovery_delete_skipped",
-                user_id=str(user_id),
-                resource_id=resource_id,
-            )
-            return {"status": "ignored", "reason": "recovery_delete_not_supported"}
+            try:
+                sleep = self.data_247.get_sleep_record(db, user_id, resource_id)
+                cycle_id = sleep.get("cycle_id") if isinstance(sleep, dict) else None
+                if cycle_id:
+                    provider_resource_id = str(cycle_id)
+            except Exception as exc:
+                log_structured(
+                    logger,
+                    "warning",
+                    "Could not resolve cycle_id for Whoop recovery.deleted; using webhook resource id",
+                    provider="whoop",
+                    action="whoop_webhook_recovery_delete_cycle_lookup_failed",
+                    user_id=str(user_id),
+                    resource_id=resource_id,
+                    error=str(exc),
+                )
 
-        deleted = self.data_247.event_record_repo.delete_by_external_id(db, user_id, resource_id, source="whoop")
-        if not deleted:
-            log_structured(
-                logger,
-                "info",
-                "No EventRecord found for deleted Whoop resource",
-                provider="whoop",
-                action="whoop_webhook_delete_not_found",
-                event_type=event_type,
-                user_id=str(user_id),
-                resource_id=resource_id,
-            )
-            return {"status": "ignored", "reason": "record_not_found"}
+        result = wellness_source_invalidation_service.invalidate(
+            db,
+            user_id=user_id,
+            provider="whoop",
+            resource_type=resource_type,
+            provider_resource_id=provider_resource_id,
+        )
 
         log_structured(
             logger,
             "info",
-            "Deleted EventRecord for Whoop resource",
+            "Invalidated Whoop provider resource",
             provider="whoop",
-            action="whoop_webhook_deleted",
+            action="whoop_webhook_resource_invalidated",
             event_type=event_type,
             user_id=str(user_id),
-            resource_id=resource_id,
+            resource_id=provider_resource_id,
+            webhook_resource_id=resource_id,
+            receipt_id=str(result.receipt.receipt_id),
+            receipt_revision=result.receipt.revision,
+            deleted_records=result.deleted_total,
         )
-        return {"status": "deleted", "event_type": event_type, "resource_id": resource_id}
+        return {
+            "status": "deleted",
+            "event_type": event_type,
+            "resource_id": provider_resource_id,
+            "records_saved": result.deleted_total,
+            "receipt_id": str(result.receipt.receipt_id),
+            "receipt_revision": result.receipt.revision,
+        }

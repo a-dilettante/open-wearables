@@ -1,7 +1,8 @@
+from dataclasses import dataclass, field
 from typing import cast
 from uuid import UUID, uuid4
 
-from sqlalchemy import CursorResult, and_, asc, delete, func
+from sqlalchemy import CursorResult, and_, asc, delete
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.sql.elements import ColumnElement
 
@@ -11,6 +12,22 @@ from app.repositories.provider_priority_repository import ProviderPriorityReposi
 from app.repositories.repositories import CrudRepository
 from app.schemas.enums import DeviceType, ProviderName, infer_device_type_from_model, infer_device_type_from_source_name
 from app.schemas.model_crud.data_priority import DataSourceCreate, DataSourceUpdate
+from app.utils.source_identity import build_upstream_source_key
+
+
+@dataclass(frozen=True)
+class DataSourceIdentity:
+    user_id: UUID
+    source_key: str
+    writer_id: str | None = field(default=None, compare=False)
+    source: str | None = field(default=None, compare=False)
+    device_id: str | None = field(default=None, compare=False)
+    device_model: str | None = field(default=None, compare=False)
+    device_type: str | None = field(default=None, compare=False)
+    original_source_name: str | None = field(default=None, compare=False)
+    recording_method: str | None = field(default=None, compare=False)
+    software_version: str | None = field(default=None, compare=False)
+    user_connection_id: UUID | None = field(default=None, compare=False)
 
 
 class DataSourceRepository(
@@ -23,28 +40,24 @@ class DataSourceRepository(
         self,
         user_id: UUID,
         provider: ProviderName,
-        device_model: str | None,
-        source: str | None,
+        source_key: str,
     ) -> ColumnElement[bool]:
-        conditions = [
+        return and_(
             self.model.user_id == user_id,
             self.model.provider == provider,
-            func.coalesce(self.model.device_model, "") == (device_model or ""),
-            func.coalesce(self.model.source, "") == (source or ""),
-        ]
-        return and_(*conditions)
+            self.model.source_key == source_key,
+        )
 
     def get_by_identity(
         self,
         db_session: DbSession,
         user_id: UUID,
         provider: ProviderName,
-        device_model: str | None = None,
-        source: str | None = None,
+        source_key: str,
     ) -> DataSource | None:
         return (
             db_session.query(self.model)
-            .filter(self._build_identity_filter(user_id, provider, device_model, source))
+            .filter(self._build_identity_filter(user_id, provider, source_key))
             .one_or_none()
         )
 
@@ -54,28 +67,42 @@ class DataSourceRepository(
         user_id: UUID,
         provider: ProviderName,
         user_connection_id: UUID | None = None,
+        source_key: str | None = None,
+        writer_id: str | None = None,
+        device_id: str | None = None,
         device_model: str | None = None,
+        device_type: str | None = None,
         software_version: str | None = None,
         source: str | None = None,
         original_source_name: str | None = None,
+        recording_method: str | None = None,
     ) -> DataSource:
-        existing = self.get_by_identity(db_session, user_id, provider, device_model, source)
+        resolved_device_type = self._infer_device_type(device_type, device_model, original_source_name)
+        resolved_source_key = source_key or build_upstream_source_key(
+            provider=provider,
+            writer_id=writer_id or source,
+            device_id=device_id,
+            device_model=device_model,
+            device_type=resolved_device_type.value if resolved_device_type != DeviceType.UNKNOWN else None,
+        )
+        existing = self.get_by_identity(db_session, user_id, provider, resolved_source_key)
         if existing:
             updated = False
             if user_connection_id and existing.user_connection_id is None:
                 object.__setattr__(existing, "user_connection_id", user_connection_id)
                 updated = True
-            if software_version and existing.software_version is None:
+            if software_version and existing.software_version != software_version:
                 object.__setattr__(existing, "software_version", software_version)
                 updated = True
-            if original_source_name and existing.original_source_name is None:
+            if original_source_name and existing.original_source_name != original_source_name:
                 object.__setattr__(existing, "original_source_name", original_source_name)
                 updated = True
-            if existing.device_type is None:
-                device_type = self._infer_device_type(device_model, original_source_name)
-                if device_type != DeviceType.UNKNOWN:
-                    object.__setattr__(existing, "device_type", device_type.value)
-                    updated = True
+            if recording_method and existing.recording_method != recording_method:
+                object.__setattr__(existing, "recording_method", recording_method)
+                updated = True
+            if existing.device_type is None and resolved_device_type != DeviceType.UNKNOWN:
+                object.__setattr__(existing, "device_type", resolved_device_type.value)
+                updated = True
             if updated:
                 db_session.flush()
             return existing
@@ -83,18 +110,20 @@ class DataSourceRepository(
         provider_priority_repo = ProviderPriorityRepository(ProviderPriority)
         provider_priority_repo.ensure_provider_exists(db_session, provider)
 
-        device_type = self._infer_device_type(device_model, original_source_name)
-
         create_payload = DataSourceCreate(
             id=uuid4(),
             user_id=user_id,
             provider=provider,
             user_connection_id=user_connection_id,
+            source_key=resolved_source_key,
+            writer_id=writer_id or source,
+            device_id=device_id,
             device_model=device_model,
             software_version=software_version,
             source=source,
-            device_type=device_type.value if device_type != DeviceType.UNKNOWN else None,
+            device_type=resolved_device_type.value if resolved_device_type != DeviceType.UNKNOWN else None,
             original_source_name=original_source_name,
+            recording_method=recording_method,
         )
         result = self.create(db_session, create_payload)
         assert result is not None
@@ -102,9 +131,15 @@ class DataSourceRepository(
 
     def _infer_device_type(
         self,
+        explicit_device_type: str | None,
         device_model: str | None,
         original_source_name: str | None,
     ) -> DeviceType:
+        if explicit_device_type:
+            try:
+                return DeviceType(explicit_device_type)
+            except ValueError:
+                pass
         dt = infer_device_type_from_model(device_model)
         if dt != DeviceType.UNKNOWN:
             return dt
@@ -114,54 +149,111 @@ class DataSourceRepository(
         self,
         db_session: DbSession,
         provider: ProviderName,
-        user_connection_id: UUID | None,
-        identities: set[tuple[UUID, str | None, str | None]],
-    ) -> dict[tuple[UUID, str | None, str | None], UUID]:
+        identities: set[DataSourceIdentity],
+    ) -> dict[DataSourceIdentity, UUID]:
         if not identities:
             return {}
 
         identities_list = list(identities)
+        source_keys_by_user: dict[UUID, set[str]] = {}
+        for identity in identities_list:
+            source_keys_by_user.setdefault(identity.user_id, set()).add(identity.source_key)
+        existing = []
+        for user_id, source_keys in source_keys_by_user.items():
+            existing.extend(
+                db_session.query(self.model)
+                .filter(
+                    self.model.user_id == user_id,
+                    self.model.provider == provider,
+                    self.model.source_key.in_(source_keys),
+                )
+                .all()
+            )
 
-        from sqlalchemy import or_
-
-        conditions = []
-        for user_id, device_model, source in identities_list:
-            conditions.append(self._build_identity_filter(user_id, provider, device_model, source))
-
-        existing = db_session.query(self.model).filter(or_(*conditions)).all()
-
-        result: dict[tuple[UUID, str | None, str | None], UUID] = {}
+        identity_by_key = {(identity.user_id, identity.source_key): identity for identity in identities_list}
+        result: dict[DataSourceIdentity, UUID] = {}
         for ds in existing:
-            result[(ds.user_id, ds.device_model, ds.source)] = ds.id
+            if ds.source_key is None:
+                continue
+            identity = identity_by_key[(ds.user_id, ds.source_key)]
+            changed = False
+            for field_name, value in (
+                ("user_connection_id", identity.user_connection_id),
+                ("writer_id", identity.writer_id),
+                ("source", identity.source),
+                ("device_id", identity.device_id),
+                ("device_model", identity.device_model),
+                ("software_version", identity.software_version),
+                ("original_source_name", identity.original_source_name),
+                ("recording_method", identity.recording_method),
+            ):
+                if value is not None and getattr(ds, field_name) != value:
+                    object.__setattr__(ds, field_name, value)
+                    changed = True
+            if ds.device_type is None:
+                resolved_device_type = self._infer_device_type(
+                    identity.device_type,
+                    identity.device_model,
+                    identity.original_source_name,
+                )
+                if resolved_device_type != DeviceType.UNKNOWN:
+                    object.__setattr__(ds, "device_type", resolved_device_type.value)
+                    changed = True
+            if changed:
+                db_session.flush()
+            result[identity] = ds.id
 
         missing = [i for i in identities_list if i not in result]
 
         if missing:
             values = []
-            for user_id, device_model, source in missing:
-                device_type = self._infer_device_type(device_model, None)
+            for identity in missing:
+                resolved_device_type = self._infer_device_type(
+                    identity.device_type,
+                    identity.device_model,
+                    identity.original_source_name,
+                )
                 values.append(
                     {
                         "id": uuid4(),
-                        "user_id": user_id,
+                        "user_id": identity.user_id,
                         "provider": provider,
-                        "user_connection_id": user_connection_id,
-                        "device_model": device_model,
-                        "source": source,
-                        "device_type": device_type.value if device_type != DeviceType.UNKNOWN else None,
+                        "user_connection_id": identity.user_connection_id,
+                        "source_key": identity.source_key,
+                        "writer_id": identity.writer_id,
+                        "device_id": identity.device_id,
+                        "device_model": identity.device_model,
+                        "software_version": identity.software_version,
+                        "source": identity.source,
+                        "device_type": (
+                            resolved_device_type.value if resolved_device_type != DeviceType.UNKNOWN else None
+                        ),
+                        "original_source_name": identity.original_source_name,
+                        "recording_method": identity.recording_method,
                     }
                 )
             stmt = insert(self.model).values(values).on_conflict_do_nothing()
             db_session.execute(stmt)
             db_session.flush()
 
-            conditions = []
-            for user_id, device_model, source in missing:
-                conditions.append(self._build_identity_filter(user_id, provider, device_model, source))
-
-            newly_inserted = db_session.query(self.model).filter(or_(*conditions)).all()
+            missing_keys_by_user: dict[UUID, set[str]] = {}
+            for identity in missing:
+                missing_keys_by_user.setdefault(identity.user_id, set()).add(identity.source_key)
+            newly_inserted = []
+            for user_id, source_keys in missing_keys_by_user.items():
+                newly_inserted.extend(
+                    db_session.query(self.model)
+                    .filter(
+                        self.model.user_id == user_id,
+                        self.model.provider == provider,
+                        self.model.source_key.in_(source_keys),
+                    )
+                    .all()
+                )
             for ds in newly_inserted:
-                result[(ds.user_id, ds.device_model, ds.source)] = ds.id
+                if ds.source_key is None:
+                    continue
+                result[identity_by_key[(ds.user_id, ds.source_key)]] = ds.id
 
         return result
 

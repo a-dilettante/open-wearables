@@ -89,7 +89,11 @@ def test_materialization_schema_is_derived_from_the_canonical_envelope() -> None
     metric_schema = schema["$defs"]["HistoricalSyncCanonicalMetric"]
     sleep_schema = schema["$defs"]["HistoricalSyncCanonicalSleep"]
     assert "device_type" in source_schema["required"]
-    assert "zone_offset" in metric_schema["required"]
+    assert {
+        "zone_offset",
+        "measurement_definition",
+        "measurement_context",
+    }.issubset(metric_schema["required"])
     assert "zone_offset" in sleep_schema["required"]
     assert "is_nap" in sleep_schema["required"]
 
@@ -104,7 +108,19 @@ def test_materialization_fixture_preserves_source_and_local_time_context() -> No
     metric = canonical["metrics"][0]
     sleep = canonical["sleep_sessions"][0]
 
-    assert metric["source"]["device_type"] == "watch"
+    assert metric["source"] == {
+        "provider": "apple",
+        "source": "com.apple.health",
+        "device": "fixture-watch-device",
+        "device_type": "watch",
+        "source_name": "Apple Watch",
+        "device_model": "Watch7,1",
+        "upstream_source_key": "ow-source-v1:fixture",
+        "recording_method": "automatic",
+    }
+    assert metric["measurement_definition"] == "steps"
+    assert metric["measurement_context"] == "daily"
+    assert metric["provider_resource_id"] == "metric-kept"
     assert metric["zone_offset"] == "+01:00"
     assert sleep["source"]["device_type"] == "watch"
     assert sleep["zone_offset"] == "+01:00"

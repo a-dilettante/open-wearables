@@ -5,14 +5,20 @@ from uuid import UUID
 
 from pydantic import BaseModel, Field
 
-from app.schemas.enums import SeriesType
+from app.schemas.enums import MeasurementContext, SeriesType
 from app.utils.dates import ZoneOffset
 
 
 class TimeSeriesSampleBase(BaseModel):
     user_id: UUID
     source: str | None = None  # e.g., "apple_health_sdk", "garmin_connect_api"
+    source_name: str | None = None
+    source_key: str | None = None
+    writer_id: str | None = None
+    device_id: str | None = None
     device_model: str | None = None  # e.g., "iPhone10,5", "Forerunner 910XT"
+    device_type: str | None = None
+    recording_method: str | None = None
     data_source_id: UUID | None = Field(
         None,
         description="Existing data source identifier if already created upstream.",
@@ -21,6 +27,9 @@ class TimeSeriesSampleBase(BaseModel):
     zone_offset: ZoneOffset = None
     value: Decimal | float | int
     series_type: SeriesType
+    measurement_definition: str | None = None
+    measurement_context: MeasurementContext = MeasurementContext.UNKNOWN
+    provider_resource_id: str | None = None
     # True = daily total. False/None = not a daily total (summable sample); aggregation
     # treats None as False. Set explicitly by the provider save path (Garmin dailies vs epochs).
     is_daily_total: bool | None = None

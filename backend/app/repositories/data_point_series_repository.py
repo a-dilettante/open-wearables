@@ -10,7 +10,7 @@ from sqlalchemy.exc import IntegrityError as SQLAIntegrityError
 from app.database import DbSession
 from app.models import DataPointSeries, DataPointSeriesArchive, DataSource, DeviceTypePriority, ProviderPriority
 from app.models.series_type_definition import SeriesTypeDefinition
-from app.repositories.data_source_repository import DataSourceRepository
+from app.repositories.data_source_repository import DataSourceIdentity, DataSourceRepository
 from app.repositories.repositories import CrudRepository
 from app.schemas.enums import (
     ProviderName,
@@ -30,9 +30,7 @@ from app.schemas.responses.activity import (
 )
 from app.utils.exceptions import handle_exceptions
 from app.utils.pagination import decode_cursor
-
-# Identity tuple: (user_id, device_model, source)
-DataSourceIdentity = tuple[UUID, str | None, str | None]
+from app.utils.source_identity import build_upstream_source_key
 
 
 class WriteCounts(int):
@@ -64,7 +62,7 @@ class DataPointSeriesRepository(
     # PostgreSQL/psycopg cap of 65535 bind params per query. Derive the row chunk
     # from the column count in _insert_data_points so adding a column can't silently
     # push a full chunk over the limit (8 cols -> 8191 rows).
-    _INSERT_COLUMNS_PER_ROW = 8
+    _INSERT_COLUMNS_PER_ROW = 11
     BATCH_INSERT_CHUNK_SIZE = 65_535 // _INSERT_COLUMNS_PER_ROW
 
     def __init__(self, model: type[DataPointSeries]):
@@ -86,7 +84,13 @@ class DataPointSeriesRepository(
         for redundant_key in (
             "user_id",
             "source",
+            "source_name",
+            "source_key",
+            "writer_id",
+            "device_id",
             "device_model",
+            "device_type",
+            "recording_method",
             "provider",
             "user_connection_id",
             "software_version",
@@ -98,6 +102,7 @@ class DataPointSeriesRepository(
         # Set the proper values
         creation_data["data_source_id"] = data_source.id
         creation_data["series_type_definition_id"] = get_series_type_id(creator.series_type)
+        creation_data["measurement_definition"] = creator.measurement_definition or creator.series_type.value
 
         creation = self.model(**creation_data)
         db_session.add(creation)
@@ -138,13 +143,10 @@ class DataPointSeriesRepository(
 
         for provider, provider_creators in by_provider.items():
             unique_identities: set[DataSourceIdentity] = set()
-            user_connection_id = provider_creators[0].user_connection_id if provider_creators else None
             for c in provider_creators:
-                unique_identities.add((c.user_id, c.device_model, c.source))
+                unique_identities.add(self._source_identity(c, provider))
 
-            batch_result = self.data_source_repo.batch_ensure_data_sources(
-                db_session, provider, user_connection_id, unique_identities
-            )
+            batch_result = self.data_source_repo.batch_ensure_data_sources(db_session, provider, unique_identities)
             identity_to_source_id.update(batch_result)
 
         return identity_to_source_id
@@ -167,7 +169,11 @@ class DataPointSeriesRepository(
         """
         values_list = []
         for creator in creators:
-            identity: DataSourceIdentity = (creator.user_id, creator.device_model, creator.source)
+            provider = self.data_source_repo.infer_provider_from_source(creator.source)
+            if creator.provider:
+                with contextlib.suppress(ValueError):
+                    provider = ProviderName(creator.provider)
+            identity = self._source_identity(creator, provider)
             source_id = source_map.get(identity)
 
             if not source_id:
@@ -183,6 +189,9 @@ class DataPointSeriesRepository(
                     "zone_offset": creator.zone_offset,
                     "value": creator.value,
                     "series_type_definition_id": get_series_type_id(creator.series_type),
+                    "measurement_definition": creator.measurement_definition or creator.series_type.value,
+                    "measurement_context": creator.measurement_context.value,
+                    "provider_resource_id": creator.provider_resource_id,
                     "is_daily_total": creator.is_daily_total,
                 }
             )
@@ -192,7 +201,14 @@ class DataPointSeriesRepository(
             # twice in one INSERT. Keep the last value for each conflict key.
             deduped: dict[tuple, dict] = {}
             for v in values_list:
-                key = (v["data_source_id"], v["series_type_definition_id"], v["recorded_at"])
+                key = (
+                    v["data_source_id"],
+                    v["series_type_definition_id"],
+                    v["recorded_at"],
+                    v["measurement_definition"],
+                    v["measurement_context"],
+                    v["provider_resource_id"],
+                )
                 deduped[key] = v
             values_list = list(deduped.values())
 
@@ -202,7 +218,7 @@ class DataPointSeriesRepository(
                 chunk = values_list[i : i + self.BATCH_INSERT_CHUNK_SIZE]
                 stmt = insert(self.model).values(chunk)
                 stmt = stmt.on_conflict_do_update(
-                    index_elements=["data_source_id", "series_type_definition_id", "recorded_at"],
+                    constraint="uq_data_point_series_wellness_fact",
                     set_={
                         "value": stmt.excluded.value,
                         "external_id": stmt.excluded.external_id,
@@ -238,6 +254,9 @@ class DataPointSeriesRepository(
                         self.model.data_source_id == creation.data_source_id,
                         self.model.series_type_definition_id == creation.series_type_definition_id,
                         self.model.recorded_at == creation.recorded_at,
+                        self.model.measurement_definition == creation.measurement_definition,
+                        self.model.measurement_context == creation.measurement_context,
+                        self.model.provider_resource_id.is_not_distinct_from(creation.provider_resource_id),
                     )
                     .first()
                 )
@@ -258,9 +277,38 @@ class DataPointSeriesRepository(
             user_id=creator.user_id,
             provider=provider,
             user_connection_id=creator.user_connection_id,
+            source_key=creator.source_key,
+            writer_id=creator.writer_id,
+            device_id=creator.device_id,
             device_model=creator.device_model,
+            device_type=creator.device_type,
             software_version=creator.software_version,
             source=creator.source,
+            original_source_name=creator.source_name,
+            recording_method=creator.recording_method,
+        )
+
+    @staticmethod
+    def _source_identity(creator: TimeSeriesSampleCreate, provider: ProviderName) -> DataSourceIdentity:
+        source_key = creator.source_key or build_upstream_source_key(
+            provider=provider,
+            writer_id=creator.writer_id or creator.source,
+            device_id=creator.device_id,
+            device_model=creator.device_model,
+            device_type=creator.device_type,
+        )
+        return DataSourceIdentity(
+            user_id=creator.user_id,
+            source_key=source_key,
+            writer_id=creator.writer_id or creator.source,
+            source=creator.source,
+            device_id=creator.device_id,
+            device_model=creator.device_model,
+            device_type=creator.device_type,
+            original_source_name=creator.source_name,
+            recording_method=creator.recording_method,
+            software_version=creator.software_version,
+            user_connection_id=creator.user_connection_id,
         )
 
     def get_samples(

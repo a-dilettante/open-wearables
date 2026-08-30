@@ -34,6 +34,10 @@ class WebhookEventType(StrEnum):
     SYNC_COMPLETED = "sync.completed"
     SYNC_FAILED = "sync.failed"
 
+    # Durable provider-resource tombstones. Consumers use the bounded range to
+    # rebuild their source-selected projection after an upstream deletion.
+    WELLNESS_SOURCE_INVALIDATED = "wellness_source.invalidated"
+
     # -------------------------------------------------------------------------
     # EventRecord-based (discrete sessions)
     # -------------------------------------------------------------------------
@@ -199,6 +203,9 @@ EVENT_TYPE_DESCRIPTIONS: dict[WebhookEventType, str] = {
     WebhookEventType.SYNC_STARTED: "A sync run started for a user (live, historical, backfill, SDK or XML).",
     WebhookEventType.SYNC_COMPLETED: "A sync run completed successfully (terminal state).",
     WebhookEventType.SYNC_FAILED: "A sync run failed (terminal state, includes error message).",
+    WebhookEventType.WELLNESS_SOURCE_INVALIDATED: (
+        "A provider resource was revoked and its linked events, physiological samples, and scores were deleted."
+    ),
     WebhookEventType.WORKOUT_CREATED: "A new workout session was saved.",
     WebhookEventType.SLEEP_CREATED: "A new (or merged) sleep session was saved.",
     WebhookEventType.MENSTRUAL_CYCLE_CREATED: "A new menstrual cycle record was saved.",

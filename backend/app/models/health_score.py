@@ -5,7 +5,7 @@ from sqlalchemy import ForeignKey, Index, UniqueConstraint, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database import BaseDbModel
-from app.mappings import FKDataSource, FKUser, PrimaryKey, json_binary, numeric_6_3, str_10, str_32
+from app.mappings import FKDataSource, FKUser, PrimaryKey, json_binary, numeric_6_3, str_10, str_32, str_255
 from app.schemas.enums import HealthScoreCategory, ProviderName
 
 
@@ -33,6 +33,13 @@ class HealthScore(BaseDbModel):
             unique=True,
             postgresql_where=text("event_record_id IS NOT NULL"),
         ),
+        Index(
+            "ix_health_score_provider_resource",
+            "user_id",
+            "provider",
+            "provider_resource_id",
+            postgresql_where=text("provider_resource_id IS NOT NULL"),
+        ),
     )
 
     id: Mapped[PrimaryKey[UUID]]
@@ -48,6 +55,11 @@ class HealthScore(BaseDbModel):
     zone_offset: Mapped[str_10 | None]
 
     components: Mapped[json_binary | None]
+
+    # Stable provider object identity. A single provider object can fan out to
+    # a score and several physiological time-series facts; retaining this link
+    # lets a provider deletion remove the complete fan-out atomically.
+    provider_resource_id: Mapped[str_255 | None]
 
     event_record_id: Mapped[UUID | None] = mapped_column(
         ForeignKey("event_record.id", ondelete="CASCADE"), nullable=True

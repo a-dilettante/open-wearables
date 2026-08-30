@@ -43,7 +43,7 @@ class TestGarminBackfillConfig:
             "bodyComps",
             "hrv",
             "stressDetails",
-            "respiration",
+            "allDayRespiration",
             "pulseox",
             "activities",
             "activityDetails",
@@ -61,7 +61,8 @@ class TestGarminBackfillConfig:
 
     def test_default_data_types(self) -> None:
         """Test default data types for backfill."""
-        # All 16 data types are included
+        # All 16 data types are included, using the callback names that durable
+        # request correlation receives from Garmin.
         expected_defaults = [
             "sleeps",
             "dailies",
@@ -73,7 +74,7 @@ class TestGarminBackfillConfig:
             "moveiq",
             "healthSnapshot",
             "stressDetails",
-            "respiration",
+            "allDayRespiration",
             "pulseox",
             "bloodPressures",
             "userMetrics",
@@ -83,10 +84,20 @@ class TestGarminBackfillConfig:
         assert expected_defaults == ALL_DATA_TYPES
 
     def test_backfill_data_types(self) -> None:
-        """Test that backfill uses exactly 5 essential data types."""
-        expected = ["sleeps", "dailies", "activities", "activityDetails", "hrv"]
+        """Test that backfill includes every wellness source-selection input."""
+        expected = [
+            "sleeps",
+            "dailies",
+            "activities",
+            "activityDetails",
+            "hrv",
+            "allDayRespiration",
+            "pulseox",
+        ]
         assert expected == BACKFILL_DATA_TYPES
-        assert len(BACKFILL_DATA_TYPES) == 5
+        assert len(BACKFILL_DATA_TYPES) == 7
+        assert "respiration" not in BACKFILL_DATA_TYPES
+        assert BACKFILL_ENDPOINTS["allDayRespiration"] == "/wellness-api/rest/backfill/respiration"
 
     def test_backfill_types_are_subset_of_all_types(self) -> None:
         """Test that all backfill types exist in ALL_DATA_TYPES."""

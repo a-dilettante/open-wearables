@@ -48,13 +48,68 @@ class TestDataSourceRepository:
 
         # Assert: stored intact, retrievable by its full identity.
         assert created.source == APPLE_HEALTH_SOURCE
+        assert created.source_key is not None
         stored = repo.get_by_identity(
             db,
             user_id=user.id,
             provider=ProviderName.APPLE,
-            device_model="Watch7,5",
-            source=APPLE_HEALTH_SOURCE,
+            source_key=created.source_key,
         )
         assert stored is not None
         assert stored.source == APPLE_HEALTH_SOURCE
         assert len(stored.source) == len(APPLE_HEALTH_SOURCE)
+
+    def test_stable_writer_and_device_identity_never_collapses_same_model(self, db: Session) -> None:
+        user = UserFactory()
+        repo = DataSourceRepository(DataSource)
+
+        first = repo.ensure_data_source(
+            db,
+            user_id=user.id,
+            provider=ProviderName.APPLE,
+            writer_id="com.example.recorder",
+            source="com.example.recorder",
+            original_source_name="Recorder",
+            device_id="watch-a",
+            device_model="Watch7,5",
+            device_type="watch",
+        )
+        second = repo.ensure_data_source(
+            db,
+            user_id=user.id,
+            provider=ProviderName.APPLE,
+            writer_id="com.example.recorder",
+            source="com.example.recorder",
+            original_source_name="Recorder",
+            device_id="watch-b",
+            device_model="Watch7,5",
+            device_type="watch",
+        )
+
+        assert first.id != second.id
+        assert first.source_key != second.source_key
+
+    def test_display_rename_preserves_stable_lineage(self, db: Session) -> None:
+        user = UserFactory()
+        repo = DataSourceRepository(DataSource)
+        first = repo.ensure_data_source(
+            db,
+            user_id=user.id,
+            provider=ProviderName.APPLE,
+            writer_id="com.example.recorder",
+            device_id="watch-a",
+            device_model="Watch7,5",
+            original_source_name="Old Name",
+        )
+        renamed = repo.ensure_data_source(
+            db,
+            user_id=user.id,
+            provider=ProviderName.APPLE,
+            writer_id="com.example.recorder",
+            device_id="watch-a",
+            device_model="Watch7,5",
+            original_source_name="New Name",
+        )
+
+        assert renamed.id == first.id
+        assert renamed.original_source_name == "New Name"

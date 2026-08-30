@@ -15,7 +15,7 @@ from app.database import DbSession
 from app.models import EventRecord
 from app.repositories import EventRecordRepository, UserConnectionRepository
 from app.repositories.data_point_series_repository import WriteCounts
-from app.schemas.enums import HealthScoreCategory, ProviderName, SeriesType
+from app.schemas.enums import HealthScoreCategory, MeasurementContext, ProviderName, SeriesType
 from app.schemas.model_crud.activities import (
     EventRecordCreate,
     EventRecordDetailCreate,
@@ -45,6 +45,7 @@ from app.services.providers.templates.base_247_data import Base247DataTemplate
 from app.services.providers.templates.base_oauth import BaseOAuthTemplate
 from app.services.raw_payload_storage import store_raw_payload
 from app.services.timeseries_service import timeseries_service
+from app.services.wellness_source_invalidation_service import wellness_source_invalidation_service
 from app.utils.dates import offset_to_iso, parse_iso_datetime, to_rfc3339
 from app.utils.structured_logging import LogContext, log_structured
 
@@ -193,6 +194,7 @@ class Oura247Data(Base247DataTemplate):
                     category=HealthScoreCategory.ACTIVITY,
                     value=activity.score,
                     provider=ProviderName.OURA,
+                    provider_resource_id=activity.id,
                     recorded_at=recorded_at,
                     components=components or None,
                 )
@@ -232,11 +234,21 @@ class Oura247Data(Base247DataTemplate):
 
             if activity.steps is not None:
                 result["steps"].append(
-                    {"recorded_at": recorded_at, "value": activity.steps, "zone_offset": activity_zone_offset}
+                    {
+                        "recorded_at": recorded_at,
+                        "value": activity.steps,
+                        "zone_offset": activity_zone_offset,
+                        "provider_resource_id": activity.id,
+                    }
                 )
             if activity.active_calories is not None:
                 result["energy"].append(
-                    {"recorded_at": recorded_at, "value": activity.active_calories, "zone_offset": activity_zone_offset}
+                    {
+                        "recorded_at": recorded_at,
+                        "value": activity.active_calories,
+                        "zone_offset": activity_zone_offset,
+                        "provider_resource_id": activity.id,
+                    }
                 )
             if activity.equivalent_walking_distance is not None:
                 result["distance"].append(
@@ -244,6 +256,7 @@ class Oura247Data(Base247DataTemplate):
                         "recorded_at": recorded_at,
                         "value": activity.equivalent_walking_distance,
                         "zone_offset": activity_zone_offset,
+                        "provider_resource_id": activity.id,
                     }
                 )
             # Active time = high + medium + low activity time (Oura reports them in seconds).
@@ -258,6 +271,7 @@ class Oura247Data(Base247DataTemplate):
                         "recorded_at": recorded_at,
                         "value": sum(s or 0 for s in active_seconds) // 60,
                         "zone_offset": activity_zone_offset,
+                        "provider_resource_id": activity.id,
                     }
                 )
 
@@ -276,6 +290,15 @@ class Oura247Data(Base247DataTemplate):
         samples: list[TimeSeriesSampleCreate] = []
         for key, series_type in ACTIVITY_SERIES.items():
             for item in activity_samples.get(key, []):
+                provider_resource_id = item.get("provider_resource_id")
+                if provider_resource_id and wellness_source_invalidation_service.is_tombstoned(
+                    db,
+                    user_id=user_id,
+                    provider=ProviderName.OURA,
+                    resource_type="daily_activity",
+                    provider_resource_id=provider_resource_id,
+                ):
+                    continue
                 try:
                     samples.append(
                         TimeSeriesSampleCreate(
@@ -284,6 +307,7 @@ class Oura247Data(Base247DataTemplate):
                             source=self.provider_name,
                             recorded_at=item["recorded_at"],
                             zone_offset=item.get("zone_offset"),
+                            provider_resource_id=provider_resource_id,
                             value=Decimal(str(item["value"])),
                             series_type=series_type,
                             is_daily_total=True,
@@ -305,9 +329,21 @@ class Oura247Data(Base247DataTemplate):
         counts = WriteCounts(0, 0)
         if samples:
             counts = timeseries_service.bulk_create_samples(db, samples)
-        if health_scores:
-            health_score_service.bulk_create(db, health_scores)
-        if samples or health_scores:
+        active_scores = [
+            score
+            for score in health_scores
+            if score.provider_resource_id is None
+            or not wellness_source_invalidation_service.is_tombstoned(
+                db,
+                user_id=user_id,
+                provider=ProviderName.OURA,
+                resource_type="daily_activity",
+                provider_resource_id=score.provider_resource_id,
+            )
+        ]
+        if active_scores:
+            health_score_service.bulk_create(db, active_scores)
+        if samples or active_scores:
             db.commit()
         return counts
 
@@ -333,9 +369,9 @@ class Oura247Data(Base247DataTemplate):
         self,
         raw_samples: list[dict[str, Any]],
         user_id: UUID,
-    ) -> list[tuple[datetime, float]]:
-        """Normalize daily cardiovascular age data into (recorded_at, value) pairs."""
-        result: list[tuple[datetime, float]] = []
+    ) -> list[tuple[datetime, float, str | None]]:
+        """Normalize daily cardiovascular age data with its provider object identity."""
+        result: list[tuple[datetime, float, str | None]] = []
 
         for item in raw_samples:
             day = item.get("day")
@@ -346,7 +382,7 @@ class Oura247Data(Base247DataTemplate):
 
             try:
                 recorded_at = datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=timezone.utc)
-                result.append((recorded_at, cardiovascular_age))
+                result.append((recorded_at, cardiovascular_age, item.get("id")))
             except (ValueError, AttributeError):
                 continue
 
@@ -356,14 +392,22 @@ class Oura247Data(Base247DataTemplate):
         self,
         db: DbSession,
         user_id: UUID,
-        normalized: list[tuple[datetime, float]],
+        normalized: list[tuple[datetime, float, str | None]],
         log_ctx: LogContext | None = None,
     ) -> int:
         """Save daily cardiovascular age data as DataPointSeries."""
         provider_user_id, trace_id = log_ctx or LogContext()
         samples: list[TimeSeriesSampleCreate] = []
 
-        for recorded_at, value in normalized:
+        for recorded_at, value, provider_resource_id in normalized:
+            if provider_resource_id and wellness_source_invalidation_service.is_tombstoned(
+                db,
+                user_id=user_id,
+                provider=ProviderName.OURA,
+                resource_type="daily_cardiovascular_age",
+                provider_resource_id=provider_resource_id,
+            ):
+                continue
             try:
                 samples.append(
                     TimeSeriesSampleCreate(
@@ -371,6 +415,7 @@ class Oura247Data(Base247DataTemplate):
                         user_id=user_id,
                         source=self.provider_name,
                         recorded_at=recorded_at,
+                        provider_resource_id=provider_resource_id,
                         value=Decimal(str(value)),
                         series_type=SeriesType.cardiovascular_age,
                     )
@@ -444,6 +489,7 @@ class Oura247Data(Base247DataTemplate):
                     category=HealthScoreCategory.READINESS,
                     value=item.score,
                     provider=ProviderName.OURA,
+                    provider_resource_id=item.id,
                     recorded_at=recorded_at,
                     components=components or None,
                 )
@@ -482,6 +528,7 @@ class Oura247Data(Base247DataTemplate):
                     "user_id": user_id,
                     "provider": self.provider_name,
                     "timestamp": timestamp,
+                    "provider_resource_id": readiness.id,
                     "recovery_score": readiness.score,
                     "temperature_deviation": readiness.temperature_deviation,
                     "temperature_trend_deviation": readiness.temperature_trend_deviation,
@@ -508,6 +555,15 @@ class Oura247Data(Base247DataTemplate):
             timestamp = normalized_readiness.get("timestamp")
             if not timestamp:
                 continue
+            provider_resource_id = normalized_readiness.get("provider_resource_id")
+            if provider_resource_id and wellness_source_invalidation_service.is_tombstoned(
+                db,
+                user_id=user_id,
+                provider=ProviderName.OURA,
+                resource_type="daily_readiness",
+                provider_resource_id=provider_resource_id,
+            ):
+                continue
             for field_name, series_type in metrics:
                 value = normalized_readiness.get(field_name)
                 if value is not None:
@@ -518,6 +574,7 @@ class Oura247Data(Base247DataTemplate):
                                 user_id=user_id,
                                 source=self.provider_name,
                                 recorded_at=timestamp,
+                                provider_resource_id=provider_resource_id,
                                 value=Decimal(str(value)),
                                 series_type=series_type,
                             )
@@ -538,9 +595,21 @@ class Oura247Data(Base247DataTemplate):
         counts = WriteCounts(0, 0)
         if samples:
             counts = timeseries_service.bulk_create_samples(db, samples)
-        if health_scores:
-            health_score_service.bulk_create(db, health_scores)
-        if samples or health_scores:
+        active_scores = [
+            score
+            for score in health_scores
+            if score.provider_resource_id is None
+            or not wellness_source_invalidation_service.is_tombstoned(
+                db,
+                user_id=user_id,
+                provider=ProviderName.OURA,
+                resource_type="daily_readiness",
+                provider_resource_id=score.provider_resource_id,
+            )
+        ]
+        if active_scores:
+            health_score_service.bulk_create(db, active_scores)
+        if samples or active_scores:
             db.commit()
         return counts
 
@@ -664,6 +733,15 @@ class Oura247Data(Base247DataTemplate):
         count = 0
         for normalized_sleep in normalized_items:
             sleep_id = normalized_sleep["id"]
+            provider_resource_id = normalized_sleep.get("oura_sleep_id")
+            if provider_resource_id and wellness_source_invalidation_service.is_tombstoned(
+                db,
+                user_id=user_id,
+                provider=ProviderName.OURA,
+                resource_type="sleep",
+                provider_resource_id=str(provider_resource_id),
+            ):
+                continue
 
             start_dt = None
             end_dt = None
@@ -758,9 +836,9 @@ class Oura247Data(Base247DataTemplate):
             hr: OuraIntervalData | None = normalized_sleep.get("heart_rate")
             hrv: OuraIntervalData | None = normalized_sleep.get("hrv")
 
-            for interval_data, series_type, action in (
-                (hr, SLEEP_INTERVAL_SERIES["heart_rate"], "oura_sleep_hr_save_error"),
-                (hrv, SLEEP_INTERVAL_SERIES["hrv"], "oura_hrv_save_error"),
+            for interval_data, series_type, measurement_definition, action in (
+                (hr, SLEEP_INTERVAL_SERIES["heart_rate"], "sleep_heart_rate_sample", "oura_sleep_hr_save_error"),
+                (hrv, SLEEP_INTERVAL_SERIES["hrv"], "hrv_rmssd", "oura_hrv_save_error"),
             ):
                 if not (interval_data and interval_data.timestamp and interval_data.interval and interval_data.items):
                     continue
@@ -775,6 +853,9 @@ class Oura247Data(Base247DataTemplate):
                             id=uuid4(),
                             user_id=user_id,
                             source=self.provider_name,
+                            provider_resource_id=str(provider_resource_id) if provider_resource_id else None,
+                            measurement_definition=measurement_definition,
+                            measurement_context=MeasurementContext.OVERNIGHT,
                             recorded_at=start + timedelta(seconds=interval_data.interval * i),
                             zone_offset=interval_zone_offset,
                             value=Decimal(str(value)),
@@ -805,6 +886,15 @@ class Oura247Data(Base247DataTemplate):
                     if scalar_value is None:
                         continue
                     try:
+                        measurement_definition = {
+                            "average_breath": "respiratory_rate_average",
+                            "lowest_heart_rate": "sleep_heart_rate_lowest",
+                        }[raw_key]
+                        measurement_context = (
+                            MeasurementContext.OVERNIGHT
+                            if raw_key == "average_breath"
+                            else MeasurementContext.SLEEP_HR_PROXY
+                        )
                         timeseries_service.bulk_create_samples(
                             db,
                             [
@@ -812,6 +902,9 @@ class Oura247Data(Base247DataTemplate):
                                     id=uuid4(),
                                     user_id=user_id,
                                     source=self.provider_name,
+                                    provider_resource_id=str(provider_resource_id) if provider_resource_id else None,
+                                    measurement_definition=measurement_definition,
+                                    measurement_context=measurement_context,
                                     recorded_at=start_dt,
                                     zone_offset=zone_offset,
                                     value=Decimal(str(scalar_value)),
@@ -888,6 +981,7 @@ class Oura247Data(Base247DataTemplate):
                     category=HealthScoreCategory.SLEEP,
                     value=sleep.score,
                     provider=ProviderName.OURA,
+                    provider_resource_id=sleep.id,
                     recorded_at=recorded_at,
                     components=components or None,
                 )
@@ -901,10 +995,22 @@ class Oura247Data(Base247DataTemplate):
         normalized: list[HealthScoreCreate],
     ) -> int:
         """Save daily sleep scores via health_score_service."""
-        if normalized:
-            health_score_service.bulk_create(db, normalized)
+        active_scores = [
+            score
+            for score in normalized
+            if score.provider_resource_id is None
+            or not wellness_source_invalidation_service.is_tombstoned(
+                db,
+                user_id=user_id,
+                provider=ProviderName.OURA,
+                resource_type="daily_sleep",
+                provider_resource_id=score.provider_resource_id,
+            )
+        ]
+        if active_scores:
+            health_score_service.bulk_create(db, active_scores)
             db.commit()
-        return len(normalized)
+        return len(active_scores)
 
     # -------------------------------------------------------------------------
     # Daily SpO2 Data
@@ -935,6 +1041,15 @@ class Oura247Data(Base247DataTemplate):
         provider_user_id, trace_id = log_ctx or LogContext()
         samples: list[TimeSeriesSampleCreate] = []
         for item in raw_data:
+            provider_resource_id = item.get("id")
+            if provider_resource_id and wellness_source_invalidation_service.is_tombstoned(
+                db,
+                user_id=user_id,
+                provider=ProviderName.OURA,
+                resource_type="daily_spo2",
+                provider_resource_id=str(provider_resource_id),
+            ):
+                continue
             day = item.get("day")
             if not day:
                 continue
@@ -953,6 +1068,9 @@ class Oura247Data(Base247DataTemplate):
                             id=uuid4(),
                             user_id=user_id,
                             source=self.provider_name,
+                            provider_resource_id=str(provider_resource_id) if provider_resource_id else None,
+                            measurement_definition="oxygen_saturation_average",
+                            measurement_context=MeasurementContext.OVERNIGHT,
                             recorded_at=recorded_at,
                             value=Decimal(str(avg_spo2)),
                             series_type=SeriesType.oxygen_saturation,
@@ -978,6 +1096,9 @@ class Oura247Data(Base247DataTemplate):
                             id=uuid4(),
                             user_id=user_id,
                             source=self.provider_name,
+                            provider_resource_id=str(provider_resource_id) if provider_resource_id else None,
+                            measurement_definition="breathing_disturbance_index",
+                            measurement_context=MeasurementContext.OVERNIGHT,
                             recorded_at=recorded_at,
                             value=Decimal(str(bdi)),
                             series_type=SeriesType.breathing_disturbance_index,
@@ -1193,6 +1314,15 @@ class Oura247Data(Base247DataTemplate):
         provider_user_id, trace_id = log_ctx or LogContext()
         samples: list[TimeSeriesSampleCreate] = []
         for item in raw_data:
+            provider_resource_id = item.get("id")
+            if provider_resource_id and wellness_source_invalidation_service.is_tombstoned(
+                db,
+                user_id=user_id,
+                provider=ProviderName.OURA,
+                resource_type="vo2_max",
+                provider_resource_id=str(provider_resource_id),
+            ):
+                continue
             vo2_max = item.get("vo2_max")
             timestamp = item.get("timestamp")
             if not vo2_max or not timestamp:
@@ -1205,6 +1335,7 @@ class Oura247Data(Base247DataTemplate):
                         id=uuid4(),
                         user_id=user_id,
                         source=self.provider_name,
+                        provider_resource_id=str(provider_resource_id) if provider_resource_id else None,
                         recorded_at=recorded_at,
                         value=Decimal(str(vo2_max)),
                         series_type=SeriesType.vo2_max,

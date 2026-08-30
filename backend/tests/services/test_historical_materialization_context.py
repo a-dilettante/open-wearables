@@ -63,6 +63,7 @@ def test_apple_sleep_projection_preserves_nap_and_local_offset(db: Session) -> N
         user=user,
         provider=ProviderName.APPLE,
         source="com.apple.health",
+        writer_id="com.apple.health",
         original_source_name="Apple Watch",
         device_model="Watch7,5",
         device_type="watch",
@@ -84,6 +85,11 @@ def test_apple_sleep_projection_preserves_nap_and_local_offset(db: Session) -> N
         startDate=record.start_datetime,
         endDate=record.end_datetime,
         zoneOffset=record.zone_offset,
+        source={
+            "name": "Apple Watch",
+            "bundleIdentifier": "com.apple.health",
+            "productType": "Watch7,5",
+        },
     )
 
     projected = ImportService(log=getLogger("test"))._resolve_canonical_sleep(

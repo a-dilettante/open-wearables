@@ -57,6 +57,11 @@ class EventRecordCreate(EventRecordBase):
     id: UUID
     external_id: str | None = None
     source: str | None = None
+    source_key: str | None = None
+    writer_id: str | None = None
+    device_id: str | None = None
+    device_type: str | None = None
+    recording_method: str | None = None
     user_id: UUID
     provider: str | None = None
     user_connection_id: UUID | None = None
@@ -75,6 +80,11 @@ class EventRecordResponse(EventRecordBase):
     external_id: str | None
     user_id: UUID | None
     source: str | None
+    source_key: str | None = None
+    writer_id: str | None = None
+    device_id: str | None = None
+    device_type: str | None = None
+    recording_method: str | None = None
     data_source_id: UUID | None
 
 

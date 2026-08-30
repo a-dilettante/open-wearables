@@ -19,9 +19,7 @@ from app.utils.dates import ZoneOffset
 def historical_materialization_delivery_checksum(payload: dict[str, Any]) -> str:
     """Hash the complete immutable delivery authority except the checksum itself."""
     checksum_payload = {key: value for key, value in payload.items() if key != "delivery_checksum"}
-    return hashlib.sha256(
-        json.dumps(checksum_payload, sort_keys=True, separators=(",", ":")).encode()
-    ).hexdigest()
+    return hashlib.sha256(json.dumps(checksum_payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
 class HistoricalSyncSessionState(StrEnum):
@@ -193,9 +191,9 @@ class HistoricalSyncCheckpointCreate(BaseModel):
             raise ValueError("covered_through must be after covered_from")
         if (self.final_batch_ordinal is None) != (not self.batch_receipts):
             raise ValueError("final_batch_ordinal and batch_receipts must both be present or empty")
-        if self.final_batch_ordinal is not None and {
-            receipt.ordinal for receipt in self.batch_receipts
-        } != set(range(self.final_batch_ordinal + 1)):
+        if self.final_batch_ordinal is not None and {receipt.ordinal for receipt in self.batch_receipts} != set(
+            range(self.final_batch_ordinal + 1)
+        ):
             raise ValueError("checkpoint receipts must contain every ordinal through final_batch_ordinal")
         return self
 
@@ -413,9 +411,13 @@ class HistoricalSyncCanonicalSource(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     provider: str = Field(min_length=1, max_length=32)
+    source: str | None = Field(default=None, max_length=255)
+    device: str | None = Field(default=None, max_length=255)
+    device_type: str | None = Field(max_length=32)
     source_name: str | None = Field(default=None, max_length=255)
     device_model: str | None = Field(default=None, max_length=255)
-    device_type: str | None = Field(max_length=32)
+    upstream_source_key: str | None = Field(default=None, max_length=100)
+    recording_method: str | None = Field(default=None, max_length=32)
 
 
 class HistoricalSyncWorkoutSummary(BaseModel):
@@ -463,6 +465,9 @@ class HistoricalSyncCanonicalMetric(BaseModel):
     normalized_value: float
     unit: str | None = Field(default=None, max_length=32)
     source: HistoricalSyncCanonicalSource
+    measurement_definition: str = Field(min_length=1, max_length=100)
+    measurement_context: str = Field(min_length=1, max_length=32)
+    provider_resource_id: str | None = Field(default=None, max_length=255)
     is_daily_total: bool = False
 
     @field_validator("recorded_at")
@@ -740,9 +745,7 @@ class HistoricalSyncSessionOutcome(BaseModel):
             raise ValueError("covered range bounds must be present together")
         if self.coverage_proven and self.covered_from is None:
             raise ValueError("proven coverage requires a covered range")
-        if self.state == "coverage_candidate" and (
-            self.coverage_proven or self.covered_from is None
-        ):
+        if self.state == "coverage_candidate" and (self.coverage_proven or self.covered_from is None):
             raise ValueError("coverage_candidate requires an unproven candidate range")
         if self.provider == "apple" and (
             self.scope_id != HistoricalSyncScope.APPLE_COACHING_V1

@@ -631,9 +631,13 @@ def _materialization_delivery_case() -> HistoricalSyncFixtureCase:
     source_from = FIXTURE_TIME - _days(1)
     source = HistoricalSyncCanonicalSource(
         provider="apple",
+        source="com.apple.health",
+        device="fixture-watch-device",
         source_name="Apple Watch",
         device_model="Watch7,1",
         device_type="watch",
+        upstream_source_key="ow-source-v1:fixture",
+        recording_method="automatic",
     )
 
     original_data = SyncRequestData(
@@ -733,6 +737,9 @@ def _materialization_delivery_case() -> HistoricalSyncFixtureCase:
                     normalized_value=Decimal("42"),
                     unit="count",
                     source=source,
+                    measurement_definition="steps",
+                    measurement_context="daily",
+                    provider_resource_id="metric-kept",
                     is_daily_total=True,
                 )
             ],

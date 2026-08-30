@@ -16,8 +16,13 @@ class SleepState(BaseModel):
     """Schema for sleep state stored in Redis."""
 
     uuid: str
+    writer_id: str | None = None
     source_name: str | None = None
+    device_id: str | None = None
     device_model: str | None = None
+    device_type: str | None = None
+    software_version: str | None = None
+    recording_method: str | None = None
     provider: str | None = None
     zone_offset: str | None = None
 

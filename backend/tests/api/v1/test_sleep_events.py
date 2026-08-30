@@ -14,7 +14,11 @@ def test_sleep_events_returns_every_source_lineage_with_context(client: TestClie
     apple = DataSourceFactory(
         user=user,
         provider="apple",
-        source="Health",
+        source="com.apple.health",
+        writer_id="com.apple.health",
+        source_key="ow-source-v1:apple-watch",
+        device_id="watch-serial-1",
+        original_source_name="Health",
         device_model="Watch7,1",
         device_type="watch",
     )
@@ -22,6 +26,10 @@ def test_sleep_events_returns_every_source_lineage_with_context(client: TestClie
         user=user,
         provider="oura",
         source="oura",
+        writer_id="oura",
+        source_key="ow-source-v1:oura-ring",
+        device_id="oura-ring-1",
+        original_source_name="Oura",
         device_model="Oura Ring Gen 4",
         device_type="ring",
     )
@@ -64,12 +72,23 @@ def test_sleep_events_returns_every_source_lineage_with_context(client: TestClie
     assert set(rows) == {str(apple_sleep.id), str(oura_sleep.id)}
     assert {
         key: rows[str(apple_sleep.id)]["source"][key]
-        for key in ("provider", "source", "device", "device_type")
+        for key in (
+            "provider",
+            "source",
+            "device",
+            "device_type",
+            "source_name",
+            "device_model",
+            "upstream_source_key",
+        )
     } == {
         "provider": "apple",
-        "source": "Health",
-        "device": "Watch7,1",
+        "source": "com.apple.health",
+        "device": "watch-serial-1",
         "device_type": "watch",
+        "source_name": "Health",
+        "device_model": "Watch7,1",
+        "upstream_source_key": "ow-source-v1:apple-watch",
     }
     assert rows[str(oura_sleep.id)]["source"]["provider"] == "oura"
     assert rows[str(apple_sleep.id)]["zone_offset"] == "+01:00"

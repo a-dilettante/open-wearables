@@ -50,6 +50,22 @@ ARCHIVE_BATCH_SIZE = 5_000
 MAX_ROWS_PER_RUN = 500_000  # Stop after archiving this many rows per invocation
 MAX_SECONDS_PER_RUN = 120  # Stop after this many seconds per invocation
 
+# Circle's physiological source selector needs the original, source-specific
+# facts and their semantic context. The legacy archive table only retains a
+# daily aggregate by source/type, so archiving any of these series would erase
+# measurement definitions, contexts, resource links, and within-day samples.
+# Keep them live until a lossless wellness-candidate archive exists.
+WELLNESS_CANDIDATE_SERIES_TYPE_IDS = (
+    get_series_type_id(SeriesType.heart_rate),
+    get_series_type_id(SeriesType.resting_heart_rate),
+    get_series_type_id(SeriesType.heart_rate_variability_sdnn),
+    get_series_type_id(SeriesType.heart_rate_variability_rmssd),
+    get_series_type_id(SeriesType.respiratory_rate),
+    get_series_type_id(SeriesType.oxygen_saturation),
+    get_series_type_id(SeriesType.garmin_stress_level),
+    get_series_type_id(SeriesType.garmin_body_battery),
+)
+
 
 class DataPointSeriesArchiveRepository:
     """Handles aggregation, insertion, and deletion for the archive table."""
@@ -162,7 +178,10 @@ class DataPointSeriesArchiveRepository:
             # Step 1: Find data_source_ids with archivable data (batch by source)
             source_ids = (
                 db.query(DataPointSeries.data_source_id)
-                .filter(cast(DataPointSeries.recorded_at, Date) < cutoff_date)
+                .filter(
+                    cast(DataPointSeries.recorded_at, Date) < cutoff_date,
+                    DataPointSeries.series_type_definition_id.notin_(WELLNESS_CANDIDATE_SERIES_TYPE_IDS),
+                )
                 .distinct()
                 .limit(10)
                 .all()
@@ -197,6 +216,7 @@ class DataPointSeriesArchiveRepository:
                 .filter(
                     DataPointSeries.data_source_id.in_(source_id_list),
                     cast(DataPointSeries.recorded_at, Date) < cutoff_date,
+                    DataPointSeries.series_type_definition_id.notin_(WELLNESS_CANDIDATE_SERIES_TYPE_IDS),
                 )
                 .group_by(
                     DataPointSeries.data_source_id,
@@ -265,6 +285,7 @@ class DataPointSeriesArchiveRepository:
                 .filter(
                     DataPointSeries.data_source_id.in_(source_id_list),
                     cast(DataPointSeries.recorded_at, Date) < cutoff_date,
+                    DataPointSeries.series_type_definition_id.notin_(WELLNESS_CANDIDATE_SERIES_TYPE_IDS),
                 )
                 .delete(synchronize_session=False)
             )
@@ -314,7 +335,10 @@ class DataPointSeriesArchiveRepository:
 
             ids_to_delete = (
                 db.query(DataPointSeries.id)
-                .filter(cast(DataPointSeries.recorded_at, Date) < cutoff_date)
+                .filter(
+                    cast(DataPointSeries.recorded_at, Date) < cutoff_date,
+                    DataPointSeries.series_type_definition_id.notin_(WELLNESS_CANDIDATE_SERIES_TYPE_IDS),
+                )
                 .limit(ARCHIVE_BATCH_SIZE)
                 .subquery()
             )

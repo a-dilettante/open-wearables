@@ -19,6 +19,7 @@ from app.services.event_record_service import event_record_service
 from app.services.health_score_service import health_score_service
 from app.services.providers.templates.base_workouts import BaseWorkoutsTemplate
 from app.services.raw_payload_storage import store_raw_payload
+from app.services.wellness_source_invalidation_service import wellness_source_invalidation_service
 from app.utils.conversion import kilojoules_to_kcal
 from app.utils.dates import to_rfc3339
 from app.utils.structured_logging import log_structured
@@ -134,6 +135,14 @@ class WhoopWorkouts(BaseWorkoutsTemplate):
 
     def load_single_workout(self, db: DbSession, user_id: UUID, workout_id: str) -> int:
         """Fetch a single workout by ID, normalize, and save to database. Returns 1 on success."""
+        if wellness_source_invalidation_service.is_tombstoned(
+            db,
+            user_id=user_id,
+            provider=ProviderName.WHOOP,
+            resource_type="workout",
+            provider_resource_id=workout_id,
+        ):
+            return 0
         try:
             raw = self.get_workout_detail_from_api(db, user_id, workout_id)
             store_raw_payload(
@@ -273,6 +282,7 @@ class WhoopWorkouts(BaseWorkoutsTemplate):
             user_id=user_id,
             provider=ProviderName.WHOOP,
             category=HealthScoreCategory.STRAIN,
+            provider_resource_id=raw_workout.id,
             value=score.strain,
             recorded_at=recorded_at,
             components=components or None,
@@ -440,6 +450,14 @@ class WhoopWorkouts(BaseWorkoutsTemplate):
         strain_scores: list[HealthScoreCreate] = []
         for raw_workout in all_workouts:
             if raw_workout.score_state == "SCORED" or raw_workout.score is not None:
+                if wellness_source_invalidation_service.is_tombstoned(
+                    db,
+                    user_id=user_id,
+                    provider=ProviderName.WHOOP,
+                    resource_type="workout",
+                    provider_resource_id=raw_workout.id,
+                ):
+                    continue
                 record, details, strain_score = self._normalize_workout(raw_workout, user_id)
                 created_record = event_record_service.create(db, record)
                 detail_for_record = details.model_copy(update={"record_id": created_record.id})

@@ -26,6 +26,7 @@ from .sleep_details import SleepDetails
 from .user import User
 from .user_connection import UserConnection
 from .user_invitation_code import UserInvitationCode
+from .wellness_source_invalidation_receipt import WellnessSourceInvalidationReceipt
 from .workout_detail_generation import WorkoutDetailGeneration
 from .workout_detail_revision_outbox import WorkoutDetailRevisionOutbox
 from .workout_detail_upload import WorkoutDetailStagedChunk, WorkoutDetailUpload
@@ -79,6 +80,7 @@ __all__ = [
     "DataPointSeries",
     "SeriesTypeDefinition",
     "HealthScore",
+    "WellnessSourceInvalidationReceipt",
     "HistoricalCallbackItem",
     "HistoricalCallbackReceipt",
     "HistoricalProviderRequest",

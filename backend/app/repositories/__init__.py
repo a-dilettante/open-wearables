@@ -22,6 +22,7 @@ from .refresh_token_repository import RefreshTokenRepository, refresh_token_repo
 from .repositories import CrudRepository
 from .user_connection_repository import UserConnectionRepository
 from .user_repository import UserRepository
+from .wellness_source_invalidation_repository import WellnessSourceInvalidationRepository
 
 __all__ = [
     "UserRepository",
@@ -46,4 +47,5 @@ __all__ = [
     "HistoricalSyncBatchRepository",
     "HistoricalSyncOutboxRepository",
     "HistoricalSyncSessionRepository",
+    "WellnessSourceInvalidationRepository",
 ]

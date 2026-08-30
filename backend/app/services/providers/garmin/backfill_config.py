@@ -30,8 +30,8 @@ TRIGGERED_TIMEOUT_SECONDS = 300  # 5 min before skipping a triggered type
 # ---------------------------------------------------------------------------
 # Concurrency lock
 # ---------------------------------------------------------------------------
-# 1 window * 5 types * 5min timeout + 1hr buffer
-BACKFILL_LOCK_TTL = (1 * 5 * 300) + 3600  # 5100 seconds (~1.4 hours)
+# 1 window * 7 types * 5min timeout + 1hr buffer
+BACKFILL_LOCK_TTL = (1 * 7 * 300) + 3600  # 5700 seconds (~1.6 hours)
 
 # ---------------------------------------------------------------------------
 # Backfill windows & API limits
@@ -81,7 +81,7 @@ ALL_DATA_TYPES = [
     "moveiq",
     "healthSnapshot",
     "stressDetails",
-    "respiration",
+    "allDayRespiration",
     "pulseox",
     "bloodPressures",
     "userMetrics",
@@ -97,6 +97,8 @@ BACKFILL_DATA_TYPES = [
     "activities",
     "activityDetails",
     "hrv",
+    "allDayRespiration",
+    "pulseox",
 ]
 
 # Mapping of data type to backfill endpoint
@@ -107,7 +109,7 @@ BACKFILL_ENDPOINTS = {
     "bodyComps": "/wellness-api/rest/backfill/bodyComps",
     "hrv": "/wellness-api/rest/backfill/hrv",
     "stressDetails": "/wellness-api/rest/backfill/stressDetails",
-    "respiration": "/wellness-api/rest/backfill/respiration",
+    "allDayRespiration": "/wellness-api/rest/backfill/respiration",
     "pulseox": "/wellness-api/rest/backfill/pulseOx",
     "activities": "/wellness-api/rest/backfill/activities",
     "activityDetails": "/wellness-api/rest/backfill/activityDetails",

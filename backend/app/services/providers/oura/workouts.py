@@ -7,6 +7,7 @@ from uuid import UUID, uuid4
 
 from app.constants.workout_types.oura import get_unified_workout_type
 from app.database import DbSession
+from app.schemas.enums import ProviderName
 from app.schemas.model_crud.activities import (
     EventRecordCreate,
     EventRecordDetailCreate,
@@ -16,6 +17,7 @@ from app.schemas.providers.oura import OuraWorkoutCollectionJSON, OuraWorkoutJSO
 from app.services.event_record_service import event_record_service
 from app.services.providers.templates.base_workouts import BaseWorkoutsTemplate
 from app.services.raw_payload_storage import store_raw_payload
+from app.services.wellness_source_invalidation_service import wellness_source_invalidation_service
 from app.utils.dates import offset_to_iso
 from app.utils.structured_logging import log_structured
 
@@ -107,6 +109,14 @@ class OuraWorkouts(BaseWorkoutsTemplate):
 
     def save_by_id(self, db: DbSession, user_id: UUID, workout_id: str, trace_id: str | None = None) -> int:
         """Fetch a single workout by ID and save it."""
+        if wellness_source_invalidation_service.is_tombstoned(
+            db,
+            user_id=user_id,
+            provider=ProviderName.OURA,
+            resource_type="workout",
+            provider_resource_id=workout_id,
+        ):
+            return 0
         raw = self.get_workout_detail_from_api(db, user_id, workout_id)
         if not raw or not isinstance(raw, dict):
             return 0
@@ -245,6 +255,14 @@ class OuraWorkouts(BaseWorkoutsTemplate):
 
         count = 0
         for record, details in self._build_bundles(all_workouts, user_id):
+            if record.external_id and wellness_source_invalidation_service.is_tombstoned(
+                db,
+                user_id=user_id,
+                provider=ProviderName.OURA,
+                resource_type="workout",
+                provider_resource_id=record.external_id,
+            ):
+                continue
             created_record = event_record_service.create(db, record)
             detail_for_record = details.model_copy(update={"record_id": created_record.id})
             event_record_service.create_detail(db, detail_for_record)

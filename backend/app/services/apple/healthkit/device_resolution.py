@@ -1,6 +1,21 @@
-"""Device resolution utilities for HealthKit data."""
+"""Device resolution utilities for mobile SDK data."""
+
+from dataclasses import dataclass
 
 from app.schemas.providers.mobile_sdk import OSVersion, SourceInfo
+
+
+@dataclass(frozen=True)
+class ResolvedSourceIdentity:
+    """Stable writer/device identity plus mutable display metadata."""
+
+    writer_id: str | None
+    source_name: str | None
+    device_id: str | None
+    device_model: str | None
+    device_type: str | None
+    software_version: str | None
+    recording_method: str | None
 
 
 def _format_os_version(os_version: OSVersion | None) -> str | None:
@@ -9,47 +24,22 @@ def _format_os_version(os_version: OSVersion | None) -> str | None:
     return f"{os_version.major_version}.{os_version.minor_version}.{os_version.patch_version}"
 
 
-def _get_device_model(source: SourceInfo | None) -> str | None:
-    if not source:
-        return None
-    if source.device_model:
-        return source.device_model
-    if source.product_type:
-        return source.product_type
-    return None
+def extract_device_info(source: SourceInfo | None) -> ResolvedSourceIdentity:
+    if source is None:
+        return ResolvedSourceIdentity(None, None, None, None, None, None, None)
 
-
-def _get_original_source_name(source: SourceInfo | None) -> str | None:
-    if not source:
-        return None
-    if source.name:
-        return source.name
-    if source.device_name:
-        return source.device_name
-    # Third-party Health Connect writers (Peloton, Strava, Zwift, etc.)
-    # never set ``name`` or ``device_name`` — they only populate the
-    # writer's package identifier via ``appId`` (HC SDK ``DataOrigin``)
-    # or ``bundleIdentifier`` (HealthKit Source bundle id). Falling back
-    # to those keeps the workout's original provenance instead of
-    # collapsing it to "unknown".
-    if source.app_id:
-        return source.app_id
-    if source.bundle_identifier:
-        return source.bundle_identifier
-    return None
-
-
-def extract_device_info(source: SourceInfo | None) -> tuple[str | None, str | None, str | None]:
-    """Extract device information from SourceInfo.
-
-    Returns:
-        Tuple of (device_model, software_version, original_source_name).
-    """
-    if not source:
-        return None, None, None
-
-    device_model = _get_device_model(source)
-    software_version = _format_os_version(source.operating_system_version)
-    original_source_name = _get_original_source_name(source)  # e.g. "Apple Watch (Jan)" or "Zepp Life"
-
-    return device_model, software_version, original_source_name
+    writer_id = source.bundle_identifier or source.app_id
+    source_name = source.name or source.device_name
+    device_model = source.device_model or source.product_type
+    device_type = str(source.device_type) if source.device_type is not None else None
+    recording_method = str(source.recording_method) if source.recording_method is not None else None
+    software_version = _format_os_version(source.operating_system_version) or source.device_software_version
+    return ResolvedSourceIdentity(
+        writer_id=writer_id,
+        source_name=source_name,
+        device_id=source.device_id,
+        device_model=device_model,
+        device_type=device_type,
+        software_version=software_version,
+        recording_method=recording_method,
+    )

@@ -14,6 +14,7 @@ from .device_type import (
     infer_device_type_from_source_name,
 )
 from .health_score_category import HealthScoreCategory
+from .measurement_context import MeasurementContext
 from .provider import (
     DEFAULT_PROVIDER_PRIORITY,
     ProviderName,
@@ -52,4 +53,5 @@ __all__ = [
     "ProviderName",
     "DEFAULT_PROVIDER_PRIORITY",
     "HealthScoreCategory",
+    "MeasurementContext",
 ]

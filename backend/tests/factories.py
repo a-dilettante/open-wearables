@@ -465,6 +465,9 @@ class DataPointSeriesFactory(BaseFactory):
     id = LazyFunction(uuid4)
     value = LazyFunction(lambda: Decimal("72.0"))
     recorded_at = LazyFunction(lambda: datetime.now(timezone.utc))
+    measurement_definition = "heart_rate"
+    measurement_context = "unknown"
+    provider_resource_id = None
 
     @classmethod
     def _create(cls, model_class: type[DataPointSeries], *args: Any, **kwargs: Any) -> DataPointSeries:
