@@ -226,8 +226,15 @@ def mock_webhook_dispatch() -> Generator[MagicMock, None, None]:
     emission never hang on a missing broker.  Tests that DO verify dispatch
     behaviour override this via their own @patch decorator (innermost wins).
     """
-    with patch("app.integrations.celery.tasks.emit_webhook_event_task.emit_webhook_event") as mock:
+    with (
+        patch("app.integrations.celery.tasks.emit_webhook_event_task.emit_webhook_event") as mock,
+        patch(
+            "app.integrations.celery.tasks.wellness_source_invalidation_delivery_task."
+            "drain_wellness_source_invalidation_outbox"
+        ) as invalidation_delivery,
+    ):
         mock.delay.return_value = None
+        invalidation_delivery.delay.return_value = None
         yield mock
 
 

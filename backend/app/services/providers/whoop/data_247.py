@@ -11,6 +11,9 @@ from app.database import DbSession
 from app.models import DataPointSeries, DataSource, EventRecord
 from app.repositories import EventRecordRepository, UserConnectionRepository
 from app.repositories.data_source_repository import DataSourceRepository
+from app.repositories.whoop_recovery_resource_alias_repository import (
+    WhoopRecoveryResourceAliasRepository,
+)
 from app.schemas.enums import HealthScoreCategory, MeasurementContext, ProviderName, SeriesType, get_series_type_id
 from app.schemas.model_crud.activities import (
     EventRecordCreate,
@@ -52,6 +55,24 @@ class Whoop247Data(Base247DataTemplate):
         self.event_record_repo = EventRecordRepository(EventRecord)
         self.data_source_repo = DataSourceRepository(DataSource)
         self.connection_repo = UserConnectionRepository()
+        self.recovery_alias_repo = WhoopRecoveryResourceAliasRepository()
+
+    def _record_recovery_alias(
+        self,
+        db: DbSession,
+        user_id: UUID,
+        *,
+        recovery_webhook_resource_id: object,
+        cycle_id: object,
+    ) -> None:
+        if recovery_webhook_resource_id is None or cycle_id is None:
+            return
+        self.recovery_alias_repo.ensure(
+            db,
+            user_id=user_id,
+            recovery_webhook_resource_id=str(recovery_webhook_resource_id),
+            cycle_id=str(cycle_id),
+        )
 
     def _make_api_request(
         self,
@@ -301,6 +322,12 @@ class Whoop247Data(Base247DataTemplate):
         """Save normalized sleep data to database as EventRecord with SleepDetails."""
         sleep_id = normalized_sleep["id"]
         provider_resource_id = normalized_sleep.get("whoop_sleep_id")
+        self._record_recovery_alias(
+            db,
+            user_id,
+            recovery_webhook_resource_id=provider_resource_id,
+            cycle_id=normalized_sleep.get("whoop_cycle_id"),
+        )
         if provider_resource_id and wellness_source_invalidation_service.is_tombstoned(
             db,
             user_id=user_id,
@@ -426,6 +453,12 @@ class Whoop247Data(Base247DataTemplate):
             return 0, None
         cycle_id = raw.get("cycle_id")
         cycle_id = str(cycle_id) if cycle_id else None
+        self._record_recovery_alias(
+            db,
+            user_id,
+            recovery_webhook_resource_id=raw.get("id") or sleep_id,
+            cycle_id=cycle_id,
+        )
         try:
             normalized, health_score = self.normalize_sleep(raw, user_id)
             saved = self.save_sleep_data(db, user_id, normalized)
@@ -455,6 +488,12 @@ class Whoop247Data(Base247DataTemplate):
         health_scores: list[HealthScoreCreate] = []
         for item in raw_data:
             try:
+                self._record_recovery_alias(
+                    db,
+                    user_id,
+                    recovery_webhook_resource_id=item.get("id"),
+                    cycle_id=item.get("cycle_id"),
+                )
                 normalized, health_score = self.normalize_sleep(item, user_id)
                 saved = self.save_sleep_data(db, user_id, normalized)
                 count += int(saved)
@@ -826,6 +865,12 @@ class Whoop247Data(Base247DataTemplate):
         if not timestamp:
             return 0
         provider_resource_id = normalized_recovery.get("cycle_id")
+        self._record_recovery_alias(
+            db,
+            user_id,
+            recovery_webhook_resource_id=normalized_recovery.get("sleep_id"),
+            cycle_id=provider_resource_id,
+        )
         if provider_resource_id and wellness_source_invalidation_service.is_tombstoned(
             db,
             user_id=user_id,
@@ -903,6 +948,12 @@ class Whoop247Data(Base247DataTemplate):
         raw = self.get_recovery_record(db, user_id, cycle_id)
         if not raw:
             return 0
+        self._record_recovery_alias(
+            db,
+            user_id,
+            recovery_webhook_resource_id=raw.get("sleep_id"),
+            cycle_id=raw.get("cycle_id") or cycle_id,
+        )
         try:
             normalized, health_score = self.normalize_recovery(raw, user_id)
             if not normalized:
@@ -947,6 +998,12 @@ class Whoop247Data(Base247DataTemplate):
 
         for item in raw_data:
             try:
+                self._record_recovery_alias(
+                    db,
+                    user_id,
+                    recovery_webhook_resource_id=item.get("sleep_id"),
+                    cycle_id=item.get("cycle_id"),
+                )
                 normalized, health_score = self.normalize_recovery(item, user_id)
                 if normalized:  # Skip unscored records
                     provider_resource_id = normalized.get("cycle_id")

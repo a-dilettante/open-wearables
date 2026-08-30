@@ -12,6 +12,9 @@ from app.config import settings
 from app.services import raw_payload_storage
 
 _WEBHOOK_TASK = "emit_webhook_event_task.emit_webhook_event"
+_WELLNESS_INVALIDATION_DELIVERY_TASK = (
+    "app.integrations.celery.tasks.wellness_source_invalidation_delivery_task.drain_wellness_source_invalidation_outbox"
+)
 
 
 class _WebhookTraceFilter(logging.Filter):
@@ -118,6 +121,7 @@ def create_celery() -> Celery:
             "app.integrations.celery.tasks.process_sdk_upload_task.process_sdk_upload": {"queue": "sdk_sync"},
             "app.integrations.celery.tasks.sync_vendor_data_task.sync_vendor_data": {"queue": "provider_sync"},
             "app.integrations.celery.tasks.emit_webhook_event_task.emit_webhook_event": {"queue": "outgoing_webhooks"},
+            _WELLNESS_INVALIDATION_DELIVERY_TASK: {"queue": "outgoing_webhooks"},
             "app.integrations.celery.tasks.historical_sync_task.drain_historical_sync_batches": {"queue": "sdk_sync"},
             "app.integrations.celery.tasks.historical_sync_task.drain_historical_sync_outbox": {"queue": "sdk_sync"},
             "app.integrations.celery.tasks.garmin.historical_callback_task.drain_historical_callback_receipts": {
@@ -162,6 +166,12 @@ def create_celery() -> Celery:
         },
         "deliver-durable-historical-sync-to-circle": {
             "task": "app.integrations.celery.tasks.historical_sync_task.drain_historical_sync_outbox",
+            "schedule": 30.0,
+            "args": (),
+            "kwargs": {"limit": 10},
+        },
+        "deliver-durable-wellness-source-invalidations": {
+            "task": _WELLNESS_INVALIDATION_DELIVERY_TASK,
             "schedule": 30.0,
             "args": (),
             "kwargs": {"limit": 10},

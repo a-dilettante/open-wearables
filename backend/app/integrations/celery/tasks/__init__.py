@@ -51,6 +51,9 @@ from .seed_data_task import generate_seed_data
 from .send_email_task import send_invitation_email_task
 from .sync_vendor_data_task import sync_vendor_data
 from .webhook_push_task import process_webhook_push
+from .wellness_source_invalidation_delivery_task import (
+    drain_wellness_source_invalidation_outbox,
+)
 from .workout_detail_sweep_task import sweep_expired_workout_detail_uploads
 
 __all__ = [
@@ -93,6 +96,7 @@ __all__ = [
     "renew_oura_webhooks",
     # Outgoing webhooks
     "emit_webhook_event",
+    "drain_wellness_source_invalidation_outbox",
     # iOS workout-owned detail staging TTL
     "sweep_expired_workout_detail_uploads",
 ]

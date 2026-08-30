@@ -12,7 +12,6 @@ from app.schemas.webhooks.event_types import WebhookEventType
 _USER_ID = "00000000-0000-0000-0000-000000000002"
 _RECORD_ID = "00000000-0000-0000-0000-000000000001"
 _CONNECTION_ID = "00000000-0000-0000-0000-000000000003"
-_WELLNESS_INVALIDATION_RECEIPT_ID = "00000000-0000-0000-0000-000000000006"
 
 _SOURCE_GARMIN = {"provider": "garmin", "device": "Garmin Fenix 7"}
 _SOURCE_OURA = {"provider": "oura", "device": "Oura Ring Gen3"}
@@ -67,22 +66,6 @@ EXAMPLE_PAYLOADS: dict[str, dict] = {
             "connection_id": _CONNECTION_ID,
             "reason": "refresh_failed",
             "revoked_at": "2024-01-01T08:00:00+00:00",
-        },
-    },
-    WebhookEventType.WELLNESS_SOURCE_INVALIDATED: {
-        "type": WebhookEventType.WELLNESS_SOURCE_INVALIDATED,
-        "data": {
-            "schema_version": 1,
-            "receipt_id": _WELLNESS_INVALIDATION_RECEIPT_ID,
-            "revision": 1,
-            "user_id": _USER_ID,
-            "provider": "oura",
-            "resource_type": "sleep",
-            "provider_resource_id": "oura-sleep-123",
-            "invalidated_at": "2024-01-02T08:00:00+00:00",
-            "affected_start": "2024-01-01T22:00:00+00:00",
-            "affected_end": "2024-01-02T06:30:00+00:00",
-            "deleted": {"event_records": 1, "data_points": 96, "health_scores": 1},
         },
     },
     # ------------------------------------------------------------------

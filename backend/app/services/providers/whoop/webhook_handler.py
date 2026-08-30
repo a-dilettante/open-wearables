@@ -39,6 +39,9 @@ from pydantic import ValidationError
 from app.config import settings
 from app.database import DbSession
 from app.repositories import UserConnectionRepository
+from app.repositories.whoop_recovery_resource_alias_repository import (
+    WhoopRecoveryResourceAliasRepository,
+)
 from app.schemas.providers.whoop import WhoopWebhookNotification, WhoopWebhookNotificationType
 from app.services.providers.templates.base_webhook_handler import BaseWebhookHandler
 from app.services.providers.whoop.data_247 import Whoop247Data
@@ -62,6 +65,7 @@ class WhoopWebhookHandler(BaseWebhookHandler):
         self.data_247 = data_247
         self.workouts = workouts
         self.connection_repo = UserConnectionRepository()
+        self.recovery_alias_repo = WhoopRecoveryResourceAliasRepository()
 
     # ------------------------------------------------------------------
     # BaseWebhookHandler interface
@@ -248,8 +252,22 @@ class WhoopWebhookHandler(BaseWebhookHandler):
                 if cycle_id:
                     self.data_247.load_single_cycle(db, user_id, cycle_id)
             case WhoopWebhookNotificationType.RECOVERY_UPDATED:
-                sleep = self.data_247.get_sleep_record(db, user_id, resource_id)
-                cycle_id = sleep.get("cycle_id") if isinstance(sleep, dict) else None
+                cycle_id = self.recovery_alias_repo.resolve_cycle_id(
+                    db,
+                    user_id=user_id,
+                    recovery_webhook_resource_id=resource_id,
+                )
+                if cycle_id is None:
+                    sleep = self.data_247.get_sleep_record(db, user_id, resource_id)
+                    cycle_value = sleep.get("cycle_id") if isinstance(sleep, dict) else None
+                    if cycle_value:
+                        cycle_id = str(cycle_value)
+                        self.recovery_alias_repo.ensure(
+                            db,
+                            user_id=user_id,
+                            recovery_webhook_resource_id=resource_id,
+                            cycle_id=cycle_id,
+                        )
                 if not cycle_id:
                     log_structured(
                         logger,
@@ -292,22 +310,23 @@ class WhoopWebhookHandler(BaseWebhookHandler):
         resource_type = event_type.value.partition(".")[0]
         provider_resource_id = resource_id
         if event_type == WhoopWebhookNotificationType.RECOVERY_DELETED:
-            try:
-                sleep = self.data_247.get_sleep_record(db, user_id, resource_id)
-                cycle_id = sleep.get("cycle_id") if isinstance(sleep, dict) else None
-                if cycle_id:
-                    provider_resource_id = str(cycle_id)
-            except Exception as exc:
+            cycle_id = self.recovery_alias_repo.resolve_cycle_id(
+                db,
+                user_id=user_id,
+                recovery_webhook_resource_id=resource_id,
+            )
+            if cycle_id is None:
                 log_structured(
                     logger,
-                    "warning",
-                    "Could not resolve cycle_id for Whoop recovery.deleted; using webhook resource id",
+                    "error",
+                    "Whoop recovery.deleted has no durable cycle identity",
                     provider="whoop",
-                    action="whoop_webhook_recovery_delete_cycle_lookup_failed",
+                    action="whoop_webhook_recovery_delete_alias_missing",
                     user_id=str(user_id),
                     resource_id=resource_id,
-                    error=str(exc),
                 )
+                raise LookupError("Whoop recovery deletion cannot be resolved to a cycle")
+            provider_resource_id = cycle_id
 
         result = wellness_source_invalidation_service.invalidate(
             db,

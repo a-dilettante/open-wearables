@@ -231,6 +231,40 @@ def send(
         return None
 
 
+def send_durable(
+    event_type: str,
+    developer_id: str,
+    payload: dict[str, Any],
+    *,
+    channels: list[str] | None = None,
+    idempotency_key: str,
+) -> bool:
+    """Send with strict custody semantics for a PostgreSQL-backed outbox.
+
+    Unlike :func:`send`, connection failures are not accepted as delivery.
+    A Svix duplicate response is success because ``event_id`` identifies the
+    immutable receipt revision across every retry.
+    """
+    if not is_enabled():
+        return False
+    assert _client is not None
+    try:
+        _client.message.create(
+            str(developer_id),
+            MessageIn(
+                event_type=event_type,
+                payload=payload,
+                event_id=idempotency_key,
+                channels=channels or None,
+            ),
+        )
+    except HttpError as exc:
+        if exc.status_code == 409:
+            return True
+        raise
+    return True
+
+
 def create_endpoint(
     app_id: str,
     url: str,

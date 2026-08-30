@@ -291,6 +291,13 @@ class Settings(BaseSettings):
     svix_jwt_secret: SecretStr | None = None
     # Bearer token for the Svix API.  If unset, auto-generated from svix_jwt_secret at startup.
     svix_auth_token: SecretStr | None = None
+    # Explicit Circle-owned Svix application UID for private wellness invalidation receipts.
+    # No delivery is attempted when unset; durable rows remain pending for a later sweep.
+    wellness_source_invalidation_svix_application_id: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=255,
+    )
 
     @model_validator(mode="after")
     def derive_access_log_level(self) -> "Settings":
@@ -353,6 +360,20 @@ class Settings(BaseSettings):
 
         # This should never be reached given the type annotation, but ensures type safety
         raise ValueError(f"Unexpected type for cors_origins: {type(v)}")
+
+    @field_validator("wellness_source_invalidation_svix_application_id", mode="before")
+    @classmethod
+    def validate_wellness_invalidation_svix_application_id(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError("Wellness invalidation Svix application ID must be a string")
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError("Wellness invalidation Svix application ID cannot be blank")
+        if not normalized.isascii() or any(not (character.isalnum() or character in "-_.") for character in normalized):
+            raise ValueError("Wellness invalidation Svix application ID contains unsafe characters")
+        return normalized
 
     @field_validator("pull_sync_lookback", mode="before")
     @classmethod

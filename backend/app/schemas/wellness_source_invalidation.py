@@ -1,4 +1,4 @@
-"""Typed provider-resource invalidation webhook contract."""
+"""Internal contracts for provider-resource invalidation receipts."""
 
 from typing import Literal
 from uuid import UUID
@@ -14,16 +14,14 @@ class WellnessSourceDeletedCounts(BaseModel):
     health_scores: int = Field(ge=0)
 
 
-class WellnessSourceInvalidationWebhookData(BaseModel):
-    """A durable, bounded receipt for one revoked provider resource."""
+class WellnessSourceInvalidationData(BaseModel):
+    """Immutable destructive evidence nested in existing event families."""
 
     model_config = ConfigDict(extra="forbid")
 
     schema_version: Literal[1] = 1
     receipt_id: UUID
     revision: int = Field(ge=1)
-    user_id: UUID
-    provider: str = Field(min_length=1, max_length=50)
     resource_type: str = Field(min_length=1, max_length=64)
     provider_resource_id: str = Field(min_length=1, max_length=255)
     invalidated_at: AwareDatetime
@@ -32,7 +30,7 @@ class WellnessSourceInvalidationWebhookData(BaseModel):
     deleted: WellnessSourceDeletedCounts
 
     @model_validator(mode="after")
-    def validate_half_open_range(self) -> "WellnessSourceInvalidationWebhookData":
+    def validate_half_open_range(self) -> "WellnessSourceInvalidationData":
         if (self.affected_start is None) != (self.affected_end is None):
             raise ValueError("affected_start and affected_end must both be present or both be null")
         if (
@@ -44,4 +42,4 @@ class WellnessSourceInvalidationWebhookData(BaseModel):
         return self
 
 
-__all__ = ["WellnessSourceDeletedCounts", "WellnessSourceInvalidationWebhookData"]
+__all__ = ["WellnessSourceDeletedCounts", "WellnessSourceInvalidationData"]

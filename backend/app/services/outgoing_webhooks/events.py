@@ -14,7 +14,6 @@ from uuid import UUID
 
 from app.constants.webhooks.events import SERIES_TYPE_TO_GRANULAR_EVENT, SERIES_TYPE_TO_GROUP_EVENT
 from app.schemas.webhooks.event_types import WebhookEventType
-from app.schemas.webhooks.wellness_source import WellnessSourceInvalidationWebhookData
 from app.services.outgoing_webhooks import svix as svix_service
 
 logger = logging.getLogger(__name__)
@@ -310,22 +309,6 @@ def on_connection_revoked(
         },
         idempotency_key=_safe_key(f"connection.revoked.{user_id}.{provider}.{revoked_at}"),
         channels=[f"user.{user_id}"],
-    )
-
-
-def on_wellness_source_invalidated(data: WellnessSourceInvalidationWebhookData) -> None:
-    """Emit one idempotent, bounded provider-resource tombstone receipt."""
-    payload_data = data.model_dump(mode="json")
-    _dispatch(
-        WebhookEventType.WELLNESS_SOURCE_INVALIDATED,
-        {
-            "type": WebhookEventType.WELLNESS_SOURCE_INVALIDATED,
-            "data": payload_data,
-        },
-        idempotency_key=_safe_key(
-            f"wellness_source.invalidated.{payload_data['receipt_id']}.{payload_data['revision']}"
-        ),
-        channels=[f"user.{data.user_id}"],
     )
 
 
