@@ -3,7 +3,8 @@
 Each value follows the Svix convention: ``<resource>.<action>``.
 Keep in sync with the init script that registers them with the Svix server.
 
-All events use the ``created`` action — there is no update/patch flow.
+Most data events use the ``created`` action. Workout-owned detail additionally
+emits one versioned revision authority whose data is tagged published/deleted.
 
 **Two-level hierarchy:**
 - *Group events* (e.g. ``heart_rate.created``) fire for any sample belonging to
@@ -38,6 +39,7 @@ class WebhookEventType(StrEnum):
     # EventRecord-based (discrete sessions)
     # -------------------------------------------------------------------------
     WORKOUT_CREATED = "workout.created"
+    WORKOUT_DETAIL_REVISION_V1 = "workout_detail.revision.v1"
     SLEEP_CREATED = "sleep.created"
     MENSTRUAL_CYCLE_CREATED = "menstrual_cycle.created"
 
@@ -200,6 +202,9 @@ EVENT_TYPE_DESCRIPTIONS: dict[WebhookEventType, str] = {
     WebhookEventType.SYNC_COMPLETED: "A sync run completed successfully (terminal state).",
     WebhookEventType.SYNC_FAILED: "A sync run failed (terminal state, includes error message).",
     WebhookEventType.WORKOUT_CREATED: "A new workout session was saved.",
+    WebhookEventType.WORKOUT_DETAIL_REVISION_V1: (
+        "A durable workout-owned detail generation was published or its workout was deleted."
+    ),
     WebhookEventType.SLEEP_CREATED: "A new (or merged) sleep session was saved.",
     WebhookEventType.MENSTRUAL_CYCLE_CREATED: "A new menstrual cycle record was saved.",
     # Group events

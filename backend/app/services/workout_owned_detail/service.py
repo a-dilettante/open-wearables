@@ -572,7 +572,7 @@ class WorkoutOwnedDetailService:
                 event_record_id=resolved.event_record.id,
                 generation_id=outcome.generation_id,
                 event_type="published",
-                payload=publication.publication_payload(outcome, resolved.event_record.id, identity_value),
+                payload=publication.publication_payload(outcome, resolved.event_record.id),
             )
 
         self.uploads.mark_state(
@@ -761,6 +761,17 @@ class WorkoutOwnedDetailService:
 
         event_record = resolved.event_record
         event_record_id = event_record.id
+        # Publication takes this same parent-row lock before allocating a
+        # generation number or flipping the published generation. Lock first,
+        # then read the deletion revision: a publisher that already owns the
+        # lock may commit N+1 while this tombstone waits, and the tombstone must
+        # report N+1 before atomically deleting it.
+        locked_event_record = self.generations.lock_event_record(db_session, event_record_id)
+        if locked_event_record is None:
+            # Another tombstone won after identity resolution. The source's
+            # desired state is already true, so preserve idempotent not_found.
+            db_session.rollback()
+            return TombstoneResponse(state="not_found")
         published = self.generations.published(db_session, event_record_id)
         identity_value = identity_rules.identity_key(tombstone.identity)
 
@@ -776,13 +787,11 @@ class WorkoutOwnedDetailService:
             payload={
                 "event_record_id": str(event_record_id),
                 "generation_number": published.generation_number if published else None,
-                "identity_hash_prefix": identity_hash_prefix(identity_value, LOG_ID_PREFIX_LENGTH),
-                "deleted_at": tombstone.deleted_at.isoformat(),
                 "schema_version": SCHEMA_VERSION,
             },
         )
 
-        db_session.delete(event_record)
+        db_session.delete(locked_event_record)
         db_session.commit()
 
         self._log(

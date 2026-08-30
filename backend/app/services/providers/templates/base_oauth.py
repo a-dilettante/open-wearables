@@ -25,6 +25,7 @@ from app.schemas.model_crud.credentials import (
     ProviderEndpoints,
 )
 from app.schemas.model_crud.user_management import UserConnectionCreate
+from app.schemas.webhooks import ConnectionTransport
 from app.services.outgoing_webhooks.events import on_connection_created, on_connection_revoked
 from app.utils.structured_logging import log_structured
 
@@ -408,7 +409,8 @@ class BaseOAuthTemplate(ABC):
                     user_id=user_id,
                     provider=self.provider_name,
                     connection_id=existing_connection.id,
-                    connected_at=datetime.now(timezone.utc).isoformat(),
+                    connected_at=datetime.now(timezone.utc),
+                    transport=ConnectionTransport.CLOUD,
                 )
         else:
             connection_create = UserConnectionCreate(
@@ -426,5 +428,6 @@ class BaseOAuthTemplate(ABC):
                 user_id=user_id,
                 provider=self.provider_name,
                 connection_id=new_connection.id,  # ty:ignore[unresolved-attribute]
-                connected_at=new_connection.created_at.isoformat(),  # ty:ignore[unresolved-attribute]
+                connected_at=new_connection.created_at,  # ty:ignore[unresolved-attribute]
+                transport=ConnectionTransport.CLOUD,
             )

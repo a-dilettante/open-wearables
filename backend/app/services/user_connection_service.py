@@ -10,6 +10,7 @@ from app.schemas.auth import ConnectionStatus
 from app.schemas.enums import ProviderName
 from app.schemas.model_crud.user_management import UserConnectionCreate, UserConnectionUpdate
 from app.schemas.responses.upload import ConnectionsCoverage, ProviderConnectionCount
+from app.schemas.webhooks import ConnectionTransport
 from app.services.outgoing_webhooks.events import on_connection_created, on_connection_revoked
 from app.services.providers.templates.base_oauth import BaseOAuthTemplate
 from app.services.services import AppService
@@ -80,7 +81,8 @@ class UserConnectionService(
                 user_id=user_id,
                 provider=provider,
                 connection_id=connection.id,
-                connected_at=connection.updated_at.isoformat(),
+                connected_at=connection.updated_at,
+                transport=ConnectionTransport.SDK,
             )
         return connection
 

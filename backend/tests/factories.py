@@ -887,8 +887,12 @@ class WorkoutDetailRevisionOutboxFactory(BaseFactory):
 
     id = LazyFunction(uuid4)
     event_type = "published"
+    state = "pending"
+    available_at = LazyFunction(lambda: datetime.now(timezone.utc))
+    lease_expires_at = None
     delivered_at = None
     attempts = 0
+    error_code = None
 
     @classmethod
     def _create(
@@ -906,7 +910,9 @@ class WorkoutDetailRevisionOutboxFactory(BaseFactory):
             {
                 "event_record_id": str(generation.event_record_id),
                 "generation_id": str(generation.id),
+                "generation_number": generation.generation_number,
                 "root_content_hash": generation.root_content_hash,
+                "schema_version": generation.schema_version,
             },
         )
         return super()._create(model_class, *args, **kwargs)

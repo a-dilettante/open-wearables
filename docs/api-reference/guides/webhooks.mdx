@@ -246,10 +246,14 @@ Every payload envelope has `type` (the event name as a string) and `data`.
     "user_id": "550e8400-e29b-41d4-a716-446655440000",
     "provider": "garmin",
     "connection_id": "7f3d9c2a-1b4e-4f8a-9d6c-8e5f2a0b3c7e",
-    "connected_at": "2025-12-19T10:30:00+00:00"
+    "connected_at": "2025-12-19T10:30:00+00:00",
+    "transport": "cloud"
   }
 }
 ```
+
+`transport` is `"sdk"` for a device-pushed SDK connection and `"cloud"` for a provider OAuth connection.
+Consumers should treat it as required because the same provider can support both paths.
 
 ### `connection.revoked`
 

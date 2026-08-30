@@ -47,7 +47,6 @@ from app.models import (
 )
 from app.repositories.workout_detail_generation_repository import WorkoutDetailGenerationRepository
 from app.schemas.workout_owned_detail import (
-    LOG_ID_PREFIX_LENGTH,
     SCHEMA_VERSION,
     STORAGE_FAMILY_ROUTE,
     UploadManifest,
@@ -55,7 +54,6 @@ from app.schemas.workout_owned_detail import (
 from app.services.workout_owned_detail.hashing import (
     activities_family_hash,
     events_family_hash,
-    identity_hash_prefix,
     root_hash,
 )
 from app.services.workout_owned_detail.validation import (
@@ -221,9 +219,8 @@ def write_outbox_event(
 def publication_payload(
     outcome: PublicationOutcome,
     event_record_id: UUID,
-    identity_key_value: str,
 ) -> dict[str, Any]:
-    """Outbox payload: identifiers, hashes and family names only.
+    """Outbox payload: only stable identity and revision authority.
 
     No coordinates, no sample values, no HealthKit UUID and no source name. The
     consumer resolves what it needs from the identifiers through an owner-scoped
@@ -234,9 +231,6 @@ def publication_payload(
         "generation_id": str(outcome.generation_id),
         "generation_number": outcome.generation_number,
         "root_content_hash": outcome.root_content_hash,
-        "identity_hash_prefix": identity_hash_prefix(identity_key_value, LOG_ID_PREFIX_LENGTH),
-        "replaced_families": outcome.replaced_families,
-        "carried_families": outcome.carried_families,
         "schema_version": SCHEMA_VERSION,
     }
 

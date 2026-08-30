@@ -12,6 +12,8 @@ from app.schemas.webhooks.event_types import WebhookEventType
 _USER_ID = "00000000-0000-0000-0000-000000000002"
 _RECORD_ID = "00000000-0000-0000-0000-000000000001"
 _CONNECTION_ID = "00000000-0000-0000-0000-000000000003"
+_REVISION_EVENT_ID = "00000000-0000-0000-0000-000000000004"
+_GENERATION_ID = "00000000-0000-0000-0000-000000000005"
 
 _SOURCE_GARMIN = {"provider": "garmin", "device": "Garmin Fenix 7"}
 _SOURCE_OURA = {"provider": "oura", "device": "Oura Ring Gen3"}
@@ -56,6 +58,7 @@ EXAMPLE_PAYLOADS: dict[str, dict] = {
             "provider": "garmin",
             "connection_id": _CONNECTION_ID,
             "connected_at": "2024-01-01T08:00:00+00:00",
+            "transport": "cloud",
         },
     },
     WebhookEventType.CONNECTION_REVOKED: {
@@ -88,6 +91,20 @@ EXAMPLE_PAYLOADS: dict[str, dict] = {
             "max_heart_rate_bpm": 178,
             "avg_pace_sec_per_km": 424,
             "elevation_gain_meters": 120.0,
+        },
+    },
+    WebhookEventType.WORKOUT_DETAIL_REVISION_V1: {
+        "type": WebhookEventType.WORKOUT_DETAIL_REVISION_V1,
+        "data": {
+            "schema_version": 1,
+            "event_id": _REVISION_EVENT_ID,
+            "event_type": "published",
+            "occurred_at": "2024-01-01T09:00:00+00:00",
+            "event_record_id": _RECORD_ID,
+            "generation_id": _GENERATION_ID,
+            "generation_number": 1,
+            "root_content_hash": "a" * 64,
+            "detail_schema_version": 1,
         },
     },
     WebhookEventType.SLEEP_CREATED: {

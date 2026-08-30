@@ -34,11 +34,12 @@ class WorkoutDetailGenerationRepository:
     """Generations, their family rows, and the transactional outbox."""
 
     def lock_event_record(self, db_session: DbSession, event_record_id: UUID) -> EventRecord | None:
-        """Serialize publication per workout.
+        """Serialize publication and authoritative deletion per workout.
 
         Two uploads for the same workout can complete at the same instant. The
         generation-number allocation and the published flip both read then
-        write, so they need the parent row locked, not just the upload row.
+        write, so they need the parent row locked, not just the upload row. A
+        tombstone uses the same lock before reading the revision it deletes.
         """
         statement = select(EventRecord).where(EventRecord.id == event_record_id).with_for_update()
         return db_session.execute(statement).scalars().one_or_none()

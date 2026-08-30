@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Generator
+from datetime import datetime, timezone
 from typing import Any
 from unittest.mock import MagicMock, patch
 from uuid import uuid4
@@ -20,6 +21,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
 
 from app.integrations.celery.tasks.emit_webhook_event_task import emit_webhook_event
+from app.schemas.webhooks import ConnectionTransport
 from app.schemas.webhooks.event_types import EVENT_TYPE_DESCRIPTIONS, WebhookEventType
 from app.services.outgoing_webhooks.events import (
     SVIX_MAX_SAMPLES_PER_EVENT,
@@ -239,13 +241,15 @@ class TestWebhookEmit:
             user_id=uid,
             provider="garmin",
             connection_id=cid,
-            connected_at="2026-01-01T12:00:00+00:00",
+            connected_at=datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc),
+            transport=ConnectionTransport.CLOUD,
         )
         mock_task.delay.assert_called_once()
         args = mock_task.delay.call_args
         assert args[0][0] == "connection.created"
         assert args[0][1]["data"]["provider"] == "garmin"
         assert args[0][1]["data"]["connection_id"] == str(cid)
+        assert args[0][1]["data"]["transport"] == "cloud"
         # connected_at's colons/offset must not leak into the Svix event_id
         assert _SVIX_ID_SAFE_RE.match(args.kwargs["idempotency_key"])
 
@@ -291,7 +295,8 @@ class TestWebhookEmit:
                 user_id=uuid4(),
                 provider="garmin",
                 connection_id=uuid4(),
-                connected_at="2026-01-01T12:00:00+00:00",
+                connected_at=datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc),
+                transport=ConnectionTransport.CLOUD,
             )
             mock_task.delay.assert_not_called()
 

@@ -10,6 +10,7 @@ from app.integrations.celery.core import create_celery
 from app.models import UserConnection
 from app.schemas.auth import ConnectionStatus
 from app.schemas.historical_sync import APPLE_COACHING_V1_TYPE_MANIFEST
+from app.schemas.webhooks import ConnectionTransport
 from app.services.sdk_token_service import create_sdk_user_token
 from tests.factories import UserFactory
 
@@ -168,7 +169,8 @@ def test_apple_session_creates_connection_once_without_a_batch(
         user_id=user.id,
         provider="apple",
         connection_id=connection.id,
-        connected_at=connection.updated_at.isoformat(),
+        connected_at=connection.updated_at,
+        transport=ConnectionTransport.SDK,
     )
 
 
@@ -219,7 +221,8 @@ def test_apple_session_replay_reactivates_revoked_connection_once(
         user_id=user.id,
         provider="apple",
         connection_id=connection.id,
-        connected_at=connection.updated_at.isoformat(),
+        connected_at=connection.updated_at,
+        transport=ConnectionTransport.SDK,
     )
 
 

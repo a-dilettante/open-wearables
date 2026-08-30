@@ -11,14 +11,17 @@ So this module opts out. It builds its own sessions on the same testcontainers
 database, commits for real, drives two upload flows from two threads through two
 application clients, and cleans up by hand afterwards.
 
-Two claims are proven, each twice - once with a deterministic barrier that holds
-the winner inside its transaction, and once as an unsynchronized race:
+Three claims are proven. Publication-only races run both with a deterministic
+barrier and unsynchronized; the cross-lifecycle race uses the barrier to force
+the precise ordering under test:
 
 1. **Same upload, two completions.** One published generation, and both callers
    receive the same terminal receipt.
 2. **Different content, same workout.** Two generations with distinct
    server-assigned numbers, exactly one of them published, and the later
    publication is the one that survives.
+3. **Publication against tombstone.** A tombstone waiting behind an N+1
+   publication reads and reports N+1 before deleting the workout atomically.
 
 The barrier variants assert against ``pg_locks`` rather than against elapsed
 time: a sleep proves nothing, whereas an ungranted lock row *is* the second
@@ -30,6 +33,7 @@ import threading
 import time
 from collections.abc import Callable, Generator, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
+from datetime import timedelta
 from typing import Any
 from unittest.mock import patch
 from uuid import UUID, uuid4
@@ -47,6 +51,8 @@ from app.repositories.workout_detail_generation_repository import WorkoutDetailG
 from app.services.sdk_token_service import create_sdk_user_token
 from app.services.workout_owned_detail import service as service_module
 from tests.api.v1.workout_detail_builders import (
+    BUNDLE_ID,
+    WORKOUT_END,
     StagedChunk,
     Upload,
     UploadApi,
@@ -135,7 +141,7 @@ class Contention:
 
     def rows(self, sql: str, **params: Any) -> list[Any]:
         with self.session() as probe:
-            return probe.execute(text(sql), params).all()
+            return list(probe.execute(text(sql), params).all())
 
 
 @pytest.fixture
@@ -406,6 +412,95 @@ class TestDifferentContentSameWorkout:
         assert _generation_count(contention, committed_user.id) == 3
         # One revision event per publication, including the seed.
         assert _outbox_count(contention, committed_user.id) == 3
+
+
+class TestPublicationAgainstTombstone:
+    def test_tombstone_waiting_for_publish_reports_the_generation_it_deletes(
+        self,
+        real_session_clients: tuple[UploadApi, UploadApi],
+        contention: Contention,
+        committed_user: User,
+    ) -> None:
+        publisher_api, tombstone_api = real_session_clients
+        seeded = publisher_api.publish(
+            "concurrent-delete-seed-1",
+            build_upload(heart_rate_chunks=_hr((100.0, 101.0))),
+        )
+        assert seeded.json()["generation_number"] == 1
+        event_record_id = contention.scalar(
+            """
+            SELECT er.id FROM event_record er
+            JOIN data_source ds ON ds.id = er.data_source_id
+            WHERE ds.user_id = :user_id AND er.category = 'workout'
+            """,
+            user_id=committed_user.id,
+        )
+
+        upload_id = "concurrent-delete-publish-1"
+        _stage(
+            publisher_api,
+            upload_id,
+            build_upload(heart_rate_chunks=_hr((150.0, 151.0, 152.0))),
+        )
+        tombstone = {
+            "schema_version": 1,
+            "identity": {
+                "provider": "apple",
+                "healthkit_workout_uuid": "00000000-0000-4000-8000-000000000001",
+                "source_bundle_id": BUNDLE_ID,
+                "healthkit_sync_identifier": None,
+            },
+            "deleted_at": (WORKOUT_END + timedelta(hours=1)).isoformat(),
+        }
+
+        barrier = FirstCallerBarrier()
+        original = WorkoutDetailGenerationRepository.lock_event_record
+        with (
+            patch.object(
+                WorkoutDetailGenerationRepository,
+                "lock_event_record",
+                barrier.wrap(original),
+            ),
+            ThreadPoolExecutor(max_workers=2) as pool,
+        ):
+            publish_future = pool.submit(publisher_api.complete, upload_id)
+            assert barrier.entered.wait(BARRIER_TIMEOUT), "publisher never acquired the workout lock"
+            tombstone_future = pool.submit(tombstone_api.tombstone, tombstone)
+            try:
+                blocked = contention.await_lock_wait()
+                assert blocked, "tombstone did not wait behind the publisher's workout lock"
+                assert not publish_future.done()
+                assert not tombstone_future.done()
+            finally:
+                barrier.release.set()
+
+            publish_response = publish_future.result(timeout=BARRIER_TIMEOUT)
+            tombstone_response = tombstone_future.result(timeout=BARRIER_TIMEOUT)
+
+        assert publish_response.status_code == 200
+        assert publish_response.json() == {
+            "state": "published",
+            "generation_number": 2,
+            "failure_reason": None,
+        }
+        assert tombstone_response.status_code == 200
+        assert tombstone_response.json() == {"state": "deleted"}
+
+        revisions = contention.rows(
+            """
+            SELECT event_type, payload
+            FROM workout_detail_revision_outbox
+            WHERE payload ->> 'event_record_id' = :event_record_id
+            ORDER BY created_at, id
+            """,
+            event_record_id=str(event_record_id),
+        )
+        assert [(event_type, payload["generation_number"]) for event_type, payload in revisions] == [
+            ("published", 1),
+            ("published", 2),
+            ("deleted", 2),
+        ]
+        assert _generation_count(contention, committed_user.id) == 0
 
 
 # --- owner-scoped counters, read straight out of SQL ----------------------

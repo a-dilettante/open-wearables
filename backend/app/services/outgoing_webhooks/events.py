@@ -9,10 +9,15 @@ from __future__ import annotations
 
 import logging
 import re
+from datetime import datetime
 from typing import Any
 from uuid import UUID
 
 from app.constants.webhooks.events import SERIES_TYPE_TO_GRANULAR_EVENT, SERIES_TYPE_TO_GROUP_EVENT
+from app.schemas.webhooks import (
+    ConnectionCreatedWebhookData,
+    ConnectionTransport,
+)
 from app.schemas.webhooks.event_types import WebhookEventType
 from app.services.outgoing_webhooks import svix as svix_service
 
@@ -264,20 +269,23 @@ def on_connection_created(
     user_id: UUID,
     provider: str,
     connection_id: UUID,
-    connected_at: str,
+    connected_at: datetime,
+    transport: ConnectionTransport,
 ) -> None:
+    data = ConnectionCreatedWebhookData(
+        user_id=user_id,
+        provider=provider,
+        connection_id=connection_id,
+        connected_at=connected_at,
+        transport=transport,
+    ).model_dump(mode="json")
     _dispatch(
         WebhookEventType.CONNECTION_CREATED,
         {
             "type": WebhookEventType.CONNECTION_CREATED,
-            "data": {
-                "user_id": str(user_id),
-                "provider": provider,
-                "connection_id": str(connection_id),
-                "connected_at": connected_at,
-            },
+            "data": data,
         },
-        idempotency_key=_safe_key(f"connection.created.{user_id}.{provider}.{connected_at}"),
+        idempotency_key=_safe_key(f"connection.created.{user_id}.{provider}.{data['connected_at']}"),
         channels=[f"user.{user_id}"],
     )
 

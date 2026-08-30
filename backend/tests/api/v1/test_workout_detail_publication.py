@@ -163,11 +163,10 @@ class TestGenerations:
             "generation_id",
             "generation_number",
             "root_content_hash",
-            "identity_hash_prefix",
-            "replaced_families",
-            "carried_families",
             "schema_version",
         }
+        assert row.state == "pending"
+        assert row.attempts == 0
 
     def test_a_noop_publishes_no_revision_event(self, api: UploadApi, db: Session) -> None:
         api.publish("upload-noopbox-01", build_upload(heart_rate_chunks=_hr()))
@@ -381,7 +380,11 @@ class TestTombstones:
         assert deletion.event_record_id is None
         assert deletion.generation_id is None
         assert deletion.payload["generation_number"] == 1
-        assert "identity_hash_prefix" in deletion.payload
+        assert set(deletion.payload) == {
+            "event_record_id",
+            "generation_number",
+            "schema_version",
+        }
 
     def test_the_publication_event_also_survives_the_cascade(self, api: UploadApi, db: Session) -> None:
         api.publish("upload-tomb-0002", build_upload(heart_rate_chunks=_hr()))
