@@ -39,7 +39,7 @@ def _delivery(
     resolution_error: str | None = None,
     attempt_count: int = 0,
 ) -> WellnessSourceInvalidationOutbox:
-    now = datetime(2026, 8, 30, 12, tzinfo=timezone.utc)
+    now = datetime.now(timezone.utc)
     user = UserFactory()
     receipt = WellnessSourceInvalidationReceipt(
         id=uuid4(),
@@ -76,6 +76,7 @@ def _delivery(
     }
     row = WellnessSourceInvalidationOutbox(
         id=uuid4(),
+        created_at=now - timedelta(seconds=1),
         receipt_id=receipt.id,
         revision=1,
         event_type=event_type,
@@ -152,8 +153,8 @@ def test_connect_error_stays_pending_then_retry_delivers_same_event_id(
     db: Session,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    now = datetime(2026, 8, 30, 12, tzinfo=timezone.utc)
     row = _delivery(db)
+    now = row.available_at
     service = WellnessSourceInvalidationDeliveryService()
     first = service.claim_available(
         db,
@@ -182,7 +183,7 @@ def test_connect_error_stays_pending_then_retry_delivers_same_event_id(
     second = service.claim_available(
         db,
         destination_application_id="different_app_must_not_rebind",
-        now=now + timedelta(seconds=31),
+        now=datetime.now(timezone.utc) + timedelta(seconds=31),
     )[0]
     second_outcome = _deliver_claimed_invalidation(second, db_session=db)
     second_event_id = fake_client.message.create.call_args.args[1].event_id
@@ -256,8 +257,8 @@ def test_svix_409_is_idempotent_success(monkeypatch: pytest.MonkeyPatch) -> None
 
 
 def test_stale_failure_is_fenced_but_earlier_success_wins(db: Session) -> None:
-    first_at = datetime(2026, 8, 30, 12, tzinfo=timezone.utc)
     row = _delivery(db)
+    first_at = row.available_at
     service = WellnessSourceInvalidationDeliveryService()
     first = service.claim_available(
         db,
@@ -297,8 +298,8 @@ def test_stale_failure_is_fenced_but_earlier_success_wins(db: Session) -> None:
 
 
 def test_high_attempt_retry_uses_capped_backoff(db: Session) -> None:
-    now = datetime(2026, 8, 30, 12, tzinfo=timezone.utc)
     row = _delivery(db, attempt_count=100_000)
+    now = row.available_at
     service = WellnessSourceInvalidationDeliveryService()
     claim = service.claim_available(
         db,
