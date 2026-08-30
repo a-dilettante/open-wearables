@@ -111,6 +111,43 @@ class TestHealthScoresEndpoint:
             "device_name": "Oura Ring 4",
         }
 
+    def test_mutable_device_model_is_never_promoted_to_stable_device_id(
+        self,
+        client: TestClient,
+        db: Session,
+    ) -> None:
+        user = UserFactory()
+        source = DataSourceFactory(
+            user=user,
+            provider=ProviderName.WHOOP,
+            source_key=f"ow-source-v1:{'c' * 64}",
+            writer_id="whoop",
+            device_id=None,
+            device_model="WHOOP 5.0",
+            device_type="band",
+            original_source_name="My renamed WHOOP",
+            recording_method="automatic",
+        )
+        score = HealthScoreFactory(
+            data_source=source,
+            provider=ProviderName.WHOOP,
+            category=HealthScoreCategory.RECOVERY,
+            provider_resource_id="whoop-cycle-without-device-id",
+        )
+        api_key = ApiKeyFactory()
+
+        response = client.get(
+            f"/api/v1/users/{user.id}/health-scores",
+            headers=api_key_headers(api_key.id),
+        )
+
+        assert response.status_code == 200
+        payload = next(row for row in response.json()["data"] if row["id"] == str(score.id))
+        assert payload["source"]["device"] is None
+        assert payload["source"]["device_model"] == "WHOOP 5.0"
+        assert payload["source"]["source_name"] == "My renamed WHOOP"
+        assert payload["source"]["upstream_source_key"] == source.source_key
+
     def test_list_health_scores_empty(self, client: TestClient, db: Session) -> None:
         user = UserFactory()
         api_key = ApiKeyFactory()

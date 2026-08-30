@@ -49,7 +49,7 @@ def list_health_scores(
                     SourceMetadata(
                         provider=data_source.provider,
                         source=data_source.writer_id,
-                        device=data_source.device_id or data_source.device_model,
+                        device=data_source.device_id,
                         device_type=(DeviceType(data_source.device_type) if data_source.device_type else None),
                         source_name=data_source.original_source_name,
                         device_model=data_source.device_model,
