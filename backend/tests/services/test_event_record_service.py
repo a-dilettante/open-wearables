@@ -175,7 +175,13 @@ class TestEventRecordServiceGetRecordsResponse:
         """Should return formatted event records."""
         # Arrange
         user = UserFactory()
-        mapping = DataSourceFactory(user=user, source="apple")
+        mapping = DataSourceFactory(
+            user=user,
+            provider=ProviderName.APPLE,
+            source="apple_health_sdk",
+            writer_id="com.apple.health",
+            source_key="apple:com.apple.health:watch-01",
+        )
         record = EventRecordFactory(
             mapping=mapping,
             category="workout",
@@ -192,7 +198,9 @@ class TestEventRecordServiceGetRecordsResponse:
         matching_record = next((r for r in records if r.id == record.id), None)
         assert matching_record is not None
         assert matching_record.user_id == user.id
-        assert matching_record.source == "apple"
+        assert matching_record.source == "com.apple.health"
+        assert matching_record.writer_id == "com.apple.health"
+        assert matching_record.source_key == "apple:com.apple.health:watch-01"
         assert matching_record.category == "workout"
         assert matching_record.type == "running"
 
@@ -856,8 +864,18 @@ class TestGetWorkouts:
 
     def test_returns_external_id_without_changing_source_provenance(self, db: Session) -> None:
         user = UserFactory()
-        strava_source = DataSourceFactory(user=user, source="strava")
-        garmin_source = DataSourceFactory(user=user, source="garmin")
+        strava_source = DataSourceFactory(
+            user=user,
+            provider=ProviderName.STRAVA,
+            source="strava",
+            writer_id="strava",
+        )
+        garmin_source = DataSourceFactory(
+            user=user,
+            provider=ProviderName.GARMIN,
+            source="garmin",
+            writer_id="garmin",
+        )
         start = datetime(2026, 4, 10, 10, 0, tzinfo=timezone.utc)
         strava_record = EventRecordFactory(
             mapping=strava_source,
