@@ -51,6 +51,50 @@ def _include_in_periodic_pull(caps: Any, live_sync_mode: LiveSyncMode | None, is
     return live_sync_mode == LiveSyncMode.PULL
 
 
+def _backfill_missing_workout_streams(
+    db: Any,
+    strategy: Any,
+    user_uuid: UUID,
+    provider_name: str,
+    trace_id: str,
+) -> None:
+    """Repair recent workouts whose per-sample streams never arrived (live pull only).
+
+    Providers whose stream endpoint lags workout arrival (Strava) can store a
+    workout with zero samples; ``load_data`` never revisits an existing workout,
+    so this hook asks the provider to re-ingest streams for workouts newer than
+    ``settings.workout_stream_backfill_hours``. Best-effort: never fails the sync.
+    """
+    if not settings.ingest_workout_samples:
+        return
+    since = datetime.now(timezone.utc) - timedelta(hours=settings.workout_stream_backfill_hours)
+    try:
+        repaired = strategy.workouts.backfill_missing_streams(db, user_uuid, since=since)
+    except Exception as e:
+        log_and_capture_error(
+            e,
+            logger,
+            f"Workout stream back-fill failed for {provider_name}: {e}",
+            extra={
+                "user_id": str(user_uuid),
+                "provider": provider_name,
+                "task": "sync_vendor_data",
+                "trace_id": trace_id,
+            },
+        )
+        return
+    if isinstance(repaired, int) and repaired > 0:
+        log_structured(
+            logger,
+            "info",
+            f"Back-filled streams for {repaired} {provider_name} workouts",
+            provider=provider_name,
+            task="sync_vendor_data",
+            user_id=str(user_uuid),
+            repaired=repaired,
+        )
+
+
 @shared_task
 def sync_vendor_data(
     user_id: str,
@@ -319,6 +363,9 @@ def sync_vendor_data(
                                 },
                             )
                             provider_result.params["workouts"] = {"success": False, "error": str(e)}
+
+                        if not is_historical:
+                            _backfill_missing_workout_streams(db, strategy, user_uuid, provider_name, trace_id)
 
                     # Sync 247 data (sleep, recovery, activity) and SAVE to database
                     if hasattr(strategy, "data_247") and strategy.data_247:

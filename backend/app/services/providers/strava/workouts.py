@@ -1,11 +1,15 @@
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID, uuid4
+
+from celery import current_app as celery_app
 
 from app.config import settings
 from app.constants.workout_types import get_unified_strava_workout_type
 from app.database import DbSession
+from app.models import DataSource, EventRecord
 from app.schemas.enums import SeriesType, WorkoutType
 from app.schemas.model_crud.activities import (
     EventRecordCreate,
@@ -27,6 +31,29 @@ from app.utils.conversion import kilojoules_to_kcal
 from app.utils.dates import offset_to_iso
 from app.utils.sentry_helpers import log_and_capture_error
 from app.utils.structured_logging import log_structured
+
+# Resolved by name so this module never imports the Celery task package (which
+# imports the provider factory, which imports this module).
+STREAM_RETRY_TASK = "app.integrations.celery.tasks.strava_stream_retry_task.retry_strava_workout_streams"
+
+StreamIngestStatus = Literal[
+    "persisted",
+    "already_present",
+    "retry_scheduled",
+    "not_ready",
+    "no_metrics",
+    "fetch_failed",
+    "persist_failed",
+    "record_missing",
+]
+
+
+@dataclass(frozen=True, slots=True)
+class StreamIngestOutcome:
+    """Result of one attempt to ingest a Strava workout's per-sample streams."""
+
+    status: StreamIngestStatus
+    sample_count: int
 
 
 class StravaWorkouts(BaseWorkoutsTemplate):
@@ -239,33 +266,39 @@ class StravaWorkouts(BaseWorkoutsTemplate):
 
         return record, detail
 
-    def _build_workout_samples(
+    def _fetch_stream_set(
         self,
         db: DbSession,
         user_id: UUID,
         strava_activity_id: int | str,
-        start_dt: datetime,
-        zone_offset: str | None,
-        device_model: str | None,
-    ) -> list[TimeSeriesSampleCreate]:
-        """Fetch full-fidelity Strava streams and normalize to TimeSeriesSampleCreate rows."""
+    ) -> StravaStreamSet | None:
+        """Fetch the full-fidelity streams object for one activity (``None`` when malformed)."""
         raw = self._make_api_request(
             db,
             user_id,
             f"/api/v3/activities/{strava_activity_id}/streams",
             params={"keys": STREAM_KEYS_PARAM, "key_by_type": "true"},
         )
-
         # key_by_type=true returns an object keyed by stream type, not a list.
         if not isinstance(raw, dict):
-            return []
+            return None
+        return StravaStreamSet.model_validate(raw)
 
-        streams = StravaStreamSet.model_validate(raw)
+    @staticmethod
+    def _streams_are_ready(streams: StravaStreamSet | None) -> bool:
+        """Strava serves ``{}`` (no ``time`` axis) while an upload is still processing."""
+        return bool(streams is not None and streams.time is not None and streams.time.data)
 
+    @staticmethod
+    def _samples_from_streams(
+        streams: StravaStreamSet,
+        user_id: UUID,
+        start_dt: datetime,
+        zone_offset: str | None,
+        device_model: str | None,
+    ) -> list[TimeSeriesSampleCreate]:
+        """Normalize a ready stream set to TimeSeriesSampleCreate rows."""
         time_data = streams.time.data if streams.time else []
-        if not time_data:
-            return []
-
         mapped: list[tuple[list[Any], SeriesType]] = []
         for key, series_type in STREAM_KEY_SERIES_TYPE.items():
             stream = getattr(streams, key)
@@ -300,33 +333,33 @@ class StravaWorkouts(BaseWorkoutsTemplate):
                 )
         return result
 
-    def _ingest_workout_streams(
+    def _build_workout_samples(
         self,
         db: DbSession,
-        activity: StravaActivityJSON,
         user_id: UUID,
-        record: EventRecordCreate,
+        strava_activity_id: int | str,
+        start_dt: datetime,
+        zone_offset: str | None,
+        device_model: str | None,
+    ) -> list[TimeSeriesSampleCreate]:
+        """Fetch full-fidelity Strava streams and normalize to TimeSeriesSampleCreate rows.
+
+        Returns ``[]`` both when the streams are not ready yet and when they carry no
+        ingestible metric; callers that need to tell those apart use
+        ``_fetch_stream_set`` + ``_streams_are_ready`` directly.
+        """
+        streams = self._fetch_stream_set(db, user_id, strava_activity_id)
+        if streams is None or not self._streams_are_ready(streams):
+            return []
+        return self._samples_from_streams(streams, user_id, start_dt, zone_offset, device_model)
+
+    def _persist_samples(
+        self,
+        db: DbSession,
+        samples: list[TimeSeriesSampleCreate],
+        strava_activity_id: int | str,
     ) -> int:
-        """Fetch + persist per-sample streams on workout arrival, flag-gated and failure-isolated."""
-        if not settings.ingest_workout_samples:
-            return 0
-        try:
-            samples = self._build_workout_samples(
-                db,
-                user_id,
-                activity.id,
-                record.start_datetime,
-                record.zone_offset,
-                activity.device_name or "",
-            )
-        except Exception as exc:
-            log_and_capture_error(
-                exc,
-                self.logger,
-                "Failed to fetch Strava workout streams, skipping samples",
-                extra={"activity_id": activity.id},
-            )
-            return 0
+        """Persist samples inside a savepoint; a failure never poisons the outer transaction."""
         if not samples:
             return 0
         # Savepoint so a failed bulk insert rolls back only the samples and
@@ -342,9 +375,225 @@ class StravaWorkouts(BaseWorkoutsTemplate):
                 exc,
                 self.logger,
                 "Strava workout sample ingestion failed; continuing",
-                extra={"activity_id": activity.id, "sample_count": len(samples)},
+                extra={"activity_id": strava_activity_id, "sample_count": len(samples)},
             )
             return 0
+
+    def _schedule_stream_retry(
+        self,
+        *,
+        user_id: UUID,
+        strava_activity_id: int | str,
+        retry_attempt: int,
+    ) -> bool:
+        """Enqueue a delayed re-fetch of one activity's streams. Best-effort, never raises.
+
+        ``retry_attempt`` is 1-based; the delay comes from
+        ``settings.strava_stream_retry_delays_seconds[retry_attempt - 1]``. Returns
+        False once the schedule is exhausted so the caller can log the give-up.
+        """
+        delays = settings.strava_stream_retry_delays_seconds
+        if retry_attempt < 1 or retry_attempt > len(delays):
+            log_structured(
+                self.logger,
+                "warning",
+                "Strava streams still not ready after final retry; giving up",
+                provider="strava",
+                action="strava_streams_retry_exhausted",
+                user_id=str(user_id),
+                activity_id=strava_activity_id,
+                retries=len(delays),
+            )
+            return False
+        countdown = delays[retry_attempt - 1]
+        try:
+            celery_app.send_task(
+                STREAM_RETRY_TASK,
+                kwargs={
+                    "user_id": str(user_id),
+                    "strava_activity_id": str(strava_activity_id),
+                    "retry_attempt": retry_attempt,
+                },
+                countdown=countdown,
+                queue="webhook_sync",
+            )
+        except Exception as exc:
+            log_and_capture_error(
+                exc,
+                self.logger,
+                "Failed to schedule Strava stream retry",
+                extra={"activity_id": strava_activity_id, "retry_attempt": retry_attempt},
+            )
+            return False
+        log_structured(
+            self.logger,
+            "info",
+            "Strava streams not ready; scheduled retry",
+            provider="strava",
+            action="strava_streams_not_ready",
+            user_id=str(user_id),
+            activity_id=strava_activity_id,
+            retry_attempt=retry_attempt,
+            countdown_seconds=countdown,
+        )
+        return True
+
+    def ingest_streams_for_record(
+        self,
+        db: DbSession,
+        record: EventRecord,
+        *,
+        user_id: UUID,
+        device_model: str | None,
+        retry_attempt: int = 0,
+        schedule_retry: bool = True,
+    ) -> StreamIngestOutcome:
+        """Fetch + persist streams for a stored Strava workout.
+
+        Shared by the delayed retry task and the live-sync back-fill. Idempotent: an
+        existing sample set in the workout window short-circuits with
+        ``already_present``.
+        """
+        strava_activity_id = record.external_id or ""
+        existing = timeseries_service.count_samples_for_source_window(
+            db,
+            user_id,
+            "strava",
+            record.start_datetime,
+            record.end_datetime,
+        )
+        if existing:
+            return StreamIngestOutcome(status="already_present", sample_count=existing)
+        try:
+            streams = self._fetch_stream_set(db, user_id, strava_activity_id)
+        except Exception as exc:
+            log_and_capture_error(
+                exc,
+                self.logger,
+                "Failed to fetch Strava workout streams, skipping samples",
+                extra={"activity_id": strava_activity_id},
+            )
+            return StreamIngestOutcome(status="fetch_failed", sample_count=0)
+        if streams is None or not self._streams_are_ready(streams):
+            if schedule_retry and self._schedule_stream_retry(
+                user_id=user_id,
+                strava_activity_id=strava_activity_id,
+                retry_attempt=retry_attempt + 1,
+            ):
+                return StreamIngestOutcome(status="retry_scheduled", sample_count=0)
+            return StreamIngestOutcome(status="not_ready", sample_count=0)
+        samples = self._samples_from_streams(
+            streams,
+            user_id,
+            record.start_datetime,
+            record.zone_offset,
+            device_model,
+        )
+        if not samples:
+            return StreamIngestOutcome(status="no_metrics", sample_count=0)
+        persisted = self._persist_samples(db, samples, strava_activity_id)
+        if persisted == 0:
+            return StreamIngestOutcome(status="persist_failed", sample_count=0)
+        return StreamIngestOutcome(status="persisted", sample_count=persisted)
+
+    def ingest_streams_for_activity(
+        self,
+        db: DbSession,
+        user_id: UUID,
+        strava_activity_id: int | str,
+        *,
+        retry_attempt: int = 0,
+        schedule_retry: bool = True,
+    ) -> StreamIngestOutcome:
+        """Look up the stored workout for a Strava activity id and ingest its streams.
+
+        Entry point for the delayed retry task and operator tooling. A workout that
+        was deleted meanwhile (activity ``delete`` webhook) yields ``record_missing``.
+        """
+        record = self.workout_repo.get_by_external_id(db, user_id, str(strava_activity_id), source="strava")
+        if record is None:
+            return StreamIngestOutcome(status="record_missing", sample_count=0)
+        data_source = db.get(DataSource, record.data_source_id)
+        return self.ingest_streams_for_record(
+            db,
+            record,
+            user_id=user_id,
+            device_model=data_source.device_model if data_source else None,
+            retry_attempt=retry_attempt,
+            schedule_retry=schedule_retry,
+        )
+
+    def backfill_missing_streams(self, db: DbSession, user_id: UUID, *, since: datetime) -> int:
+        """Re-run stream ingest for recent Strava workouts whose window has no Strava samples.
+
+        Called from the live pull sync; complements the arrival-time retry so a
+        workout whose retries were all exhausted (or lost with a worker restart)
+        still gets its streams. Never schedules further retries itself.
+        """
+        if not settings.ingest_workout_samples:
+            return 0
+        records = self.workout_repo.get_workouts_missing_source_samples(db, user_id, "strava", since)
+        if not records:
+            return 0
+        repaired = 0
+        for record in records:
+            data_source = db.get(DataSource, record.data_source_id)
+            outcome = self.ingest_streams_for_record(
+                db,
+                record,
+                user_id=user_id,
+                device_model=data_source.device_model if data_source else None,
+                schedule_retry=False,
+            )
+            if outcome.status == "persisted":
+                repaired += 1
+        log_structured(
+            self.logger,
+            "info",
+            "Back-filled Strava workout streams",
+            provider="strava",
+            action="strava_streams_backfilled",
+            user_id=str(user_id),
+            candidates=len(records),
+            repaired=repaired,
+        )
+        return repaired
+
+    def _ingest_workout_streams(
+        self,
+        db: DbSession,
+        activity: StravaActivityJSON,
+        user_id: UUID,
+        record: EventRecordCreate,
+    ) -> int:
+        """Fetch + persist per-sample streams on workout arrival, flag-gated and failure-isolated.
+
+        When Strava has not finished processing the upload (no ``time`` stream yet)
+        a delayed retry is scheduled instead of silently storing nothing.
+        """
+        if not settings.ingest_workout_samples:
+            return 0
+        try:
+            streams = self._fetch_stream_set(db, user_id, activity.id)
+        except Exception as exc:
+            log_and_capture_error(
+                exc,
+                self.logger,
+                "Failed to fetch Strava workout streams, skipping samples",
+                extra={"activity_id": activity.id},
+            )
+            return 0
+        if streams is None or not self._streams_are_ready(streams):
+            self._schedule_stream_retry(user_id=user_id, strava_activity_id=activity.id, retry_attempt=1)
+            return 0
+        samples = self._samples_from_streams(
+            streams,
+            user_id,
+            record.start_datetime,
+            record.zone_offset,
+            activity.device_name or "",
+        )
+        return self._persist_samples(db, samples, activity.id)
 
     def load_data(
         self,

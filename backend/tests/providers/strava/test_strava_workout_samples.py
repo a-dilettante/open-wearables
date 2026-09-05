@@ -342,11 +342,15 @@ class TestIngestionWiring:
             patch(
                 "app.services.providers.strava.workouts.settings",
                 ingest_workout_samples=True,
+                strava_stream_retry_delays_seconds=(60, 300, 1800),
             ),
             patch.object(strava_workouts, "_make_api_request", return_value=streams_no_time),
             patch("app.services.providers.strava.workouts.timeseries_service") as mock_ts,
+            patch("app.services.providers.strava.workouts.celery_app") as mock_celery,
         ):
             count = strava_workouts._ingest_workout_streams(db, _SAMPLE_ACTIVITY, user_id, record_mock)
 
         mock_ts.bulk_create_samples.assert_not_called()
         assert count == 0
+        # A missing time axis means Strava is still processing: a retry is scheduled.
+        mock_celery.send_task.assert_called_once()

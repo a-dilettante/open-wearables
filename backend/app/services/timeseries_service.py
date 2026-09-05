@@ -126,6 +126,17 @@ class TimeSeriesService(
         """Get count of data points within a datetime range."""
         return self.crud.get_count_in_range(db_session, start_datetime, end_datetime)
 
+    def count_samples_for_source_window(
+        self,
+        db_session: DbSession,
+        user_id: UUID,
+        source: str,
+        start_datetime: datetime,
+        end_datetime: datetime,
+    ) -> int:
+        """Count one user's samples from ``source`` inside a workout window."""
+        return self.crud.count_samples_for_source_window(db_session, user_id, source, start_datetime, end_datetime)
+
     def get_daily_histogram(
         self,
         db_session: DbSession,

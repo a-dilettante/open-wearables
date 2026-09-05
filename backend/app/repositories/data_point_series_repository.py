@@ -420,6 +420,32 @@ class DataPointSeriesRepository(
             or 0
         )
 
+    def count_samples_for_source_window(
+        self,
+        db_session: DbSession,
+        user_id: UUID,
+        source: str,
+        start_datetime: datetime,
+        end_datetime: datetime,
+    ) -> int:
+        """Count one user's samples written by ``source`` inside [start, end].
+
+        Used to decide whether a workout already has per-sample streams
+        (e.g. Strava streams that were not ready when the workout arrived).
+        """
+        return (
+            db_session.query(func.count(self.model.id))
+            .join(DataSource, self.model.data_source_id == DataSource.id)
+            .filter(
+                DataSource.user_id == user_id,
+                DataSource.source == source,
+                self.model.recorded_at >= start_datetime,
+                self.model.recorded_at <= end_datetime,
+            )
+            .scalar()
+            or 0
+        )
+
     def get_daily_histogram(self, db_session: DbSession, start_datetime: datetime, end_datetime: datetime) -> list[int]:
         """Get daily histogram of data points for the given date range.
 

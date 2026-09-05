@@ -860,6 +860,47 @@ class EventRecordRepository(
             )
         return sessions_by_key
 
+    def get_workouts_missing_source_samples(
+        self,
+        db_session: DbSession,
+        user_id: UUID,
+        source: str,
+        since: datetime,
+    ) -> list[EventRecord]:
+        """Workouts from ``source`` starting at/after ``since`` with no samples from that source.
+
+        A workout counts as "missing samples" when the user has no
+        ``DataPointSeries`` row written by the same ``source`` inside the
+        workout window. Ordered oldest first so a bounded caller back-fills in
+        arrival order.
+        """
+        sample_source = DataSource.__table__.alias("sample_source")
+        samples_exist = (
+            select(literal(1))
+            .select_from(DataPointSeries)
+            .join(sample_source, DataPointSeries.data_source_id == sample_source.c.id)
+            .where(
+                sample_source.c.user_id == user_id,
+                sample_source.c.source == source,
+                DataPointSeries.recorded_at >= self.model.start_datetime,
+                DataPointSeries.recorded_at <= self.model.end_datetime,
+            )
+            .exists()
+        )
+        return (
+            db_session.query(self.model)
+            .join(DataSource, self.model.data_source_id == DataSource.id)
+            .filter(
+                DataSource.user_id == user_id,
+                DataSource.source == source,
+                self.model.category == "workout",
+                self.model.start_datetime >= since,
+                ~samples_exist,
+            )
+            .order_by(asc(self.model.start_datetime))
+            .all()
+        )
+
     def get_daily_workout_aggregates(
         self,
         db_session: DbSession,
