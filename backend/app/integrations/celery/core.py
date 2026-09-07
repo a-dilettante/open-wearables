@@ -97,6 +97,10 @@ def create_celery() -> Celery:
             "health_check_interval": 30,
         },
         task_serializer="json",
+        # Initial HealthKit exports contain large, repetitive JSON batches.
+        # Compress transport bodies before Redis retains them; workers decode
+        # the standard Kombu content-encoding without changing task payloads.
+        task_compression="gzip",
         accept_content=["json"],
         result_serializer="json",
         timezone="UTC",

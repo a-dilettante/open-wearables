@@ -43,6 +43,8 @@ class RoutePoint:
     elapsed_us: int
     lat: float
     lng: float
+    altitude_m: float | None = None
+    vertical_accuracy_m: float | None = None
 
 
 def encode_polyline(points: Sequence[tuple[float, float]]) -> str:

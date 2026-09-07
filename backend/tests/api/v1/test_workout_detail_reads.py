@@ -413,6 +413,18 @@ class TestStreams:
 
 
 class TestRoute:
+    def test_relief_preserves_full_altitude_clock_before_map_simplification(
+        self, uploads: UploadApi, reads: ReadApi, db: Session
+    ) -> None:
+        altitudes = [100.0 + i for i in range(len(TRACK))]
+        chunks = [route_chunk(0, 0, TRACK, altitude=altitudes)]
+        assert uploads.publish("upload-relief-0001", build_upload(route_chunks=chunks)).status_code == 200
+        body = reads.route(_workout_id(db), max_points=4).json()
+        points = body["relief_parts"][0]
+        assert len(points) == len(TRACK)
+        assert [p["altitude_m"] for p in points] == altitudes
+        assert [p["elapsed_us"] for p in points] == [p[0] for p in TRACK]
+
     def test_polyline_decodes_back_to_the_stored_track(self, uploads: UploadApi, reads: ReadApi, db: Session) -> None:
         assert uploads.publish("upload-route-0001", build_upload(route_chunks=_route())).status_code == 200
 
