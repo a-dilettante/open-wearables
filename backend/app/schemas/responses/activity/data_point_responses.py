@@ -10,6 +10,8 @@ from app.utils.dates import ZoneOffset
 
 class TimeSeriesSample(BaseModel):
     timestamp: datetime
+    end_timestamp: datetime | None = None
+    parent_id: str | None = None
     zone_offset: ZoneOffset = None
     type: SeriesType
     value: float | int
@@ -18,6 +20,8 @@ class TimeSeriesSample(BaseModel):
     # True = daily total. False/None = not a daily total (summable sample); None is a
     # legacy row and is treated as False by the aggregation.
     is_daily_total: bool | None = None
+    sample_kind: str = "continuous"
+    unit_normalized: bool = False
 
 
 class ActivityAggregateResult(TypedDict):

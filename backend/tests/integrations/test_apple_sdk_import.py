@@ -6,18 +6,23 @@ Tests the full import flow for Apple HealthKit data via SDK.
 
 import json
 import logging
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any
 from unittest.mock import MagicMock, patch
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
+from pydantic import ValidationError
 from sqlalchemy.orm import Session
 
-from app.models import EventRecord, WorkoutDetails
+from app.models import DataPointSeries, DataSource, EventRecord, WorkoutDetails
 from app.schemas.enums import SeriesType
+from app.schemas.model_crud.activities import TimeSeriesSampleCreate
 from app.schemas.providers.mobile_sdk import SyncRequest as SDKSyncRequest
+from app.schemas.providers.mobile_sdk import WorkoutStatistic
 from app.services.apple.healthkit.import_service import ImportService
+from app.services.timeseries_service import timeseries_service
 from tests.factories import UserFactory
 
 SDK_ENVELOPE: dict[str, str] = {
@@ -755,3 +760,253 @@ class TestSDKImportUnitConversion:
         assert len(samples) == 1
         assert samples[0].series_type == SeriesType.blood_glucose
         assert samples[0].value == Decimal("105")
+
+    @pytest.mark.parametrize(
+        ("metric_type", "value", "unit", "expected"),
+        [
+            ("HKQuantityTypeIdentifierRunningStrideLength", 1.2, "m", Decimal("120.0")),
+            ("HKQuantityTypeIdentifierRunningVerticalOscillation", 0.08, "m", Decimal("8.00")),
+            ("HKQuantityTypeIdentifierRunningGroundContactTime", 0.25, "s", Decimal("250.00")),
+        ],
+    )
+    def test_apple_running_metrics_use_canonical_units(
+        self,
+        import_service: ImportService,
+        metric_type: str,
+        value: float,
+        unit: str,
+        expected: Decimal,
+    ) -> None:
+        request = self._build_request("apple", [self._record(metric_type, value, unit=unit)])
+        samples = import_service._build_statistic_bundles(request, str(uuid4()))
+
+        assert len(samples) == 1
+        assert samples[0].value == expected
+        assert samples[0].sample_kind == "continuous"
+        assert samples[0].unit_normalized is True
+        assert samples[0].recorded_end_at is not None
+
+    def test_workout_running_statistic_is_marked_summary_and_retains_parent(
+        self, import_service: ImportService
+    ) -> None:
+        request = self._build_request("apple", [])
+        samples = import_service._extract_metrics_from_workout_stats(
+            [WorkoutStatistic(type="averageRunningStrideLength", value=1.2, unit="m")],
+            UUID(str(uuid4())),
+            "Watch",
+            None,
+            request.syncTimestamp,
+            None,
+            "apple",
+            "Apple Watch",
+            "workout-1",
+        )[1]
+
+        assert len(samples) == 1
+        assert samples[0].sample_kind == "summary"
+        assert samples[0].parent_external_id == "workout-1"
+        assert samples[0].external_id == "workout-1:averageRunningStrideLength"
+        assert samples[0].value == Decimal("120.0")
+        assert samples[0].unit_normalized is True
+
+    def test_apple_running_sample_with_unknown_unit_is_rejected(self, import_service: ImportService) -> None:
+        request = self._build_request(
+            "apple",
+            [self._record("HKQuantityTypeIdentifierRunningPower", 250, unit="horsepower")],
+        )
+
+        with pytest.raises(ValueError, match="Unsupported unit"):
+            import_service._build_statistic_bundles(request, str(uuid4()))
+
+    def test_expanded_metric_uses_child_identity_and_suppresses_parent_aggregate(
+        self, import_service: ImportService
+    ) -> None:
+        request = self._build_request(
+            "apple",
+            [
+                {
+                    **self._record("HKQuantityTypeIdentifierHeartRate", 140, unit="count/min"),
+                    "id": "parent-quantity",
+                    "seriesSamples": [
+                        {
+                            "id": "child-1",
+                            "startDate": "2025-04-10T12:00:00Z",
+                            "endDate": "2025-04-10T12:00:01Z",
+                            "value": 140,
+                            "unit": "count/min",
+                        },
+                        {
+                            "id": "child-2",
+                            "startDate": "2025-04-10T12:00:01Z",
+                            "endDate": "2025-04-10T12:00:02Z",
+                            "value": 141,
+                            "unit": "count/min",
+                        },
+                    ],
+                }
+            ],
+        )
+
+        samples = import_service._build_statistic_bundles(request, str(uuid4()))
+
+        assert [sample.external_id for sample in samples] == ["child-1", "child-2"]
+        assert {sample.parent_external_id for sample in samples} == {"parent-quantity"}
+
+
+class TestAppleExpandedMetricLifecycle:
+    @staticmethod
+    def _payload(records: list[dict[str, Any]], deleted: list[dict[str, str]] | None = None) -> dict[str, Any]:
+        return {
+            **SDK_ENVELOPE,
+            "data": {"records": records, "deletedMetrics": deleted or []},
+        }
+
+    @staticmethod
+    def _record(value: float, samples: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+        record: dict[str, Any] = {
+            "id": "parent-lifecycle",
+            "type": "HKQuantityTypeIdentifierHeartRate",
+            "startDate": "2025-04-10T12:00:00Z",
+            "endDate": "2025-04-10T12:00:01Z",
+            "value": value,
+            "unit": "count/min",
+            "source": {"name": "Apple Watch", "bundleIdentifier": "com.apple.health"},
+        }
+        if samples is not None:
+            record["seriesSamples"] = samples
+        return record
+
+    def test_replay_replace_empty_ordinary_delete_and_isolation(self, db: Session) -> None:
+        import_service = ImportService(log=logging.getLogger("test"))
+        owner = UserFactory()
+        other_owner = UserFactory()
+        first = [
+            {
+                "id": "child-1",
+                "startDate": "2025-04-10T12:00:00Z",
+                "endDate": "2025-04-10T12:00:01Z",
+                "value": 140,
+                "unit": "count/min",
+            },
+            {
+                "id": "child-2",
+                "startDate": "2025-04-10T12:00:01Z",
+                "endDate": "2025-04-10T12:00:02Z",
+                "value": 141,
+                "unit": "count/min",
+            },
+        ]
+        import_service.load_data(db, self._payload([self._record(140, first)]), str(owner.id))
+        import_service.load_data(db, self._payload([self._record(140, first)]), str(owner.id))
+        assert db.query(DataPointSeries).count() == 2
+
+        replacement = [first[0] | {"value": 150}]
+        import_service.load_data(db, self._payload([self._record(150, replacement)]), str(owner.id))
+        rows = db.query(DataPointSeries).all()
+        assert len(rows) == 1
+        assert rows[0].value == Decimal("150")
+
+        import_service.load_data(db, self._payload([self._record(0, [])]), str(owner.id))
+        assert db.query(DataPointSeries).count() == 0
+
+        import_service.load_data(db, self._payload([self._record(151)]), str(owner.id))
+        assert db.query(DataPointSeries).count() == 1
+
+        other_samples = [first[0] | {"id": "other-child", "value": 130}]
+        import_service.load_data(db, self._payload([self._record(130, other_samples)]), str(other_owner.id))
+        strava = TimeSeriesSampleCreate(
+            id=uuid4(),
+            external_id="parent-lifecycle",
+            user_id=owner.id,
+            source="strava",
+            provider="strava",
+            recorded_at=datetime.fromisoformat("2025-04-10T12:00:00+00:00"),
+            value=160,
+            series_type=SeriesType.heart_rate,
+        )
+        timeseries_service.bulk_create_samples(db, [strava])
+        db.commit()
+
+        import_service.load_data(
+            db,
+            self._payload([], [{"id": "parent-lifecycle", "type": "HKQuantityTypeIdentifierHeartRate"}]),
+            str(owner.id),
+        )
+        apple_sources = db.query(DataSource).filter(DataSource.provider == "apple").all()
+        assert (
+            db.query(DataPointSeries).filter(DataPointSeries.data_source_id.in_([s.id for s in apple_sources])).count()
+            == 1
+        )
+        assert db.query(DataPointSeries).filter(DataPointSeries.external_id == "parent-lifecycle").count() == 1
+
+        malformed = self._record(0, [first[0] | {"endDate": "2025-04-10T11:00:00Z"}])
+        with pytest.raises(ValidationError):
+            import_service.load_data(db, self._payload([malformed]), str(owner.id))
+        assert db.query(DataPointSeries).filter(DataPointSeries.external_id == "parent-lifecycle").count() == 1
+
+    def test_expanded_insert_crossing_chunk_boundary_replays_without_growth(self, db: Session) -> None:
+        import_service = ImportService(log=logging.getLogger("test"))
+        owner = UserFactory()
+        base = datetime(2025, 4, 10, 12, tzinfo=timezone.utc)
+        samples = []
+        for index in range(5_001):
+            start = base + timedelta(seconds=index)
+            end = start + timedelta(seconds=1)
+            samples.append(
+                {
+                    "id": f"chunk-child-{index}",
+                    "startDate": start.isoformat().replace("+00:00", "Z"),
+                    "endDate": end.isoformat().replace("+00:00", "Z"),
+                    "value": 140 + (index % 5),
+                    "unit": "count/min",
+                }
+            )
+        payload = self._payload([self._record(140, samples)])
+
+        import_service.load_data(db, payload, str(owner.id))
+        import_service.load_data(db, payload, str(owner.id))
+
+        assert db.query(DataPointSeries).count() == 5_001
+
+    def test_later_chunk_failure_rolls_back_replacement(self, db: Session, monkeypatch: pytest.MonkeyPatch) -> None:
+        import_service = ImportService(log=logging.getLogger("test"))
+        owner = UserFactory()
+        original = [
+            {
+                "id": "rollback-child-1",
+                "startDate": "2025-04-10T12:00:00Z",
+                "endDate": "2025-04-10T12:00:01Z",
+                "value": 140,
+                "unit": "count/min",
+            },
+            {
+                "id": "rollback-child-2",
+                "startDate": "2025-04-10T12:00:01Z",
+                "endDate": "2025-04-10T12:00:02Z",
+                "value": 141,
+                "unit": "count/min",
+            },
+        ]
+        import_service.load_data(db, self._payload([self._record(140, original)]), str(owner.id))
+
+        replacement = [original[0] | {"id": f"replacement-{index}", "value": 150} for index in range(5_001)]
+        original_bulk = timeseries_service.bulk_create_samples
+        calls = 0
+
+        def fail_second_batch(*args: Any, **kwargs: Any) -> Any:
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise RuntimeError("injected chunk failure")
+            return original_bulk(*args, **kwargs)
+
+        monkeypatch.setattr(timeseries_service, "bulk_create_samples", fail_second_batch)
+        with pytest.raises(RuntimeError, match="injected chunk failure"):
+            import_service.load_data(db, self._payload([self._record(150, replacement)]), str(owner.id))
+        db.rollback()
+
+        assert db.query(DataPointSeries).count() == 2
+        assert {row.external_id for row in db.query(DataPointSeries).all()} == {
+            "rollback-child-1",
+            "rollback-child-2",
+        }

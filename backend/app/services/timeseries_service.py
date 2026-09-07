@@ -114,6 +114,18 @@ class TimeSeriesService(
         """Get total count of all data points."""
         return self.crud.get_total_count(db_session)
 
+    def delete_samples_for_metric_identity(
+        self,
+        db_session: DbSession,
+        user_id: UUID,
+        parent_external_id: str,
+        series_type: SeriesType,
+        provider: str | None = None,
+    ) -> int:
+        return self.crud.delete_samples_for_metric_identity(
+            db_session, user_id, parent_external_id, series_type, provider
+        )
+
     def get_approximate_total_count(self, db_session: DbSession) -> int:
         """Get an approximate total count of all data points (planner statistics, no scan)."""
         return self.crud.get_approximate_total_count(db_session)
@@ -201,12 +213,16 @@ class TimeSeriesService(
 
             item = TimeSeriesSample(
                 timestamp=sample.recorded_at,
+                end_timestamp=sample.recorded_end_at,
+                parent_id=sample.parent_external_id,
                 zone_offset=sample.zone_offset,
                 type=series_type,
                 value=float(sample.value),
                 unit=unit,
                 source=source,
                 is_daily_total=sample.is_daily_total,
+                sample_kind=sample.sample_kind,
+                unit_normalized=sample.unit_normalized,
             )
             data.append(item)
 

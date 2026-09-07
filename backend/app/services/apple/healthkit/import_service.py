@@ -56,6 +56,10 @@ MMOL_L_TO_MG_DL = Decimal("18.0182")
 _SDK_ITEM_MODELS = (("records", MetricRecord), ("sleep", SleepRecord), ("workouts", Workout))
 
 
+class UnsupportedAppleMetricUnitError(ValueError):
+    """A metric payload cannot be safely normalized to the OW canonical unit."""
+
+
 class InvalidRecord(TypedDict):
     """A single record dropped by per-record validation (PII-free — only the location, no values)."""
 
@@ -103,6 +107,11 @@ def _parse_sync_request(raw: dict) -> tuple[SDKSyncRequest, list[InvalidRecord]]
             try:
                 good.append(model.model_validate(item))
             except ValidationError as exc:
+                if key == "records" and isinstance(item, dict) and item.get("seriesSamples") is not None:
+                    # Expanded records are replacement snapshots. Salvaging the
+                    # parent would acknowledge an incomplete snapshot and advance
+                    # the native anchor, so reject the envelope instead.
+                    raise SDKSyncRequest(**raw) from exc
                 err = (exc.errors() or [{}])[0]
                 dropped.append(
                     {
@@ -118,12 +127,22 @@ def _parse_sync_request(raw: dict) -> tuple[SDKSyncRequest, list[InvalidRecord]]
     # Reconstruct via model_validate so Pydantic still rejects a bad envelope; `data` now
     # carries only the kept records.
     request = SDKSyncRequest.model_validate(
-        {**raw, "data": SyncRequestData(records=kept["records"], sleep=kept["sleep"], workouts=kept["workouts"])}
+        {
+            **raw,
+            "data": SyncRequestData(
+                records=kept["records"],
+                sleep=kept["sleep"],
+                workouts=kept["workouts"],
+                deletedMetrics=data.get("deletedMetrics", []),
+            ),
+        }
     )
     return request, dropped
 
 
 class ImportService:
+    SAMPLE_INSERT_CHUNK_SIZE = 5_000
+
     def __init__(
         self,
         log: Logger,
@@ -163,6 +182,7 @@ class ImportService:
                 wjson.zoneOffset,
                 provider,
                 original_source_name,
+                external_id,
             )
 
             if duration is None:
@@ -199,11 +219,26 @@ class ImportService:
 
             yield record, detail, time_series_samples
 
-    def _normalize_unit(self, series_type: SeriesType, value: Decimal, provider: str | None = None) -> Decimal:
+    def _normalize_unit(
+        self,
+        series_type: SeriesType,
+        value: Decimal,
+        provider: str | None = None,
+        unit: str | None = None,
+    ) -> Decimal:
+        normalized_unit = (unit or "").strip().lower().replace(" ", "")
         match series_type:
             # meters → cm
             case SeriesType.height | SeriesType.walking_step_length:
                 return value * 100
+            case SeriesType.running_stride_length | SeriesType.running_vertical_oscillation if normalized_unit in {
+                "m",
+                "meter",
+                "meters",
+            }:
+                return value * 100
+            case SeriesType.running_ground_contact_time if normalized_unit in {"s", "sec", "second", "seconds"}:
+                return value * 1000
             # 0-1 fraction → percent (body_fat only for Apple; Health Connect already reports percent)
             case SeriesType.body_fat_percentage if provider == "apple":
                 return value * 100
@@ -218,6 +253,28 @@ class ImportService:
             case _:
                 return value
 
+    @staticmethod
+    def _has_supported_running_unit(series_type: SeriesType, unit: str | None) -> bool:
+        """Return whether an Apple running quantity declares a canonical unit."""
+        normalized = (unit or "").strip().lower().replace(" ", "")
+        accepted: dict[SeriesType, set[str]] = {
+            SeriesType.distance_walking_running: {"m", "meter", "meters"},
+            SeriesType.running_speed: {"m/s", "mps", "meter/second", "meters/second"},
+            SeriesType.running_power: {"w", "watt", "watts"},
+            SeriesType.running_stride_length: {"m", "meter", "meters", "cm", "centimeter", "centimeters"},
+            SeriesType.running_vertical_oscillation: {"m", "meter", "meters", "cm", "centimeter", "centimeters"},
+            SeriesType.running_ground_contact_time: {
+                "s",
+                "sec",
+                "second",
+                "seconds",
+                "ms",
+                "millisecond",
+                "milliseconds",
+            },
+        }
+        return normalized in accepted.get(series_type, {normalized})
+
     def _build_statistic_bundles(
         self,
         request: SDKSyncRequest,
@@ -228,44 +285,50 @@ class ImportService:
         provider = request.provider
 
         for rjson in request.data.records:
-            value = Decimal(str(rjson.value))
-
             record_type = rjson.type or ""
             series_type = get_series_type_from_metric_type(record_type)
 
             if not series_type:
                 continue
-            value = self._normalize_unit(series_type, value, provider)
-
-            # Health Connect reports blood glucose in mmol/L; the series unit is mg/dL.
-            if series_type == SeriesType.blood_glucose and (rjson.unit or "").lower().startswith("mmol"):
-                value = value * MMOL_L_TO_MG_DL
-
-            # Extract device info
             device_model, software_version, original_source_name = extract_device_info(rjson.source)
+            raw_samples = rjson.seriesSamples if rjson.seriesSamples is not None else [rjson]
+            for child in raw_samples:
+                if child.value is None:
+                    continue
+                value = Decimal(str(child.value))
+                unit = child.unit
+                if provider == "apple" and not self._has_supported_running_unit(series_type, unit):
+                    raise UnsupportedAppleMetricUnitError(f"Unsupported unit for Apple {series_type.value}: {unit!r}")
+                value = self._normalize_unit(series_type, value, provider, unit)
+                if series_type == SeriesType.blood_glucose and (unit or "").lower().startswith("mmol"):
+                    value = value * MMOL_L_TO_MG_DL
 
-            sample = TimeSeriesSampleCreate(
-                id=uuid4(),
-                external_id=rjson.id,
-                user_id=user_uuid,
-                source=original_source_name,
-                device_model=device_model,
-                software_version=software_version,
-                provider=provider,
-                recorded_at=rjson.startDate,
-                zone_offset=rjson.zoneOffset,
-                value=value,
-                series_type=series_type,
-                is_daily_total=daily_total_flag(series_type, is_daily=False),
-            )
+                sample = TimeSeriesSampleCreate(
+                    id=uuid4(),
+                    external_id=child.id if rjson.seriesSamples else rjson.id,
+                    user_id=user_uuid,
+                    source=original_source_name,
+                    device_model=device_model,
+                    software_version=software_version,
+                    provider=provider,
+                    recorded_at=child.startDate,
+                    recorded_end_at=child.endDate,
+                    parent_external_id=rjson.id if rjson.seriesSamples else rjson.parentId,
+                    zone_offset=rjson.zoneOffset,
+                    value=value,
+                    series_type=series_type,
+                    sample_kind="continuous",
+                    unit_normalized=provider == "apple" and series_type.value.startswith("running_"),
+                    is_daily_total=daily_total_flag(series_type, is_daily=False),
+                )
 
-            match series_type:
-                case SeriesType.heart_rate:
-                    time_series_samples.append(HeartRateSampleCreate(**sample.model_dump()))
-                case SeriesType.steps:
-                    time_series_samples.append(StepSampleCreate(**sample.model_dump()))
-                case _:
-                    time_series_samples.append(sample)
+                match series_type:
+                    case SeriesType.heart_rate:
+                        time_series_samples.append(HeartRateSampleCreate(**sample.model_dump()))
+                    case SeriesType.steps:
+                        time_series_samples.append(StepSampleCreate(**sample.model_dump()))
+                    case _:
+                        time_series_samples.append(sample)
 
         return time_series_samples
 
@@ -287,6 +350,7 @@ class ImportService:
         zone_offset: str | None,
         provider: str,
         source_name: str | None,
+        parent_external_id: str | None = None,
     ) -> tuple[EventRecordMetrics, list[TimeSeriesSampleCreate], int | float | None]:
         """
         Returns a tuple with the metrics, time series samples, and duration.
@@ -306,19 +370,29 @@ class ImportService:
 
             series_type = get_series_type_from_workout_statistic_type(stat.type)
             if series_type:
+                if provider == "apple" and not self._has_supported_running_unit(series_type, stat.unit):
+                    raise UnsupportedAppleMetricUnitError(
+                        f"Unsupported unit for Apple {series_type.value}: {stat.unit!r}"
+                    )
+                value = self._normalize_unit(series_type, value, provider, stat.unit)
                 time_series_samples.append(
                     TimeSeriesSampleCreate(
                         id=uuid4(),
-                        external_id=None,
+                        external_id=f"{parent_external_id}:{stat.type}" if parent_external_id else None,
                         user_id=user_uuid,
                         source=source_name,
                         device_model=device_model,
                         software_version=software_version,
                         provider=provider,
                         recorded_at=end_date,
+                        # Workout statistics are point-in-time summaries, not intervals.
+                        recorded_end_at=None,
+                        parent_external_id=parent_external_id,
                         zone_offset=zone_offset,
                         value=value,
                         series_type=series_type,
+                        sample_kind="summary",
+                        unit_normalized=provider == "apple" and series_type.value.startswith("running_"),
                         is_daily_total=daily_total_flag(series_type, is_daily=False),
                     )
                 )
@@ -369,6 +443,34 @@ class ImportService:
         sleep_saved = 0
         types: set[str] = set()
 
+        # Pydantic has validated the complete payload. Validate unit policy without
+        # materializing every expanded child; insertion below is deliberately chunked.
+        pending_samples: list[TimeSeriesSampleCreate] = []
+
+        def flush_pending() -> None:
+            nonlocal records_saved, records_inserted, records_updated
+            if not pending_samples:
+                return
+            counts = self.timeseries_service.bulk_create_samples(db_session, pending_samples)
+            records_saved += len(pending_samples)
+            records_inserted += counts.inserted
+            records_updated += counts.updated
+            pending_samples.clear()
+
+        for record in request.data.records:
+            series_type = get_series_type_from_metric_type(record.type or "")
+            if request.provider == "apple" and series_type:
+                units = (
+                    [child.unit for child in record.seriesSamples]
+                    if record.seriesSamples is not None
+                    else [record.unit]
+                )
+                for unit in units:
+                    if not self._has_supported_running_unit(series_type, unit):
+                        raise UnsupportedAppleMetricUnitError(
+                            f"Unsupported unit for Apple {series_type.value}: {unit!r}"
+                        )
+
         # Process workouts in batch
         workout_bundles = list(self._build_workout_bundles(request, user_id))
         if workout_bundles:
@@ -397,14 +499,55 @@ class ImportService:
                 records_updated += counts.updated
                 types.update(sample.series_type.value for sample in time_series_samples)
 
-        # Process time series samples (records)
-        samples = self._build_statistic_bundles(request, user_id)
-        if samples:
-            counts = self.timeseries_service.bulk_create_samples(db_session, samples)
-            records_saved += len(samples)
-            records_inserted += counts.inserted
-            records_updated += counts.updated
-            types.update(sample.series_type.value for sample in samples)
+        # Process time series samples (records) in bounded chunks. The transaction
+        # remains open until the final commit, so a later failure rolls back all
+        # prior chunks and leaves replacement parents untouched.
+        # Expanded parents are complete snapshots. Replace the exact parent/metric
+        # set only after every child survived payload validation and normalization.
+        user_uuid = UUID(user_id)
+        for record in request.data.records:
+            if not record.id:
+                continue
+            series_type = get_series_type_from_metric_type(record.type or "")
+            if series_type and not (
+                request.provider == "apple"
+                and record.seriesSamples is not None
+                and any(not self._has_supported_running_unit(series_type, child.unit) for child in record.seriesSamples)
+            ):
+                self.timeseries_service.delete_samples_for_metric_identity(
+                    db_session, user_uuid, record.id, series_type, request.provider
+                )
+
+        # Anchored HealthKit deletions are owner-scoped and exact by parent metric.
+        for deleted in request.data.deletedMetrics:
+            series_type = get_series_type_from_metric_type(deleted.type)
+            if series_type:
+                self.timeseries_service.delete_samples_for_metric_identity(
+                    db_session, user_uuid, deleted.id, series_type, request.provider
+                )
+
+        for record in request.data.records:
+            if record.seriesSamples is None:
+                record_chunks = [record]
+            else:
+                record_chunks = [
+                    record.model_copy(
+                        update={"seriesSamples": record.seriesSamples[start : start + self.SAMPLE_INSERT_CHUNK_SIZE]}
+                    )
+                    for start in range(0, len(record.seriesSamples), self.SAMPLE_INSERT_CHUNK_SIZE)
+                ]
+            for record_chunk in record_chunks:
+                chunk_request = request.model_copy(
+                    update={"data": request.data.model_copy(update={"records": [record_chunk]})}
+                )
+                samples = self._build_statistic_bundles(chunk_request, user_id)
+                if samples:
+                    pending_samples.extend(samples)
+                    types.update(sample.series_type.value for sample in samples)
+                    if len(pending_samples) >= self.SAMPLE_INSERT_CHUNK_SIZE:
+                        flush_pending()
+
+        flush_pending()
 
         # Commit all workout and timeseries changes in one transaction
         db_session.commit()
