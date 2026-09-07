@@ -978,6 +978,52 @@
         "title": "RouteQuality",
         "type": "object"
       },
+      "RouteReliefPoint": {
+        "additionalProperties": false,
+        "properties": {
+          "altitude_m": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Altitude M"
+          },
+          "elapsed_us": {
+            "title": "Elapsed Us",
+            "type": "integer"
+          },
+          "latitude": {
+            "title": "Latitude",
+            "type": "number"
+          },
+          "longitude": {
+            "title": "Longitude",
+            "type": "number"
+          },
+          "vertical_accuracy_m": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Vertical Accuracy M"
+          }
+        },
+        "required": [
+          "elapsed_us",
+          "latitude",
+          "longitude"
+        ],
+        "title": "RouteReliefPoint",
+        "type": "object"
+      },
       "SensorSource": {
         "additionalProperties": false,
         "description": "Writer/device lineage for one selected sensor stream.",
@@ -2333,6 +2379,21 @@
           },
           "quality": {
             "$ref": "#/components/schemas/RouteQuality"
+          },
+          "relief_parts": {
+            "items": {
+              "items": {
+                "$ref": "#/components/schemas/RouteReliefPoint"
+              },
+              "type": "array"
+            },
+            "title": "Relief Parts",
+            "type": "array"
+          },
+          "relief_point_limit": {
+            "default": 20000,
+            "title": "Relief Point Limit",
+            "type": "integer"
           },
           "root_content_hash": {
             "title": "Root Content Hash",

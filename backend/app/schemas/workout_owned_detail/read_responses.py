@@ -262,6 +262,14 @@ class RouteQuality(OwnedDetailModel):
     teleport_flag_count: int = 0
 
 
+class RouteReliefPoint(OwnedDetailModel):
+    elapsed_us: int
+    latitude: float
+    longitude: float
+    altitude_m: float | None = None
+    vertical_accuracy_m: float | None = None
+
+
 class WorkoutRouteResponse(OwnedDetailModel):
     """``GET .../route`` - one encoded polyline plus the structure around it."""
 
@@ -275,6 +283,8 @@ class WorkoutRouteResponse(OwnedDetailModel):
     gaps: list[StreamGap] = Field(default_factory=list)
     parts: list[RoutePartSummary] = Field(default_factory=list)
     quality: RouteQuality = Field(default_factory=RouteQuality)
+    relief_parts: list[list[RouteReliefPoint]] = Field(default_factory=list)
+    relief_point_limit: int = 20000
 
 
 class ServedEventEntry(OwnedDetailModel):

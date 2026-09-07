@@ -1,0 +1,11 @@
+---
+title: SDK upload queue memory
+---
+
+## Large initial exports
+
+HealthKit initial exports can enqueue large JSON batches faster than the SDK worker processes them. Celery uses `task_compression="gzip"` so Redis retains compressed task bodies. Standard Kombu decoding restores the exact payload for existing workers; task routing, acknowledgements, and sample identities are unchanged.
+
+Compression applies to newly published messages. Existing messages remain readable and are not rewritten or deleted. Monitor the `sdk_sync` queue length and Redis memory while an initial export runs. A successful upload response acknowledges the queued batch, not completion of processing. SDK sync-log acknowledgements are separate requests.
+
+If Redis is OOM-killed, restore its persisted queue and reconnect the API's Celery client. Do not clear queues or reset device anchors to recover from broker failure.

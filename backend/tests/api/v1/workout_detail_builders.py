@@ -70,7 +70,13 @@ def heart_rate_chunk(
     return StagedChunk("heart_rate", chunk_index, None, body, checksum, size, len(points))
 
 
-def route_chunk(chunk_index: int, part_index: int, points: list[tuple[int, float, float]]) -> StagedChunk:
+def route_chunk(
+    chunk_index: int,
+    part_index: int,
+    points: list[tuple[int, float, float]],
+    *,
+    altitude: list[float | None] | None = None,
+) -> StagedChunk:
     """points: (elapsed_us, lat, lng)."""
     payload = {
         "schema_version": 1,
@@ -79,6 +85,8 @@ def route_chunk(chunk_index: int, part_index: int, points: list[tuple[int, float
         "lat": [p[1] for p in points],
         "lng": [p[2] for p in points],
     }
+    if altitude is not None:
+        payload["altitude"] = altitude
     body, checksum, size = _encode(payload)
     return StagedChunk("route", chunk_index, part_index, body, checksum, size, len(points))
 

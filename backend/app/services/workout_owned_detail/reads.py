@@ -73,6 +73,7 @@ from app.schemas.workout_owned_detail import (
     WorkoutStructureResponse,
     derive_indoor,
 )
+from app.schemas.workout_owned_detail.read_responses import RouteReliefPoint
 from app.services.event_record_service import event_record_service
 from app.services.workout_owned_detail.downsampling import Gap, StreamSample, downsample
 from app.services.workout_owned_detail.hashing import activities_family_hash, events_family_hash
@@ -126,7 +127,7 @@ def build_etag(resolved: ResolvedOwnedDetail, endpoint: str, params: str) -> str
     """
     digest = resolved.generation.root_content_hash[:16]
     return (
-        f'W/"owd-read2-{resolved.event_record_id}-{resolved.generation.generation_number}-{digest}-{endpoint}-{params}"'
+        f'W/"owd-read3-{resolved.event_record_id}-{resolved.generation.generation_number}-{digest}-{endpoint}-{params}"'
     )
 
 
@@ -318,12 +319,11 @@ class OwnedDetailReadService:
         resolved: ResolvedOwnedDetail,
         max_points: int,
     ) -> WorkoutRouteResponse:
-        """One encoded polyline plus the structure around it. Never raw points.
+        """Return map geometry plus a bounded full-resolution relief recording.
 
-        Raw coordinates are the most sensitive thing this system holds, and no
-        current consumer needs them: a map draws a polyline. Serving the encoded
-        form keeps the response small and makes an accidental log, trace or
-        analytics capture of the body far less damaging.
+        Relief samples retain timestamps and altitude before display reduction.
+        Beyond the relief budget only the simplified map is served. Consumers
+        must not log or persist the precise route body in general telemetry.
         """
         generation = resolved.generation
         manifest = self.generations.route_manifest(db_session, generation.id)
@@ -363,6 +363,21 @@ class OwnedDetailReadService:
                 RoutePartSummary(part_index=index, point_count=len(part)) for index, part in enumerate(parts) if part
             ],
             quality=quality,
+            relief_parts=[
+                [
+                    RouteReliefPoint(
+                        elapsed_us=p.elapsed_us,
+                        latitude=p.lat,
+                        longitude=p.lng,
+                        altitude_m=p.altitude_m,
+                        vertical_accuracy_m=p.vertical_accuracy_m,
+                    )
+                    for p in part
+                ]
+                for part in parts
+            ]
+            if full_count <= 20000
+            else [],
         )
 
     def _decode_route(
@@ -387,11 +402,21 @@ class OwnedDetailReadService:
                 elapsed = payload["elapsed_us"]
                 latitudes = payload["lat"]
                 longitudes = payload["lng"]
+                altitudes = payload.get("altitude")
+                vertical = payload.get("v_acc")
                 horizontal = payload.get("h_acc")
                 flags = payload.get("flags")
 
                 for index in range(len(elapsed)):
-                    points.append(RoutePoint(elapsed[index], latitudes[index], longitudes[index]))
+                    points.append(
+                        RoutePoint(
+                            elapsed[index],
+                            latitudes[index],
+                            longitudes[index],
+                            altitudes[index] if altitudes else None,
+                            vertical[index] if vertical else None,
+                        )
+                    )
                     entry_flags = flags[index] if flags is not None else ()
                     accuracy = horizontal[index] if horizontal is not None else None
                     if (accuracy is not None and accuracy > LOW_ACCURACY_HORIZONTAL_METRES) or (
