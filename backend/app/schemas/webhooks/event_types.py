@@ -38,6 +38,7 @@ class WebhookEventType(StrEnum):
     # EventRecord-based (discrete sessions)
     # -------------------------------------------------------------------------
     WORKOUT_CREATED = "workout.created"
+    WORKOUT_DETAIL_UPDATED = "workout.detail.updated"
     SLEEP_CREATED = "sleep.created"
     MENSTRUAL_CYCLE_CREATED = "menstrual_cycle.created"
 
@@ -200,6 +201,7 @@ EVENT_TYPE_DESCRIPTIONS: dict[WebhookEventType, str] = {
     WebhookEventType.SYNC_COMPLETED: "A sync run completed successfully (terminal state).",
     WebhookEventType.SYNC_FAILED: "A sync run failed (terminal state, includes error message).",
     WebhookEventType.WORKOUT_CREATED: "A new workout session was saved.",
+    WebhookEventType.WORKOUT_DETAIL_UPDATED: "Published owned detail for a workout was updated.",
     WebhookEventType.SLEEP_CREATED: "A new (or merged) sleep session was saved.",
     WebhookEventType.MENSTRUAL_CYCLE_CREATED: "A new menstrual cycle record was saved.",
     # Group events

@@ -30,7 +30,10 @@ def _get_import_service(provider: str) -> SDKImportService:
     raise ValueError(f"Unsupported provider: {provider}")
 
 
-@shared_task(queue="sdk_sync")
+# SDK clients advance anchors after the durable enqueue response. Keep the
+# broker message unacknowledged until persistence finishes, so worker loss
+# cannot turn that accepted batch into missing health history.
+@shared_task(queue="sdk_sync", acks_late=True, reject_on_worker_lost=True)
 def process_sdk_upload(
     content: str | None,
     content_type: str,

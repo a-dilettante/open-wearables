@@ -3,7 +3,21 @@ from datetime import datetime, time, timedelta
 from uuid import UUID
 
 from psycopg.errors import UniqueViolation
-from sqlalchemy import ColumnElement, Date, Interval, String, and_, asc, case, cast, func, literal_column, text, tuple_
+from sqlalchemy import (
+    ColumnElement,
+    Date,
+    Interval,
+    String,
+    and_,
+    asc,
+    case,
+    cast,
+    func,
+    literal_column,
+    select,
+    text,
+    tuple_,
+)
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError as SQLAIntegrityError
 
@@ -63,8 +77,8 @@ class DataPointSeriesRepository(
 
     # PostgreSQL/psycopg cap of 65535 bind params per query. Derive the row chunk
     # from the column count in _insert_data_points so adding a column can't silently
-    # push a full chunk over the limit (8 cols -> 8191 rows).
-    _INSERT_COLUMNS_PER_ROW = 8
+    # push a full chunk over the limit (12 cols -> 5461 rows).
+    _INSERT_COLUMNS_PER_ROW = 12
     BATCH_INSERT_CHUNK_SIZE = 65_535 // _INSERT_COLUMNS_PER_ROW
 
     def __init__(self, model: type[DataPointSeries]):
@@ -123,6 +137,29 @@ class DataPointSeriesRepository(
         # 2. Build and execute data point batch insert
         return self._insert_data_points(db_session, creators, identity_to_source_id)
 
+    def delete_samples_for_metric_identity(
+        self,
+        db_session: DbSession,
+        user_id: UUID,
+        parent_external_id: str,
+        series_type: SeriesType,
+        provider: str | None = None,
+    ) -> int:
+        """Delete one exact HealthKit metric identity for one owner."""
+        source_filter = [DataSource.user_id == user_id]
+        if provider:
+            source_filter.append(DataSource.provider == provider)
+        source_ids = select(DataSource.id).where(*source_filter)
+        return (
+            db_session.query(self.model)
+            .filter(
+                self.model.data_source_id.in_(source_ids),
+                (self.model.parent_external_id == parent_external_id) | (self.model.external_id == parent_external_id),
+                self.model.series_type_definition_id == get_series_type_id(series_type),
+            )
+            .delete(synchronize_session=False)
+        )
+
     def _resolve_data_sources(
         self, db_session: DbSession, creators: list[TimeSeriesSampleCreate]
     ) -> dict[DataSourceIdentity, UUID]:
@@ -180,10 +217,14 @@ class DataPointSeriesRepository(
                     "external_id": creator.external_id,
                     "data_source_id": source_id,
                     "recorded_at": creator.recorded_at,
+                    "recorded_end_at": creator.recorded_end_at,
+                    "parent_external_id": creator.parent_external_id,
                     "zone_offset": creator.zone_offset,
                     "value": creator.value,
                     "series_type_definition_id": get_series_type_id(creator.series_type),
                     "is_daily_total": creator.is_daily_total,
+                    "sample_kind": creator.sample_kind,
+                    "unit_normalized": creator.unit_normalized,
                 }
             )
 
@@ -206,8 +247,12 @@ class DataPointSeriesRepository(
                     set_={
                         "value": stmt.excluded.value,
                         "external_id": stmt.excluded.external_id,
+                        "recorded_end_at": stmt.excluded.recorded_end_at,
+                        "parent_external_id": stmt.excluded.parent_external_id,
                         "zone_offset": stmt.excluded.zone_offset,
                         "is_daily_total": stmt.excluded.is_daily_total,
+                        "sample_kind": stmt.excluded.sample_kind,
+                        "unit_normalized": stmt.excluded.unit_normalized,
                     },
                     # RETURNING (xmax = 0): true = row freshly inserted, false = hit a
                     # conflict and was updated in place. Same statement, no extra round-trip.

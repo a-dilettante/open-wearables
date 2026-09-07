@@ -1,8 +1,8 @@
-from uuid import UUID
 from datetime import datetime
+from uuid import UUID
 
 from sqlalchemy import UniqueConstraint
-from sqlalchemy.orm import Mapped
+from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database import BaseDbModel
 from app.mappings import (
@@ -32,7 +32,11 @@ class DataPointSeries(BaseDbModel):
     external_id: Mapped[str_100 | None]
     data_source_id: Mapped[FKDataSource]
     recorded_at: Mapped[datetime]
+    recorded_end_at: Mapped[datetime | None]
+    parent_external_id: Mapped[str_100 | None]
     zone_offset: Mapped[str_10 | None]
     value: Mapped[numeric_10_3]
     series_type_definition_id: Mapped[FKSeriesTypeDefinition]
-    is_daily_total: Mapped[bool | None] # True = pre-aggregated daily total; False = granular intraday samples
+    is_daily_total: Mapped[bool | None]  # True = pre-aggregated daily total; False = granular intraday samples
+    sample_kind: Mapped[str_10] = mapped_column(default="continuous", nullable=False)
+    unit_normalized: Mapped[bool] = mapped_column(default=False, nullable=False)

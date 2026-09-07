@@ -10,6 +10,8 @@ from .sleep_state import (
     SleepStateStage,
 )
 from .sync_request import (
+    DeletedMetric,
+    MetricSeriesSample,
     OSVersion,
     SleepRecord,
     SourceInfo,
@@ -35,4 +37,6 @@ __all__ = [
     "WorkoutStatistic",
     "SourceInfo",
     "OSVersion",
+    "MetricSeriesSample",
+    "DeletedMetric",
 ]

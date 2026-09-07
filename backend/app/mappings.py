@@ -2,7 +2,7 @@ from decimal import Decimal
 from typing import Annotated, Any, TypeVar
 from uuid import UUID
 
-from sqlalchemy import ForeignKey, Numeric, String
+from sqlalchemy import BigInteger, ForeignKey, LargeBinary, Numeric, String
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import mapped_column
 
@@ -24,6 +24,12 @@ type OneToOne[T] = T
 
 # Custom types
 json_binary = Annotated[list[dict[str, Any]], mapped_column(JSONB)]
+json_object = Annotated[dict[str, Any], mapped_column(JSONB)]
+# Elapsed offsets are stored as integer microseconds from the workout start; a
+# 32-bit column overflows for long events, so these always need BigInteger.
+big_int = Annotated[int, mapped_column(BigInteger)]
+# Immutable chunk payloads (gzip-compressed columnar JSON) stored as bytea.
+large_binary = Annotated[bytes, mapped_column(LargeBinary)]
 email = Annotated[str, mapped_column(String)]
 str_10 = Annotated[str, mapped_column(String(10))]
 str_32 = Annotated[str, mapped_column(String(32))]
@@ -55,4 +61,44 @@ FKUserConnection = Annotated[
 FKSeriesTypeDefinition = Annotated[
     int,
     mapped_column(ForeignKey("series_type_definition.id", ondelete="RESTRICT")),
+]
+# Unlike FKEventRecord (the 1:1 detail primary key), this is a plain child
+# reference: the row has its own primary key and only points at the parent
+# workout, which owns it through ON DELETE CASCADE.
+FKEventRecordRef = Annotated[
+    UUID,
+    mapped_column(ForeignKey("event_record.id", ondelete="CASCADE")),
+]
+# A revision event has to outlive the workout it reports on. Cascading would let
+# a deletion event be destroyed by the very cascade it announces, so the outbox
+# detaches instead and keeps the identifiers in its payload.
+FKEventRecordRefSetNull = Annotated[
+    UUID | None,
+    mapped_column(ForeignKey("event_record.id", ondelete="SET NULL"), nullable=True),
+]
+FKWorkoutDetailGeneration = Annotated[
+    UUID,
+    mapped_column(ForeignKey("workout_detail_generation.id", ondelete="CASCADE")),
+]
+# A staging row outlives the generation it published, so it detaches instead of
+# cascading when that generation is superseded and removed.
+FKWorkoutDetailGenerationSetNull = Annotated[
+    UUID | None,
+    mapped_column(ForeignKey("workout_detail_generation.id", ondelete="SET NULL"), nullable=True),
+]
+FKWorkoutStreamManifest = Annotated[
+    UUID,
+    mapped_column(ForeignKey("workout_stream_manifest.id", ondelete="CASCADE")),
+]
+FKWorkoutRouteManifest = Annotated[
+    UUID,
+    mapped_column(ForeignKey("workout_route_manifest.id", ondelete="CASCADE")),
+]
+FKWorkoutRoutePart = Annotated[
+    UUID,
+    mapped_column(ForeignKey("workout_route_part.id", ondelete="CASCADE")),
+]
+FKWorkoutDetailUpload = Annotated[
+    UUID,
+    mapped_column(ForeignKey("workout_detail_upload.id", ondelete="CASCADE")),
 ]
