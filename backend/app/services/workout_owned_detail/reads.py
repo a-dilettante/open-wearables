@@ -330,6 +330,7 @@ class OwnedDetailReadService:
 
         base: dict[str, Any] = {
             "event_record_id": resolved.event_record_id,
+            "workout_start_datetime": resolved.event_record.start_datetime,
             "generation_number": generation.generation_number,
             "root_content_hash": generation.root_content_hash,
         }

@@ -16,6 +16,7 @@ from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
+from starlette.concurrency import run_in_threadpool
 
 from app.config import settings
 from app.database import DbSession
@@ -61,7 +62,7 @@ def _translate(error: UploadRejectedError) -> HTTPException:
 
 
 @router.put(f"{_BASE}/uploads/{{upload_id}}")
-async def put_workout_detail_manifest(
+def put_workout_detail_manifest(
     user_id: UUID,
     upload_id: str,
     manifest: UploadManifest,
@@ -132,8 +133,12 @@ async def put_workout_detail_chunk(
         )
 
     body = await request.body()
+    # SQLAlchemy is synchronous and may wait on another upload’s row lock.
+    # Keep that wait off the event loop so the lock holder can finish and its
+    # request dependency can close the transaction. Only body I/O stays async.
     try:
-        return workout_owned_detail_service.stage_chunk(
+        return await run_in_threadpool(
+            workout_owned_detail_service.stage_chunk,
             db,
             user_id,
             upload_id,
@@ -149,7 +154,7 @@ async def put_workout_detail_chunk(
 
 
 @router.post(f"{_BASE}/uploads/{{upload_id}}/complete")
-async def complete_workout_detail_upload(
+def complete_workout_detail_upload(
     user_id: UUID,
     upload_id: str,
     db: DbSession,
@@ -173,7 +178,7 @@ async def complete_workout_detail_upload(
 
 
 @router.get(f"{_BASE}/uploads/{{upload_id}}")
-async def get_workout_detail_upload(
+def get_workout_detail_upload(
     user_id: UUID,
     upload_id: str,
     db: DbSession,
@@ -188,7 +193,7 @@ async def get_workout_detail_upload(
 
 
 @router.post(f"{_BASE}/tombstones")
-async def post_workout_detail_tombstone(
+def post_workout_detail_tombstone(
     user_id: UUID,
     tombstone: WorkoutDetailTombstone,
     db: DbSession,

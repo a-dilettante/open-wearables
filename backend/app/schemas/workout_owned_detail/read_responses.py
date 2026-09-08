@@ -274,6 +274,7 @@ class WorkoutRouteResponse(OwnedDetailModel):
     """``GET .../route`` - one encoded polyline plus the structure around it."""
 
     event_record_id: str
+    workout_start_datetime: datetime
     generation_number: int
     root_content_hash: str
     availability: AvailabilityState
