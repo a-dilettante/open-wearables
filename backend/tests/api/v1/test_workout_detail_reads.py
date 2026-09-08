@@ -7,6 +7,7 @@ against storage the ingest path would never produce.
 """
 
 from collections.abc import Generator
+from datetime import datetime
 from typing import Any
 from unittest.mock import patch
 from uuid import uuid4
@@ -19,6 +20,7 @@ from app.config import settings
 from app.models import EventRecord, User
 from app.services.sdk_token_service import create_sdk_user_token
 from app.services.workout_owned_detail.polyline import encode_polyline
+from app.services.workout_owned_detail.reads import build_etag, owned_detail_read_service
 from tests.api.v1.workout_detail_builders import (
     WORKOUT_START,
     UploadApi,
@@ -425,11 +427,25 @@ class TestRoute:
         assert [p["altitude_m"] for p in points] == altitudes
         assert [p["elapsed_us"] for p in points] == [p[0] for p in TRACK]
 
+    def test_old_route_representation_etag_cannot_hide_clock_binding(
+        self, uploads: UploadApi, reads: ReadApi, db: Session, user: User
+    ) -> None:
+        assert uploads.publish("upload-route-clock-v2", build_upload(route_chunks=_route())).status_code == 200
+        workout_id = _workout_id(db)
+        resolved = owned_detail_read_service.resolve(db, user.id, workout_id)
+        assert resolved is not None
+        old_etag = build_etag(resolved, "route", "max_points=1500")
+        response = reads.route(workout_id, etag=old_etag)
+        assert response.status_code == 200
+        assert response.headers["etag"] != old_etag
+        assert datetime.fromisoformat(response.json()["workout_start_datetime"].replace("Z", "+00:00")) == WORKOUT_START
+
     def test_polyline_decodes_back_to_the_stored_track(self, uploads: UploadApi, reads: ReadApi, db: Session) -> None:
         assert uploads.publish("upload-route-0001", build_upload(route_chunks=_route())).status_code == 200
 
         body = reads.route(_workout_id(db)).json()
 
+        assert datetime.fromisoformat(body["workout_start_datetime"].replace("Z", "+00:00")) == WORKOUT_START
         assert body["availability"] == "available"
         assert body["polyline"]["encoding"] == "google_polyline_5"
         assert body["polyline"]["point_count_full"] == len(TRACK)

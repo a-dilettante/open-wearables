@@ -262,7 +262,7 @@ def get_workout_owned_route(
     """
     resolved = _resolve(db, user_id, event_record_id)
     budget = _bounded(max_points, ROUTE_MAX_POINTS_MIN, ROUTE_MAX_POINTS_CAP)
-    etag = build_etag(resolved, "route", f"max_points={budget}")
+    etag = build_etag(resolved, "route", f"clock=2&max_points={budget}")
 
     cached = _not_modified(request, etag)
     if cached is not None:
