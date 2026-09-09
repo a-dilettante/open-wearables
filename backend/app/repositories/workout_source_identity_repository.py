@@ -12,7 +12,7 @@ from uuid import UUID
 
 from sqlalchemy import func, select
 
-from app.database import DbSession
+from app.database import INCLUDE_DELETED, DbSession
 from app.models import EventRecord, WorkoutSourceIdentity
 
 
@@ -65,6 +65,7 @@ class WorkoutSourceIdentityRepository:
         db_session: DbSession,
         data_source_ids: Sequence[UUID],
         external_id: str,
+        include_deleted: bool = False,
     ) -> list[EventRecord]:
         """Precedence 3: a workout imported before identities existed.
 
@@ -79,6 +80,8 @@ class WorkoutSourceIdentityRepository:
             EventRecord.category == "workout",
             EventRecord.external_id == external_id,
         )
+        if include_deleted:
+            statement = statement.execution_options(**{INCLUDE_DELETED: True})
         return list(db_session.execute(statement).scalars().all())
 
     def add(self, db_session: DbSession, identity: WorkoutSourceIdentity) -> WorkoutSourceIdentity:

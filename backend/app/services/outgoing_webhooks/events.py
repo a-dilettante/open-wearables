@@ -7,8 +7,10 @@ happens in the worker process.
 
 from __future__ import annotations
 
+import json
 import logging
 import re
+from hashlib import sha256
 from typing import Any
 from uuid import UUID
 
@@ -86,6 +88,66 @@ def on_workout_detail_updated(*, outbox_id: UUID, payload: dict[str, Any]) -> bo
     )
 
 
+def _workout_payload_key(event_type: str, record_id: UUID, data: dict[str, Any]) -> str:
+    """Idempotency key for a repeatable workout event.
+
+    ``workout.created`` fires once per record, so the id alone is enough. A
+    workout can be corrected or deleted more than once, so those keys carry a
+    digest of the payload: an identical re-emission is still deduplicated, while
+    a genuinely different revision is delivered.
+    """
+    digest = sha256(json.dumps(data, sort_keys=True, default=str).encode()).hexdigest()[:16]
+    return _safe_key(f"{event_type}.{record_id}.{digest}")
+
+
+def _emit_workout_event(
+    event_type: str,
+    *,
+    record_id: UUID,
+    user_id: UUID,
+    provider: str,
+    device: str | None,
+    workout_type: str | None,
+    start_time: str,
+    end_time: str,
+    zone_offset: str | None,
+    duration_seconds: float | None,
+    calories_kcal: float | None,
+    distance_meters: float | None,
+    avg_heart_rate_bpm: int | None,
+    max_heart_rate_bpm: int | None,
+    elevation_gain_meters: float | None,
+    avg_pace_sec_per_km: int | None,
+) -> None:
+    data = {
+        "id": str(record_id),
+        "user_id": str(user_id),
+        "type": workout_type,
+        "start_time": start_time,
+        "end_time": end_time,
+        "zone_offset": zone_offset,
+        "duration_seconds": duration_seconds,
+        "source": {"provider": provider, "device": device},
+        "calories_kcal": calories_kcal,
+        "distance_meters": distance_meters,
+        "avg_heart_rate_bpm": avg_heart_rate_bpm,
+        "max_heart_rate_bpm": max_heart_rate_bpm,
+        "avg_pace_sec_per_km": avg_pace_sec_per_km,
+        "elevation_gain_meters": elevation_gain_meters,
+    }
+    idempotency_key = (
+        f"workout.created.{record_id}"
+        if event_type == WebhookEventType.WORKOUT_CREATED
+        else _workout_payload_key(event_type, record_id, data)
+    )
+    _dispatch(
+        event_type,
+        {"type": event_type, "data": data},
+        idempotency_key=idempotency_key,
+        channels=[f"user.{user_id}"],
+    )
+
+
 def on_workout_created(
     *,
     record_id: UUID,
@@ -104,28 +166,87 @@ def on_workout_created(
     elevation_gain_meters: float | None = None,
     avg_pace_sec_per_km: int | None = None,
 ) -> None:
-    _dispatch(
+    _emit_workout_event(
         WebhookEventType.WORKOUT_CREATED,
-        {
-            "type": WebhookEventType.WORKOUT_CREATED,
-            "data": {
-                "id": str(record_id),
-                "user_id": str(user_id),
-                "type": workout_type,
-                "start_time": start_time,
-                "end_time": end_time,
-                "zone_offset": zone_offset,
-                "duration_seconds": duration_seconds,
-                "source": {"provider": provider, "device": device},
-                "calories_kcal": calories_kcal,
-                "distance_meters": distance_meters,
-                "avg_heart_rate_bpm": avg_heart_rate_bpm,
-                "max_heart_rate_bpm": max_heart_rate_bpm,
-                "avg_pace_sec_per_km": avg_pace_sec_per_km,
-                "elevation_gain_meters": elevation_gain_meters,
-            },
-        },
-        idempotency_key=f"workout.created.{record_id}",
+        record_id=record_id,
+        user_id=user_id,
+        provider=provider,
+        device=device,
+        workout_type=workout_type,
+        start_time=start_time,
+        end_time=end_time,
+        zone_offset=zone_offset,
+        duration_seconds=duration_seconds,
+        calories_kcal=calories_kcal,
+        distance_meters=distance_meters,
+        avg_heart_rate_bpm=avg_heart_rate_bpm,
+        max_heart_rate_bpm=max_heart_rate_bpm,
+        elevation_gain_meters=elevation_gain_meters,
+        avg_pace_sec_per_km=avg_pace_sec_per_km,
+    )
+
+
+def on_workout_updated(
+    *,
+    record_id: UUID,
+    user_id: UUID,
+    provider: str,
+    device: str | None,
+    workout_type: str | None,
+    start_time: str,
+    end_time: str,
+    zone_offset: str | None,
+    duration_seconds: float | None,
+    calories_kcal: float | None = None,
+    distance_meters: float | None = None,
+    avg_heart_rate_bpm: int | None = None,
+    max_heart_rate_bpm: int | None = None,
+    elevation_gain_meters: float | None = None,
+    avg_pace_sec_per_km: int | None = None,
+) -> None:
+    """The same workout, corrected or restored - identical payload to created."""
+    _emit_workout_event(
+        WebhookEventType.WORKOUT_UPDATED,
+        record_id=record_id,
+        user_id=user_id,
+        provider=provider,
+        device=device,
+        workout_type=workout_type,
+        start_time=start_time,
+        end_time=end_time,
+        zone_offset=zone_offset,
+        duration_seconds=duration_seconds,
+        calories_kcal=calories_kcal,
+        distance_meters=distance_meters,
+        avg_heart_rate_bpm=avg_heart_rate_bpm,
+        max_heart_rate_bpm=max_heart_rate_bpm,
+        elevation_gain_meters=elevation_gain_meters,
+        avg_pace_sec_per_km=avg_pace_sec_per_km,
+    )
+
+
+def on_workout_deleted(
+    *,
+    record_id: UUID,
+    user_id: UUID,
+    provider: str,
+    data_source_id: UUID | None,
+    external_id: str | None,
+    deleted_at: str,
+) -> None:
+    """The source says this workout is gone. The id stays valid - it may come back."""
+    data = {
+        "id": str(record_id),
+        "user_id": str(user_id),
+        "external_id": external_id,
+        "data_source_id": str(data_source_id) if data_source_id else None,
+        "source": {"provider": provider},
+        "deleted_at": deleted_at,
+    }
+    _dispatch(
+        WebhookEventType.WORKOUT_DELETED,
+        {"type": WebhookEventType.WORKOUT_DELETED, "data": data},
+        idempotency_key=_workout_payload_key(WebhookEventType.WORKOUT_DELETED, record_id, data),
         channels=[f"user.{user_id}"],
     )
 

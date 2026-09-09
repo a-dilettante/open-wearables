@@ -479,17 +479,34 @@ class ImportService:
             # Flatten all time series samples from all workouts into a single list
             time_series_samples = [sample for _, _, samples in workout_bundles for sample in samples]
 
-            # Bulk create records - returns only IDs that were actually inserted
-            inserted_ids = self.event_record_service.bulk_create(db_session, records)
+            # Upsert records. A workout that already exists keeps its id, so the
+            # detail has to follow the persisted id rather than the one minted
+            # for this batch (which was never inserted).
+            upsert = self.event_record_service.bulk_create(db_session, records)
             db_session.flush()
 
-            # Filter details to only those records that were actually inserted (avoid FK violation)
-            details_to_insert = [details_by_id[rid] for rid in inserted_ids if rid in details_by_id]
+            details_by_persisted_id: dict[UUID, EventRecordDetailCreate] = {}
+            for record_id in upsert.persisted_ids:
+                detail = details_by_id.get(record_id)
+                if detail is not None:
+                    details_by_persisted_id[record_id] = detail
+            for minted_id, persisted_id in upsert.id_map.items():
+                detail = details_by_id.get(minted_id)
+                if detail is not None:
+                    details_by_persisted_id[persisted_id] = detail.model_copy(update={"record_id": persisted_id})
+            details_to_insert = list(details_by_persisted_id.values())
 
+            existing_ids = {*upsert.updated_ids, *upsert.unchanged_ids}
             # Bulk create details (requires event_record to exist due to FK)
             if details_to_insert:
-                self.event_record_service.bulk_create_details(db_session, details_to_insert, detail_type="workout")
-            workouts_saved = len(inserted_ids)
+                self.event_record_service.bulk_create_details(
+                    db_session,
+                    details_to_insert,
+                    detail_type="workout",
+                    existing_record_ids=existing_ids,
+                    changed_record_ids=set(upsert.updated_ids),
+                )
+            workouts_saved = len(upsert.inserted_ids)
 
             # Bulk create time series samples
             if time_series_samples:

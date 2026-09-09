@@ -17,7 +17,7 @@ from uuid import UUID, uuid4
 from sqlalchemy.exc import IntegrityError
 
 from app.constants.workout_types import get_unified_apple_workout_type_sdk
-from app.database import DbSession
+from app.database import INCLUDE_DELETED, DbSession
 from app.models import DataSource, EventRecord, WorkoutDetails, WorkoutSourceIdentity
 from app.repositories.workout_source_identity_repository import WorkoutSourceIdentityRepository
 from app.schemas.workout_owned_detail import FailureReason, IdentityEnvelope, TombstoneIdentity
@@ -80,11 +80,17 @@ def resolve(
     identity: ResolvableIdentity,
     candidate_data_source_ids: list[UUID],
     preferred_data_source_id: UUID | None = None,
+    include_deleted: bool = False,
 ) -> ResolvedIdentity | IdentityFailure | None:
     """Find the workout this identity refers to, without creating anything.
 
     Returns ``None`` when nothing matches - the caller decides whether that
     means "create it" (an upload) or "already gone" (a tombstone).
+
+    A tombstoned workout is "nothing" by default, so a repeated tombstone is a
+    no-op. An upload passes ``include_deleted`` because a source that sends
+    detail for a workout it previously deleted is restoring it, and restoring it
+    onto its original id is the whole point of keeping the row.
     """
     if identity.healthkit_sync_identifier:
         matches = repository.by_sync_identifier(
@@ -97,7 +103,7 @@ def resolve(
         if isinstance(chosen, IdentityFailure):
             return chosen
         if chosen is not None:
-            return _from_identity_row(db_session, chosen)
+            return _from_identity_row(db_session, chosen, include_deleted)
 
     if identity.healthkit_workout_uuid:
         matches = repository.by_workout_uuid(db_session, candidate_data_source_ids, identity.healthkit_workout_uuid)
@@ -105,12 +111,12 @@ def resolve(
         if isinstance(chosen, IdentityFailure):
             return chosen
         if chosen is not None:
-            return _from_identity_row(db_session, chosen)
+            return _from_identity_row(db_session, chosen, include_deleted)
 
         # A workout imported before identities existed carries the HealthKit
         # UUID as its external id.
         records = repository.event_records_by_external_id(
-            db_session, candidate_data_source_ids, identity.healthkit_workout_uuid
+            db_session, candidate_data_source_ids, identity.healthkit_workout_uuid, include_deleted
         )
         if len(records) > 1:
             return IdentityFailure(
@@ -123,10 +129,22 @@ def resolve(
     return None
 
 
-def _from_identity_row(db_session: DbSession, row: WorkoutSourceIdentity) -> ResolvedIdentity | IdentityFailure:
-    event_record = db_session.get(EventRecord, row.event_record_id)
+def _from_identity_row(
+    db_session: DbSession,
+    row: WorkoutSourceIdentity,
+    include_deleted: bool = False,
+) -> ResolvedIdentity | IdentityFailure | None:
+    event_record = (
+        db_session.query(EventRecord)
+        .filter(EventRecord.id == row.event_record_id)
+        .execution_options(**{INCLUDE_DELETED: True})
+        .one_or_none()
+    )
     if event_record is None:
         return IdentityFailure(FailureReason.IDENTITY_CONFLICT, "stored identity points at a missing workout")
+    if event_record.deleted_at is not None and not include_deleted:
+        # Tombstoned: the identity is remembered, the workout is gone.
+        return None
     return ResolvedIdentity(event_record=event_record, identity_row=row, created=False)
 
 

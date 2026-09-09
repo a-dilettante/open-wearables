@@ -2,10 +2,10 @@ from uuid import UUID
 from datetime import datetime
 from typing import TYPE_CHECKING
 
-from sqlalchemy import Index
+from sqlalchemy import Index, text
 from sqlalchemy.orm import Mapped, QueryableAttribute, relationship
 
-from app.database import BaseDbModel
+from app.database import BaseDbModel, SoftDeletable
 from app.mappings import (
     FKDataSource,
     PrimaryKey,
@@ -21,11 +21,23 @@ if TYPE_CHECKING:
     from app.models.menstrual_cycle_details import MenstrualCycleDetails
 
 
-class EventRecord(BaseDbModel):
+class EventRecord(SoftDeletable, BaseDbModel):
     __tablename__ = "event_record"
     __table_args__ = (
         Index("ix_event_record_source_category", "data_source_id", "category"),
         Index("ix_event_record_source_time", "data_source_id", "start_datetime", "end_datetime", unique=True),
+        # The identity the source owns. (data_source, start, end) is a time
+        # window and cannot survive a provider correction that moves the window,
+        # so the external id (for Apple, the HealthKit workout UUID) is the
+        # stronger key whenever the source supplies one. Partial because most
+        # rows predate identity capture and NULLs must stay distinct.
+        Index(
+            "uq_event_record_source_external_id",
+            "data_source_id",
+            "external_id",
+            unique=True,
+            postgresql_where=text("external_id IS NOT NULL"),
+        ),
     )
 
     id: Mapped[PrimaryKey[UUID]]

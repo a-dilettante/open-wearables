@@ -1,0 +1,232 @@
+"""The (data_source, external_id) identity index and the data fix that precedes it."""
+
+import importlib.util
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from uuid import UUID, uuid4
+
+import pytest
+from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from app.database import INCLUDE_DELETED
+from app.models import EventRecord
+from app.repositories.event_record_repository import EventRecordRepository
+from app.schemas.model_crud.activities import EventRecordCreate
+from tests.factories import DataSourceFactory
+
+MIGRATION = (
+    Path(__file__).resolve().parents[2]
+    / "migrations"
+    / "versions"
+    / "2026_09_08_1000-event_record_identity_and_tombstone.py"
+)
+INDEX = "uq_event_record_source_external_id"
+INDEX_SQL = text(
+    f"CREATE UNIQUE INDEX {INDEX} ON event_record (data_source_id, external_id) "
+    "WHERE external_id IS NOT NULL"
+)
+
+
+def _dedupe_statement() -> object:
+    spec = importlib.util.spec_from_file_location("event_record_identity_migration", MIGRATION)
+    assert spec is not None
+    assert spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.DEDUPE_DUPLICATE_EXTERNAL_IDS
+
+
+def _record(
+    db: Session,
+    data_source_id: object,
+    external_id: str | None,
+    created_at: datetime,
+    start: datetime = datetime(2025, 3, 25, 17, 27, tzinfo=timezone.utc),
+) -> EventRecord:
+    record = EventRecord(
+        id=uuid4(),
+        external_id=external_id,
+        data_source_id=data_source_id,
+        category="workout",
+        type="running",
+        source_name="Apple Watch",
+        duration_seconds=600,
+        start_datetime=start,
+        end_datetime=start + timedelta(minutes=10),
+        created_at=created_at,
+    )
+    db.add(record)
+    return record
+
+
+class TestExternalIdIsUnique:
+    def test_two_rows_cannot_share_one_external_id_on_a_data_source(self, db: Session) -> None:
+        data_source = DataSourceFactory(source="apple")
+        _record(db, data_source.id, "SHARED-UUID", datetime(2025, 3, 25, tzinfo=timezone.utc))
+        db.flush()
+
+        duplicate = EventRecord(
+            id=uuid4(),
+            external_id="SHARED-UUID",
+            data_source_id=data_source.id,
+            category="workout",
+            type="running",
+            source_name="Apple Watch",
+            duration_seconds=600,
+            start_datetime=datetime(2025, 3, 26, 17, 27, tzinfo=timezone.utc),
+            end_datetime=datetime(2025, 3, 26, 17, 37, tzinfo=timezone.utc),
+        )
+        db.add(duplicate)
+        with pytest.raises(IntegrityError):
+            db.flush()
+        db.rollback()
+
+    def test_rows_without_an_external_id_are_unconstrained(self, db: Session) -> None:
+        data_source = DataSourceFactory(source="apple")
+        for offset in (0, 1):
+            db.add(
+                EventRecord(
+                    id=uuid4(),
+                    external_id=None,
+                    data_source_id=data_source.id,
+                    category="workout",
+                    type="running",
+                    source_name="Apple Watch",
+                    duration_seconds=600,
+                    start_datetime=datetime(2025, 3, 25 + offset, 17, 27, tzinfo=timezone.utc),
+                    end_datetime=datetime(2025, 3, 25 + offset, 17, 37, tzinfo=timezone.utc),
+                )
+            )
+        db.flush()
+
+
+class TestMigrationDedupe:
+    """The index cannot be created on a database that already holds duplicates."""
+
+    def test_dedupe_keeps_the_oldest_row_and_lets_the_index_build(self, db: Session) -> None:
+        data_source = DataSourceFactory(source="apple")
+        db.execute(text(f"DROP INDEX IF EXISTS {INDEX}"))
+
+        oldest = _record(db, data_source.id, "DUP", datetime(2025, 3, 1, tzinfo=timezone.utc))
+        newer = EventRecord(
+            id=uuid4(),
+            external_id="DUP",
+            data_source_id=data_source.id,
+            category="workout",
+            type="running",
+            source_name="Apple Watch",
+            duration_seconds=600,
+            start_datetime=datetime(2025, 3, 26, 17, 27, tzinfo=timezone.utc),
+            end_datetime=datetime(2025, 3, 26, 17, 37, tzinfo=timezone.utc),
+            created_at=datetime(2025, 3, 9, tzinfo=timezone.utc),
+        )
+        db.add(newer)
+        db.flush()
+
+        db.execute(_dedupe_statement())
+        db.execute(INDEX_SQL)
+        # The dedupe runs as raw SQL, so the identity map still holds the values
+        # loaded before it; read the database, not the stale in-memory copies.
+        db.expire_all()
+
+        survivors = db.query(EventRecord).filter(EventRecord.external_id == "DUP").all()
+        assert [record.id for record in survivors] == [oldest.id]
+
+        tombstoned = (
+            db.query(EventRecord)
+            .filter(EventRecord.id == newer.id)
+            .execution_options(**{INCLUDE_DELETED: True})
+            .one()
+        )
+        assert tombstoned.deleted_at is not None, "a duplicate is tombstoned, never destroyed"
+        assert tombstoned.external_id is None, "identity belongs to the surviving row"
+
+
+class TestInBatchDuplicates:
+    """Two rows in one batch that are the same workout must not reach one INSERT twice.
+
+    Postgres refuses an ``ON CONFLICT DO UPDATE`` that would touch the same row
+    twice, so an unguarded batch fails outright rather than deduplicating.
+    """
+
+    def _creator(
+        self,
+        data_source: object,
+        external_id: str | None,
+        start: datetime,
+        *,
+        record_id: UUID | None = None,
+        duration_seconds: int = 600,
+    ) -> EventRecordCreate:
+        return EventRecordCreate(
+            id=record_id or uuid4(),
+            external_id=external_id,
+            user_id=data_source.user_id,  # ty:ignore[unresolved-attribute]
+            provider="apple",
+            source=data_source.source,  # ty:ignore[unresolved-attribute]
+            device_model=data_source.device_model,  # ty:ignore[unresolved-attribute]
+            category="workout",
+            type="running",
+            source_name="Apple Watch",
+            duration_seconds=duration_seconds,
+            start_datetime=start,
+            end_datetime=start + timedelta(minutes=10),
+        )
+
+    def test_the_same_workout_uuid_twice_in_one_batch_writes_one_row(self, db: Session) -> None:
+        data_source = DataSourceFactory(source="apple")
+        repository = EventRecordRepository(EventRecord)
+        start = datetime(2025, 4, 1, 6, 0, tzinfo=timezone.utc)
+
+        first = self._creator(data_source, "HK-UUID-DUP", start)
+        # The later occurrence is the newer version of the same session.
+        second = self._creator(data_source, "HK-UUID-DUP", start, duration_seconds=900)
+
+        result = repository.bulk_create(db, [first, second])
+        db.flush()
+
+        assert len(result.inserted_ids) == 1
+        surviving_id = result.inserted_ids[0]
+        assert surviving_id == first.id
+        # Both detail payloads have to be able to find the row that was written.
+        assert result.id_map[second.id] == surviving_id
+
+        rows = db.query(EventRecord).filter_by(data_source_id=data_source.id).all()  # ty:ignore[unresolved-attribute]
+        assert len(rows) == 1
+        assert rows[0].duration_seconds == 900, "the last occurrence's values win"
+
+    def test_three_duplicates_of_an_existing_record_insert_nothing_and_all_map(self, db: Session) -> None:
+        data_source = DataSourceFactory(source="apple")
+        repository = EventRecordRepository(EventRecord)
+        start = datetime(2025, 4, 2, 6, 0, tzinfo=timezone.utc)
+
+        existing = _record(db, data_source.id, "HK-UUID-EXISTS", datetime(2025, 4, 2, tzinfo=timezone.utc), start=start)
+        db.flush()
+
+        creators = [self._creator(data_source, "HK-UUID-EXISTS", start) for _ in range(3)]
+        result = repository.bulk_create(db, creators)
+        db.flush()
+
+        assert result.inserted_ids == []
+        assert {*result.updated_ids, *result.unchanged_ids} == {existing.id}
+        assert {creator.id: result.id_map.get(creator.id) for creator in creators} == {
+            creator.id: existing.id for creator in creators
+        }
+        assert db.query(EventRecord).filter_by(data_source_id=data_source.id).count() == 1
+
+    def test_the_same_window_twice_without_an_external_id_writes_one_row(self, db: Session) -> None:
+        data_source = DataSourceFactory(source="apple")
+        repository = EventRecordRepository(EventRecord)
+        start = datetime(2025, 4, 3, 6, 0, tzinfo=timezone.utc)
+
+        first = self._creator(data_source, None, start)
+        second = self._creator(data_source, None, start, duration_seconds=900)
+
+        result = repository.bulk_create(db, [first, second])
+        db.flush()
+
+        assert len(result.inserted_ids) == 1
+        assert result.id_map[second.id] == first.id
+        assert db.query(EventRecord).filter_by(data_source_id=data_source.id).count() == 1

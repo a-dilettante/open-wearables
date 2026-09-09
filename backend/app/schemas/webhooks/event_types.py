@@ -3,7 +3,9 @@
 Each value follows the Svix convention: ``<resource>.<action>``.
 Keep in sync with the init script that registers them with the Svix server.
 
-All events use the ``created`` action — there is no update/patch flow.
+Most events use the ``created`` action. Workouts additionally emit ``updated``
+and ``deleted``, because a workout keeps its identity across a source
+correction, a deletion and a later restore.
 
 **Two-level hierarchy:**
 - *Group events* (e.g. ``heart_rate.created``) fire for any sample belonging to
@@ -38,6 +40,8 @@ class WebhookEventType(StrEnum):
     # EventRecord-based (discrete sessions)
     # -------------------------------------------------------------------------
     WORKOUT_CREATED = "workout.created"
+    WORKOUT_UPDATED = "workout.updated"
+    WORKOUT_DELETED = "workout.deleted"
     WORKOUT_DETAIL_UPDATED = "workout.detail.updated"
     SLEEP_CREATED = "sleep.created"
     MENSTRUAL_CYCLE_CREATED = "menstrual_cycle.created"
@@ -204,6 +208,14 @@ EVENT_TYPE_DESCRIPTIONS: dict[WebhookEventType, str] = {
     WebhookEventType.SYNC_COMPLETED: "A sync run completed successfully (terminal state).",
     WebhookEventType.SYNC_FAILED: "A sync run failed (terminal state, includes error message).",
     WebhookEventType.WORKOUT_CREATED: "A new workout session was saved.",
+    WebhookEventType.WORKOUT_UPDATED: (
+        "An existing workout session was corrected in place, or restored after having been deleted. "
+        "The id is the same one the workout.created event carried."
+    ),
+    WebhookEventType.WORKOUT_DELETED: (
+        "The source reported a workout as deleted. The record is tombstoned, not destroyed: a later "
+        "re-upload of the same source workout restores it under the same id."
+    ),
     WebhookEventType.WORKOUT_DETAIL_UPDATED: "Published owned detail for a workout was updated.",
     WebhookEventType.SLEEP_CREATED: "A new (or merged) sleep session was saved.",
     WebhookEventType.MENSTRUAL_CYCLE_CREATED: "A new menstrual cycle record was saved.",
