@@ -20,7 +20,7 @@ MIGRATION = (
     Path(__file__).resolve().parents[2]
     / "migrations"
     / "versions"
-    / "2026_09_08_1000-event_record_identity_and_tombstone.py"
+    / "2026_09_08_1000-event_record_identity_tombstone.py"
 )
 INDEX = "uq_event_record_source_external_id"
 INDEX_SQL = text(
