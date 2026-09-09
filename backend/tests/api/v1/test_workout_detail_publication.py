@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 from starlette.testclient import TestClient
 
 from app.config import settings
+from app.database import INCLUDE_DELETED
 from app.models import (
     DataSource,
     EventRecord,
@@ -24,6 +25,7 @@ from app.models import (
 from app.repositories.data_source_repository import DataSourceRepository
 from app.schemas.enums import ProviderName
 from app.services.sdk_token_service import create_sdk_user_token
+from app.services.workout_owned_detail.reads import OwnedDetailReadService
 from tests.api.v1.workout_detail_builders import (
     WORKOUT_END,
     WORKOUT_START,
@@ -167,6 +169,9 @@ class TestGenerations:
             "replaced_families",
             "carried_families",
             "schema_version",
+            "provider",
+            "deleted",
+            "user_id",
         }
 
     def test_a_noop_publishes_no_revision_event(self, api: UploadApi, db: Session) -> None:
@@ -228,11 +233,24 @@ class TestIdentityResolution:
         assert db.query(WorkoutDetailGeneration).one().event_record_id == legacy.id
 
     def test_ambiguous_external_id_fails_rather_than_guessing(
-        self, api: UploadApi, db: Session, apple_source: DataSource
+        self, api: UploadApi, db: Session, user: User, apple_source: DataSource
     ) -> None:
-        for offset in (0, 1):
+        # Two rows on ONE data source can no longer share an external id - the
+        # partial unique index rejects that outright (see
+        # tests/repositories/test_event_record_identity.py). Ambiguity survives
+        # only across data sources: the same HealthKit UUID legacy-imported
+        # under two of the user's Apple sources, which the index cannot see.
+        second_source = DataSourceRepository().ensure_data_source(
+            db,
+            user_id=user.id,
+            provider=ProviderName.APPLE,
+            device_model="Watch6,2",
+            source="Other Watch",
+            original_source_name="Other Watch",
+        )
+        for offset, source in enumerate((apple_source, second_source)):
             EventRecordFactory(
-                data_source=apple_source,
+                data_source=source,
                 category="workout",
                 external_id=WORKOUT_UUID,
                 start_datetime=WORKOUT_START + timedelta(hours=offset),
@@ -363,19 +381,41 @@ class TestTombstones:
             "deleted_at": (WORKOUT_END + timedelta(hours=1)).isoformat(),
         }
 
-    def test_deletion_cascades_and_the_event_survives(self, api: UploadApi, db: Session) -> None:
+    def test_deletion_tombstones_the_event_and_hides_everything_it_owns(
+        self, api: UploadApi, db: Session, user: User
+    ) -> None:
         api.publish("upload-tomb-0001", build_upload(heart_rate_chunks=_hr(), route_chunks=_route()))
         assert db.query(WorkoutDetailGeneration).count() == 1
 
-        response = api.tombstone(self._tombstone())
+        with patch("app.services.workout_owned_detail.service.on_workout_deleted") as deleted_event:
+            response = api.tombstone(self._tombstone())
         assert response.status_code == 200
         assert response.json() == {"state": "deleted"}
 
+        # The workout is gone from every default read...
         assert db.query(EventRecord).filter_by(category="workout").count() == 0
-        assert db.query(WorkoutDetailGeneration).count() == 0
-        assert db.query(WorkoutStreamManifest).count() == 0
-        assert db.query(WorkoutRouteManifest).count() == 0
-        assert db.query(WorkoutSourceIdentity).count() == 0
+        tombstoned = (
+            db.query(EventRecord)
+            .filter_by(category="workout")
+            .execution_options(**{INCLUDE_DELETED: True})
+            .one()
+        )
+        assert tombstoned.deleted_at is not None
+        assert OwnedDetailReadService().resolve(db, user.id, tombstoned.id) is None
+
+        # ...but nothing it owns was destroyed, so the same workout can come
+        # back under the same id instead of forking a duplicate.
+        assert db.query(WorkoutDetailGeneration).count() == 1
+        assert db.query(WorkoutStreamManifest).count() == 1
+        assert db.query(WorkoutRouteManifest).count() == 1
+        assert db.query(WorkoutSourceIdentity).count() == 1
+
+        assert deleted_event.call_count == 1
+        announced = deleted_event.call_args.kwargs
+        assert announced["record_id"] == tombstoned.id
+        assert announced["external_id"] == WORKOUT_UUID
+        assert announced["data_source_id"] == tombstoned.data_source_id
+        assert announced["deleted_at"]
 
         deletion = db.query(WorkoutDetailRevisionOutbox).filter_by(event_type="deleted").one()
         assert deletion.event_record_id is None
@@ -383,12 +423,26 @@ class TestTombstones:
         assert deletion.payload["generation_number"] == 1
         assert "identity_hash_prefix" in deletion.payload
 
-    def test_the_publication_event_also_survives_the_cascade(self, api: UploadApi, db: Session) -> None:
+    def test_a_re_upload_revives_the_same_workout(self, api: UploadApi, db: Session) -> None:
+        api.publish("upload-tomb-0005", build_upload(heart_rate_chunks=_hr()))
+        original_id = db.query(EventRecord).filter_by(category="workout").one().id
+        api.tombstone(self._tombstone())
+
+        with patch("app.services.workout_owned_detail.service.event_record_service") as records:
+            republished = api.publish("upload-tomb-0006", build_upload(heart_rate_chunks=_hr()))
+
+        assert republished.json()["state"] == "published"
+        revived = db.query(EventRecord).filter_by(category="workout").one()
+        assert revived.id == original_id, "a restore must not mint a new id"
+        assert revived.deleted_at is None
+        records.emit_workout_lifecycle_event.assert_called_once()
+        assert records.emit_workout_lifecycle_event.call_args.args[1:] == (original_id, "updated")
+
+    def test_the_publication_event_survives_the_tombstone(self, api: UploadApi, db: Session) -> None:
         api.publish("upload-tomb-0002", build_upload(heart_rate_chunks=_hr()))
         api.tombstone(self._tombstone())
 
         published = db.query(WorkoutDetailRevisionOutbox).filter_by(event_type="published").one()
-        assert published.event_record_id is None, "the FK detaches instead of destroying the row"
         assert published.payload["generation_number"] == 1
 
     def test_tombstone_is_idempotent(self, api: UploadApi, db: Session) -> None:
@@ -397,6 +451,28 @@ class TestTombstones:
         assert api.tombstone(self._tombstone()).json() == {"state": "deleted"}
         assert api.tombstone(self._tombstone()).json() == {"state": "not_found"}
         assert db.query(WorkoutDetailRevisionOutbox).filter_by(event_type="deleted").count() == 1
+
+    def test_a_corrected_deletion_time_is_applied_and_re_announced(self, api: UploadApi, db: Session) -> None:
+        """A second tombstone carrying a different deleted_at is a correction, not a replay."""
+        api.publish("upload-tomb-0007", build_upload(heart_rate_chunks=_hr()))
+        assert api.tombstone(self._tombstone()).json() == {"state": "deleted"}
+
+        corrected = self._tombstone()
+        corrected_at = WORKOUT_END + timedelta(hours=3)
+        corrected["deleted_at"] = corrected_at.isoformat()
+
+        with patch("app.services.workout_owned_detail.service.on_workout_deleted") as deleted_event:
+            assert api.tombstone(corrected).json() == {"state": "deleted"}
+
+        record = (
+            db.query(EventRecord)
+            .filter_by(category="workout")
+            .execution_options(**{INCLUDE_DELETED: True})
+            .one()
+        )
+        assert record.deleted_at == corrected_at
+        assert db.query(WorkoutDetailRevisionOutbox).filter_by(event_type="deleted").count() == 2
+        assert deleted_event.call_count == 1
 
     def test_unknown_workout_is_not_found(self, api: UploadApi) -> None:
         response = api.tombstone(self._tombstone("00000000-0000-4000-8000-0000000000cc"))

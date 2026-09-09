@@ -1,5 +1,7 @@
 import contextlib
+from collections.abc import Sequence
 from datetime import datetime, timedelta
+from typing import Any, NamedTuple
 from uuid import UUID
 
 from sqlalchemy import UUID as SQL_UUID
@@ -16,17 +18,27 @@ from sqlalchemy import (
     func,
     lateral,
     literal,
+    literal_column,
+    or_,
     select,
     text,
     true,
     tuple_,
 )
+from sqlalchemy import update as sa_update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Query, selectinload
 
-from app.database import DbSession
-from app.models import DataPointSeries, DataSource, EventRecord, SleepDetails, WorkoutDetails
+from app.database import INCLUDE_DELETED, DbSession
+from app.models import (
+    DataPointSeries,
+    DataSource,
+    EventRecord,
+    SleepDetails,
+    WorkoutDetails,
+    WorkoutSourceIdentity,
+)
 from app.repositories.data_source_repository import DataSourceRepository
 from app.repositories.repositories import CrudRepository
 from app.schemas.enums import ProviderName, SeriesType, get_series_type_id
@@ -40,6 +52,38 @@ from app.utils.pagination import decode_cursor
 
 # Identity tuple: (user_id, device_model, source)
 DataSourceIdentity = tuple[UUID, str | None, str | None]
+
+# Columns a later version of the same workout is allowed to correct. The
+# primary key is deliberately absent: everything downstream references it.
+EVENT_RECORD_UPSERT_COLUMNS = (
+    "external_id",
+    "category",
+    "type",
+    "source_name",
+    "duration_seconds",
+    "start_datetime",
+    "end_datetime",
+    "zone_offset",
+)
+
+
+class EventRecordUpsertResult(NamedTuple):
+    """What a bulk upsert did, split by outcome so callers can react per row.
+
+    ``unchanged_ids`` matters as much as the other two: a replayed batch must
+    not announce a workout that nothing about has changed.
+    """
+
+    inserted_ids: list[UUID]
+    updated_ids: list[UUID]
+    unchanged_ids: list[UUID]
+    # Requested id -> persisted id, for rows that resolved onto an existing
+    # workout. Children (details) must follow the persisted id.
+    id_map: dict[UUID, UUID]
+
+    @property
+    def persisted_ids(self) -> list[UUID]:
+        return [*self.inserted_ids, *self.updated_ids, *self.unchanged_ids]
 
 
 class EventRecordRepository(
@@ -83,13 +127,30 @@ class EventRecordRepository(
         return data_source_id, self.model(**creation_data)
 
     def _fetch_existing(self, db_session: DbSession, data_source_id: UUID, creation: EventRecord) -> EventRecord | None:
-        return (
+        """The row a losing INSERT collided with, on either unique index.
+
+        Tombstoned rows count: they still hold the identity, and a caller that
+        just tried to write the same workout is looking at the same one.
+        """
+        window = (
             db_session.query(self.model)
             .filter(
                 self.model.data_source_id == data_source_id,
                 self.model.start_datetime == creation.start_datetime,
                 self.model.end_datetime == creation.end_datetime,
             )
+            .execution_options(**{INCLUDE_DELETED: True})
+            .one_or_none()
+        )
+        if window is not None or creation.external_id is None:
+            return window
+        return (
+            db_session.query(self.model)
+            .filter(
+                self.model.data_source_id == data_source_id,
+                self.model.external_id == creation.external_id,
+            )
+            .execution_options(**{INCLUDE_DELETED: True})
             .one_or_none()
         )
 
@@ -175,14 +236,161 @@ class EventRecordRepository(
                 return existing
             raise
 
+    def _resolve_existing_records(
+        self,
+        db_session: DbSession,
+        values_list: list[dict[str, Any]],
+    ) -> dict[int, EventRecord]:
+        """Map each pending row onto the workout it is a new version of, if any.
+
+        Precedence, strongest identity first:
+
+        1. ``workout_source_identity`` (data_source, HealthKit workout UUID) -
+           the identity the source itself owns, which survives a corrected time
+           window.
+        2. ``event_record`` (data_source, external_id) - the same UUID as stored
+           on the record before identities were captured separately.
+        3. ``event_record`` (data_source, start, end) - the legacy window key,
+           which is what catches a writer that re-exports the same session under
+           a fresh UUID.
+
+        Tombstoned rows are included on purpose: a re-upload of a workout the
+        source previously deleted revives that row rather than minting a new id.
+        """
+        by_external: dict[tuple[UUID, str | None], list[int]] = {}
+        by_window: dict[tuple[UUID, datetime, datetime], list[int]] = {}
+        for index, values in enumerate(values_list):
+            if values["external_id"]:
+                by_external.setdefault((values["data_source_id"], values["external_id"]), []).append(index)
+            by_window.setdefault(
+                (values["data_source_id"], values["start_datetime"], values["end_datetime"]), []
+            ).append(index)
+
+        resolved: dict[int, EventRecord] = {}
+        claimed: set[UUID] = set()
+
+        def claim(indexes: list[int], record: EventRecord) -> None:
+            if record.id in claimed:
+                return
+            # Every index here shares one identity key, so they are in-batch
+            # duplicates of the same workout and all of them resolve onto the
+            # existing row. Claiming only the first would leave the rest to be
+            # inserted, colliding on the very unique index this resolution
+            # exists to avoid.
+            unresolved = [index for index in indexes if index not in resolved]
+            if not unresolved:
+                return
+            for index in unresolved:
+                resolved[index] = record
+            claimed.add(record.id)
+
+        records_by_id: dict[UUID, EventRecord] = {}
+
+        def load(record_ids: set[UUID]) -> None:
+            missing = record_ids - records_by_id.keys()
+            if not missing:
+                return
+            rows = (
+                db_session.query(self.model)
+                .filter(self.model.id.in_(missing))
+                .execution_options(**{INCLUDE_DELETED: True})
+                .all()
+            )
+            records_by_id.update({row.id: row for row in rows})
+
+        if by_external:
+            identity_rows = (
+                db_session.query(WorkoutSourceIdentity)
+                .filter(tuple_(WorkoutSourceIdentity.data_source_id, WorkoutSourceIdentity.healthkit_workout_uuid).in_(
+                    list(by_external.keys())
+                ))
+                .all()
+            )
+            load({row.event_record_id for row in identity_rows})
+            for row in identity_rows:
+                record = records_by_id.get(row.event_record_id)
+                key = (row.data_source_id, row.healthkit_workout_uuid)
+                if record is not None and key in by_external:
+                    claim(by_external[key], record)
+
+            external_matches = (
+                db_session.query(self.model)
+                .filter(tuple_(self.model.data_source_id, self.model.external_id).in_(list(by_external.keys())))
+                .execution_options(**{INCLUDE_DELETED: True})
+                .all()
+            )
+            for record in external_matches:
+                claim(by_external[(record.data_source_id, record.external_id)], record)
+
+        unresolved_windows = [
+            key for key, indexes in by_window.items() if any(index not in resolved for index in indexes)
+        ]
+        if unresolved_windows:
+            window_matches = (
+                db_session.query(self.model)
+                .filter(
+                    tuple_(self.model.data_source_id, self.model.start_datetime, self.model.end_datetime).in_(
+                        unresolved_windows
+                    )
+                )
+                .execution_options(**{INCLUDE_DELETED: True})
+                .all()
+            )
+            for record in window_matches:
+                claim(by_window[(record.data_source_id, record.start_datetime, record.end_datetime)], record)
+
+        return resolved
+
+    @staticmethod
+    def _dedupe_pending_inserts(
+        pending_inserts: list[dict[str, Any]],
+        id_map: dict[UUID, UUID],
+    ) -> list[dict[str, Any]]:
+        """Collapse rows that would land on the same unique index inside one INSERT.
+
+        Postgres refuses an ``ON CONFLICT DO UPDATE`` that touches the same row
+        twice, so two rows carrying the same ``(data_source, external_id)`` -
+        the same HealthKit workout sent twice in one payload - would fail the
+        whole batch. They are one workout: the last occurrence's field values
+        win (it is the newer version of the same session), the first
+        occurrence's minted id survives, and every collapsed id is mapped onto
+        it so details follow the row that is actually written.
+        """
+        surviving: dict[tuple[Any, ...], dict[str, Any]] = {}
+        order: list[tuple[Any, ...]] = []
+        for values in pending_inserts:
+            if values["external_id"]:
+                key: tuple[Any, ...] = ("external", values["data_source_id"], values["external_id"])
+            else:
+                key = ("window", values["data_source_id"], values["start_datetime"], values["end_datetime"])
+
+            first = surviving.get(key)
+            if first is None:
+                surviving[key] = values
+                order.append(key)
+                continue
+
+            minted = values["id"]
+            surviving[key] = {**values, "id": first["id"]}
+            if minted != first["id"]:
+                id_map[minted] = first["id"]
+
+        return [surviving[key] for key in order]
+
     @handle_exceptions
     def bulk_create(
         self,
         db_session: DbSession,
         creators: list[EventRecordCreate],
-    ) -> list[UUID]:
+    ) -> EventRecordUpsertResult:
+        """Insert new workouts and update the ones that already exist, keeping their ids.
+
+        An event record id is referenced by its detail row, its owned-detail
+        generations and its outgoing webhooks, so a corrected or replayed upload
+        must never re-mint one.
+        """
         if not creators:
-            return []
+            return EventRecordUpsertResult([], [], [], {})
 
         # Group by provider for batch processing
         by_provider: dict[ProviderName, list[EventRecordCreate]] = {}
@@ -206,7 +414,7 @@ class EventRecordRepository(
             )
             identity_to_source_id.update(batch_result)
 
-        values_list = []
+        values_list: list[dict[str, Any]] = []
         for creator in creators:
             identity: DataSourceIdentity = (creator.user_id, creator.device_model, creator.source)
             source_id = identity_to_source_id.get(identity)
@@ -230,24 +438,173 @@ class EventRecordRepository(
             )
 
         if not values_list:
-            return []
+            return EventRecordUpsertResult([], [], [], {})
 
-        # 3. Batch insert with ON CONFLICT DO NOTHING
-        # Chunk to stay under PostgreSQL's 65535 parameter limit (10 params/row → max ~6553 rows)
-        chunk_size = 6_500
-        inserted_ids: set[UUID] = set()
-        for i in range(0, len(values_list), chunk_size):
-            chunk = values_list[i : i + chunk_size]
-            stmt = (
-                insert(self.model)
-                .values(chunk)
-                .on_conflict_do_nothing(index_elements=["data_source_id", "start_datetime", "end_datetime"])
+        # 3. Resolve identity first so an existing workout is updated in place
+        #    rather than colliding on one of the two unique indexes.
+        existing_by_index = self._resolve_existing_records(db_session, values_list)
+
+        updated_ids: list[UUID] = []
+        unchanged_ids: list[UUID] = []
+        id_map: dict[UUID, UUID] = {}
+        pending_inserts: list[dict[str, Any]] = []
+        for index, values in enumerate(values_list):
+            existing = existing_by_index.get(index)
+            if existing is None:
+                pending_inserts.append(values)
+                continue
+
+            if values["id"] != existing.id:
+                id_map[values["id"]] = existing.id
+
+            changes = {
+                column: values[column]
+                for column in EVENT_RECORD_UPSERT_COLUMNS
+                if values[column] != getattr(existing, column)
+            }
+            revived = existing.deleted_at is not None
+            if not changes and not revived:
+                unchanged_ids.append(existing.id)
+                continue
+
+            db_session.execute(
+                sa_update(self.model).where(self.model.id == existing.id).values(**changes, deleted_at=None)
             )
-            result = db_session.execute(stmt.returning(self.model.id))
-            inserted_ids.update(row[0] for row in result.fetchall())
+            updated_ids.append(existing.id)
+
+        # 4. Batch insert. ON CONFLICT is the race backstop only - a conflict
+        #    here means a concurrent writer inserted the same workout between the
+        #    resolution above and this statement, so the winner's row is updated
+        #    and its id (not the one we minted) is what the caller must use.
+        pending_inserts = self._dedupe_pending_inserts(pending_inserts, id_map)
+
+        # Chunk to stay under PostgreSQL's 65535 parameter limit (11 params/row → max ~5957 rows)
+        chunk_size = 5_900
+        inserted_ids: list[UUID] = []
+        for i in range(0, len(pending_inserts), chunk_size):
+            chunk = pending_inserts[i : i + chunk_size]
+            with_external = [values for values in chunk if values["external_id"]]
+            without_external = [values for values in chunk if not values["external_id"]]
+
+            minted_by_external = {(values["data_source_id"], values["external_id"]): values["id"] for values in chunk}
+
+            if with_external:
+                stmt = insert(self.model).values(with_external)
+                stmt = stmt.on_conflict_do_update(
+                    index_elements=["data_source_id", "external_id"],
+                    index_where=text("external_id IS NOT NULL"),
+                    set_={
+                        **{column: stmt.excluded[column] for column in EVENT_RECORD_UPSERT_COLUMNS},
+                        "deleted_at": None,
+                    },
+                )
+                result = db_session.execute(
+                    stmt.returning(
+                        self.model.id,
+                        self.model.data_source_id,
+                        self.model.external_id,
+                        literal_column("xmax = 0").label("was_inserted"),
+                    )
+                )
+                for record_id, data_source_id, external_id, was_inserted in result.fetchall():
+                    (inserted_ids if was_inserted else updated_ids).append(record_id)
+                    minted = minted_by_external.get((data_source_id, external_id))
+                    if minted is not None and minted != record_id:
+                        id_map[minted] = record_id
+
+            if without_external:
+                minted_by_window = {
+                    (values["data_source_id"], values["start_datetime"], values["end_datetime"]): values["id"]
+                    for values in without_external
+                }
+                stmt = (
+                    insert(self.model)
+                    .values(without_external)
+                    .on_conflict_do_nothing(index_elements=["data_source_id", "start_datetime", "end_datetime"])
+                )
+                result = db_session.execute(
+                    stmt.returning(
+                        self.model.id,
+                        self.model.data_source_id,
+                        self.model.start_datetime,
+                        self.model.end_datetime,
+                    )
+                )
+                returned_windows: set[tuple[UUID, datetime, datetime]] = set()
+                for record_id, data_source_id, start_datetime, end_datetime in result.fetchall():
+                    inserted_ids.append(record_id)
+                    returned_windows.add((data_source_id, start_datetime, end_datetime))
+
+                # DO NOTHING returns nothing for a row a concurrent writer inserted
+                # between the identity resolution above and this statement. Without
+                # this lookup the minted id would be handed back to the caller and
+                # its details would be written against a row that does not exist.
+                unmapped = [key for key in minted_by_window if key not in returned_windows]
+                if unmapped:
+                    existing_rows = (
+                        db_session.query(
+                            self.model.id,
+                            self.model.data_source_id,
+                            self.model.start_datetime,
+                            self.model.end_datetime,
+                        )
+                        .filter(
+                            tuple_(
+                                self.model.data_source_id,
+                                self.model.start_datetime,
+                                self.model.end_datetime,
+                            ).in_(unmapped)
+                        )
+                        .execution_options(**{INCLUDE_DELETED: True})
+                        .all()
+                    )
+                    for record_id, data_source_id, start_datetime, end_datetime in existing_rows:
+                        minted = minted_by_window.get((data_source_id, start_datetime, end_datetime))
+                        if minted is None:
+                            continue
+                        unchanged_ids.append(record_id)
+                        if minted != record_id:
+                            id_map[minted] = record_id
         # NOTE: Caller should commit - allows batching multiple operations
 
-        return list(inserted_ids)
+        return EventRecordUpsertResult(inserted_ids, updated_ids, unchanged_ids, id_map)
+
+    def get_with_data_source(
+        self,
+        db_session: DbSession,
+        record_id: UUID,
+        include_deleted: bool = False,
+    ) -> tuple[EventRecord, DataSource] | None:
+        """One record joined to the data source that produced it.
+
+        ``include_deleted`` is what a lifecycle announcement needs: a tombstoned
+        workout still has to be describable when its deletion is published.
+        """
+        query = db_session.query(EventRecord, DataSource).join(
+            DataSource, EventRecord.data_source_id == DataSource.id
+        )
+        if include_deleted:
+            query = query.execution_options(**{INCLUDE_DELETED: True})
+        return query.filter(EventRecord.id == record_id).one_or_none()
+
+    def get_many_with_data_source(
+        self,
+        db_session: DbSession,
+        record_ids: Sequence[UUID],
+    ) -> list[tuple[EventRecord, DataSource]]:
+        """Batch variant of ``get_with_data_source``: one round trip for many records.
+
+        A record whose data source is missing is simply absent from the result,
+        the same way the single-record join returns ``None``.
+        """
+        if not record_ids:
+            return []
+        return (
+            db_session.query(EventRecord, DataSource)
+            .join(DataSource, EventRecord.data_source_id == DataSource.id)
+            .filter(EventRecord.id.in_(record_ids))
+            .all()
+        )
 
     def get_record_with_details(
         self,
@@ -858,6 +1215,69 @@ class EventRecordRepository(
                 }
             )
         return sessions_by_key
+
+    def _source_samples_exist_clause(self, user_id: UUID, source: str, series_type_id: int | None) -> Any:
+        """Correlated EXISTS: this workout's window holds a ``source`` sample for the user.
+
+        ``series_type_id`` narrows the check to one series; ``None`` matches any series.
+
+        Scoped to the workout's **own** data source, not merely to any source of
+        the same name for the user: a reconnected provider mints a fresh
+        ``DataSource``, and matching across them would let a newer connection's
+        samples mask a workout that never received its streams.
+        """
+        sample_source = DataSource.__table__.alias(f"sample_source_{series_type_id if series_type_id else 'any'}")
+        conditions = [
+            sample_source.c.id == self.model.data_source_id,
+            sample_source.c.user_id == user_id,
+            sample_source.c.source == source,
+            DataPointSeries.recorded_at >= self.model.start_datetime,
+            DataPointSeries.recorded_at <= self.model.end_datetime,
+        ]
+        if series_type_id is not None:
+            conditions.append(DataPointSeries.series_type_definition_id == series_type_id)
+        return (
+            select(literal(1))
+            .select_from(DataPointSeries)
+            .join(sample_source, DataPointSeries.data_source_id == sample_source.c.id)
+            .where(*conditions)
+            .exists()
+        )
+
+    def get_workouts_missing_source_samples(
+        self,
+        db_session: DbSession,
+        user_id: UUID,
+        source: str,
+        since: datetime,
+        series_type_ids: Sequence[int] | None = None,
+    ) -> list[EventRecord]:
+        """Workouts from ``source`` starting at/after ``since`` that are missing its samples.
+
+        By default a workout counts as "missing samples" when the user has no
+        ``DataPointSeries`` row written by the same ``source`` inside the workout
+        window. Pass ``series_type_ids`` to instead select workouts missing **any**
+        of those specific series — how a back-fill finds workouts ingested before a
+        provider started requesting a stream. Ordered oldest first so a bounded
+        caller back-fills in arrival order.
+        """
+        if series_type_ids:
+            missing = or_(*(~self._source_samples_exist_clause(user_id, source, sid) for sid in series_type_ids))
+        else:
+            missing = ~self._source_samples_exist_clause(user_id, source, None)
+        return (
+            db_session.query(self.model)
+            .join(DataSource, self.model.data_source_id == DataSource.id)
+            .filter(
+                DataSource.user_id == user_id,
+                DataSource.source == source,
+                self.model.category == "workout",
+                self.model.start_datetime >= since,
+                missing,
+            )
+            .order_by(asc(self.model.start_datetime))
+            .all()
+        )
 
     def get_daily_workout_aggregates(
         self,

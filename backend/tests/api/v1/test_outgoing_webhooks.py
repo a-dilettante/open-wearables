@@ -29,6 +29,8 @@ from app.services.outgoing_webhooks.events import (
     on_sleep_created,
     on_timeseries_batch_saved,
     on_workout_created,
+    on_workout_deleted,
+    on_workout_updated,
 )
 from app.utils.security import create_access_token
 from tests.factories import DeveloperFactory
@@ -91,6 +93,87 @@ class TestWebhookEmit:
         assert args[0][1]["data"]["calories_kcal"] == 450.0
         assert args[0][1]["data"]["distance_meters"] == 10000.0
         assert args[0][1]["data"]["avg_heart_rate_bpm"] == 155
+
+    @patch("app.integrations.celery.tasks.emit_webhook_event_task.emit_webhook_event")
+    def test_on_workout_updated_mirrors_created_with_its_own_key(self, mock_task: MagicMock) -> None:
+        uid = uuid4()
+        rid = uuid4()
+        common = {
+            "record_id": rid,
+            "user_id": uid,
+            "provider": "apple",
+            "device": "Watch7,5",
+            "workout_type": "RUNNING",
+            "start_time": "2026-01-01T00:00:00",
+            "end_time": "2026-01-01T01:00:00",
+            "zone_offset": "+01:00",
+            "duration_seconds": 3600,
+            "distance_meters": 10000.0,
+        }
+        on_workout_created(**common)
+        created_call = mock_task.delay.call_args
+        mock_task.delay.reset_mock()
+
+        on_workout_updated(**common)
+        updated_call = mock_task.delay.call_args
+
+        assert updated_call[0][0] == "workout.updated"
+        assert updated_call[0][1]["data"] == {**created_call[0][1]["data"]}, "the payload mirrors workout.created"
+
+        created_key = created_call[1]["idempotency_key"]
+        updated_key = updated_call[1]["idempotency_key"]
+        assert created_key == f"workout.created.{rid}"
+        assert updated_key.startswith(f"workout.updated.{rid}.")
+        assert updated_key != created_key
+
+    @patch("app.integrations.celery.tasks.emit_webhook_event_task.emit_webhook_event")
+    def test_workout_updated_key_tracks_the_revision(self, mock_task: MagicMock) -> None:
+        uid = uuid4()
+        rid = uuid4()
+        common = {
+            "record_id": rid,
+            "user_id": uid,
+            "provider": "apple",
+            "device": "Watch7,5",
+            "workout_type": "RUNNING",
+            "start_time": "2026-01-01T00:00:00",
+            "end_time": "2026-01-01T01:00:00",
+            "zone_offset": "+01:00",
+            "duration_seconds": 3600,
+        }
+        on_workout_updated(**common, distance_meters=10000.0)
+        first = mock_task.delay.call_args[1]["idempotency_key"]
+        on_workout_updated(**common, distance_meters=10000.0)
+        replay = mock_task.delay.call_args[1]["idempotency_key"]
+        on_workout_updated(**common, distance_meters=10500.0)
+        corrected = mock_task.delay.call_args[1]["idempotency_key"]
+
+        assert replay == first, "an identical re-emission stays deduplicated"
+        assert corrected != first, "a real correction must be delivered"
+
+    @patch("app.integrations.celery.tasks.emit_webhook_event_task.emit_webhook_event")
+    def test_on_workout_deleted_dispatches(self, mock_task: MagicMock) -> None:
+        uid = uuid4()
+        rid = uuid4()
+        dsid = uuid4()
+        on_workout_deleted(
+            record_id=rid,
+            user_id=uid,
+            provider="apple",
+            data_source_id=dsid,
+            external_id="801B68D7-F4AA-4A23-BD26-A3BA1BA6B08D",
+            deleted_at="2026-01-02T00:00:00+00:00",
+        )
+        mock_task.delay.assert_called_once()
+        args = mock_task.delay.call_args
+        assert args[0][0] == "workout.deleted"
+        data = args[0][1]["data"]
+        assert data["id"] == str(rid)
+        assert data["user_id"] == str(uid)
+        assert data["data_source_id"] == str(dsid)
+        assert data["external_id"] == "801B68D7-F4AA-4A23-BD26-A3BA1BA6B08D"
+        assert data["deleted_at"] == "2026-01-02T00:00:00+00:00"
+        assert args[1]["idempotency_key"].startswith(f"workout.deleted.{rid}.")
 
     @patch("app.integrations.celery.tasks.emit_webhook_event_task.emit_webhook_event")
     def test_on_sleep_created_dispatches(self, mock_task: MagicMock) -> None:
