@@ -44,6 +44,8 @@ from .register_provider_webhooks_task import register_provider_webhooks
 from .renew_oura_webhooks_task import renew_oura_webhooks
 from .seed_data_task import generate_seed_data
 from .send_email_task import send_invitation_email_task
+from .strava_stream_backfill_task import backfill_strava_streams
+from .strava_stream_retry_task import retry_strava_workout_streams
 from .sync_vendor_data_task import sync_vendor_data
 from .webhook_push_task import process_webhook_push
 from .workout_detail_revision_relay_task import relay_workout_detail_revisions
@@ -81,6 +83,8 @@ __all__ = [
     "generate_seed_data",
     "send_invitation_email_task",
     "process_webhook_push",
+    "backfill_strava_streams",
+    "retry_strava_workout_streams",
     "register_provider_webhooks",
     "renew_oura_webhooks",
     # Outgoing webhooks

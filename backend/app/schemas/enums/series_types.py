@@ -90,6 +90,7 @@ class SeriesType(str, Enum):
     distance_swimming = "distance_swimming"
     distance_downhill_snow_sports = "distance_downhill_snow_sports"
     distance_other = "distance_other"
+    distance = "distance"  # Provider-reported cumulative distance covered during an activity
 
     # =========================================================================
     # ACTIVITY - Walking Metrics (IDs 120-139)
@@ -129,6 +130,7 @@ class SeriesType(str, Enum):
     # Generic Activity Metrics
     workout_effort_score = "workout_effort_score"
     estimated_workout_effort_score = "estimated_workout_effort_score"
+    grade = "grade"  # Terrain gradient along the activity track
 
     # =========================================================================
     # ENVIRONMENTAL (IDs 200-219)
@@ -241,6 +243,7 @@ SERIES_TYPE_DEFINITIONS: list[tuple[int, SeriesType, str]] = [
     (102, SeriesType.distance_swimming, "meters"),
     (103, SeriesType.distance_downhill_snow_sports, "meters"),
     (104, SeriesType.distance_other, "meters"),
+    (105, SeriesType.distance, "meters"),
     # -------------------------------------------------------------------------
     # ACTIVITY - Walking Metrics (IDs 120-139)
     # -------------------------------------------------------------------------
@@ -274,6 +277,7 @@ SERIES_TYPE_DEFINITIONS: list[tuple[int, SeriesType, str]] = [
     (182, SeriesType.speed, "m_per_s"),
     (183, SeriesType.workout_effort_score, "score"),
     (184, SeriesType.estimated_workout_effort_score, "score"),
+    (185, SeriesType.grade, "percent"),
     # -------------------------------------------------------------------------
     # ENVIRONMENTAL (IDs 200-219)
     # -------------------------------------------------------------------------

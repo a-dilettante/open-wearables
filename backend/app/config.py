@@ -111,6 +111,17 @@ class Settings(BaseSettings):
     # data_point_series on workout webhook arrival. Significantly increases DB storage.
     # Per-provider granularity will be added via ProviderSetting in a future release.
     ingest_workout_samples: bool = False
+    # Strava processes uploads asynchronously: the activity webhook can fire before
+    # /activities/{id}/streams has a time axis. When streams are not ready on arrival,
+    # re-fetch after these delays (seconds); one entry per retry, so len() = max retries.
+    strava_stream_retry_delays_seconds: tuple[int, ...] = (60, 300, 1800)
+    # Live (non-historical) pull syncs re-check workouts newer than this many hours
+    # whose source wrote zero samples in the workout window, and ingest their streams.
+    workout_stream_backfill_hours: int = 48
+    # Strava's read rate limit is 100 requests per 15 minutes. The operator-run stream
+    # back-fill spaces its /streams calls over that window so it can never exhaust it.
+    strava_backfill_requests_per_window: int = 100
+    strava_backfill_window_seconds: int = 900
 
     # iOS workout-owned detail (HealthKit routes, quantity streams, workout events and
     # activities uploaded by the OW iOS SDK and stored against the owning workout).
