@@ -182,12 +182,12 @@ class TestBuildWorkoutSamples:
         assert len(samples) == 1
         assert samples[0].value == Decimal("120")
 
-    def test_distance_not_in_samples(
+    def test_distance_stream_is_ingested(
         self,
         strava_workouts: StravaWorkouts,
         db: Session,
     ) -> None:
-        """distance stream is intentionally excluded (no generic SeriesType.distance)."""
+        """distance is ingested as SeriesType.distance (cumulative metres)."""
         user_id = uuid4()
         streams: dict[str, Any] = {
             "time": {"data": [0, 1]},
@@ -197,8 +197,9 @@ class TestBuildWorkoutSamples:
         with patch.object(strava_workouts, "_make_api_request", return_value=streams):
             samples = strava_workouts._build_workout_samples(db, user_id, 98765, _START_DT, _ZONE_OFFSET, _DEVICE_MODEL)
 
-        assert all(s.series_type != SeriesType.distance for s in samples if hasattr(SeriesType, "distance"))
-        assert all(s.series_type == SeriesType.heart_rate for s in samples)
+        distances = [s.value for s in samples if s.series_type == SeriesType.distance]
+        assert distances == [Decimal("0.0"), Decimal("10.0")]
+        assert {s.series_type for s in samples} == {SeriesType.distance, SeriesType.heart_rate}
 
 
 class TestFlagGuard:
@@ -391,11 +392,15 @@ class TestIngestionWiring:
             patch(
                 "app.services.providers.strava.workouts.settings",
                 ingest_workout_samples=True,
+                strava_stream_retry_delays_seconds=(60, 300, 1800),
             ),
             patch.object(strava_workouts, "_make_api_request", return_value=streams_no_time),
             patch("app.services.providers.strava.workouts.timeseries_service") as mock_ts,
+            patch("app.services.providers.strava.workouts.celery_app") as mock_celery,
         ):
             count = strava_workouts._ingest_workout_streams(db, _SAMPLE_ACTIVITY, user_id, record_mock)
 
         mock_ts.bulk_create_samples.assert_not_called()
         assert count == 0
+        # A missing time axis means Strava is still processing: a retry is scheduled.
+        mock_celery.send_task.assert_called_once()

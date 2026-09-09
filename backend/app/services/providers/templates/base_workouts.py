@@ -108,6 +108,16 @@ class BaseWorkoutsTemplate(ABC):
         """
         raise NotImplementedError(f"{self.__class__.__name__} does not support API-based data loading")
 
+    def backfill_missing_streams(self, db: DbSession, user_id: UUID, *, since: datetime) -> int:
+        """Ingest per-sample streams for stored workouts that still have none.
+
+        Providers whose stream endpoint lags workout arrival (e.g. Strava) override
+        this so a live pull sync repairs workouts newer than ``since``. Returns the
+        number of workouts that received samples. Default: nothing to back-fill.
+        """
+        del db, user_id, since
+        return 0
+
     def process_payload(self, db: DbSession, user_id: UUID, payload: Any, source_type: str) -> None:
         """Template method to process a pushed payload (Push flow).
 
