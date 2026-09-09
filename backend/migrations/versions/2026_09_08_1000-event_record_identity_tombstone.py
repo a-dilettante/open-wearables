@@ -1,13 +1,13 @@
 """Give event_record a source-owned identity and a tombstone instead of a delete.
 
-Revision ID: event_record_identity_and_tombstone
+Revision ID: event_record_identity_tombstone
 Revises: sdk_metric_identity_indexes
 """
 
 import sqlalchemy as sa
 from alembic import op
 
-revision = "event_record_identity_and_tombstone"
+revision = "event_record_identity_tombstone"
 down_revision = "sdk_metric_identity_indexes"
 branch_labels = None
 depends_on = None
