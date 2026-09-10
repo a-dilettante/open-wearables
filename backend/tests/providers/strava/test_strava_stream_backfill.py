@@ -143,6 +143,69 @@ class TestBackfillCandidateSelection:
         # Assert — heart rate upserted in place, not duplicated.
         assert _count(db, user.id, SeriesType.heart_rate) == 3
 
+    def test_force_refetches_a_workout_that_already_has_every_series(
+        self, strava_workouts: StravaWorkouts, db: Session
+    ) -> None:
+        """``force`` is the repair path for samples that exist but were stored wrongly.
+
+        The default selection asks "which workouts are missing the route series",
+        which by construction never returns a complete one. A re-ingest after the
+        value column was widened has to reach exactly those.
+        """
+        # Arrange - "modern" already carries heart rate, elevation and GPS.
+        user = UserFactory()
+        source = DataSourceFactory(user=user, provider=ProviderName.STRAVA, source="strava", device_model=_DEVICE_MODEL)
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        EventRecordFactory(data_source=source, external_id="modern", start_datetime=now - timedelta(days=1))
+        with _settings_on(), patch.object(strava_workouts, "_make_api_request", return_value=_ROUTE_STREAMS):
+            assert strava_workouts.ingest_streams_for_activity(db, user.id, "modern").status == "persisted"
+        with _settings_on(), patch.object(strava_workouts, "_make_api_request") as unforced_api:
+            assert (
+                strava_workouts.backfill_route_streams(
+                    db, user.id, since=now - timedelta(days=30), sleep=lambda _: None
+                ).candidates
+                == 0
+            )
+        unforced_api.assert_not_called()
+
+        # Act
+        with (
+            _settings_on(),
+            patch.object(strava_workouts, "_make_api_request", return_value=_ROUTE_STREAMS) as mock_api,
+        ):
+            report = strava_workouts.backfill_route_streams(
+                db, user.id, since=now - timedelta(days=30), force=True, sleep=lambda _: None
+            )
+
+        # Assert - fetched again, upserted in place rather than duplicated.
+        assert report.candidates == 1
+        assert report.fetched == 1
+        assert report.skipped_already_present == 0
+        assert report.samples_written == 12  # heart rate + elevation + latitude + longitude, 3 each
+        assert mock_api.call_count == 1
+        assert "/activities/modern/streams" in mock_api.call_args.args[2]
+        assert _count(db, user.id, SeriesType.latitude) == 3
+
+    def test_force_dry_run_still_makes_no_provider_call(self, strava_workouts: StravaWorkouts, db: Session) -> None:
+        # Arrange
+        user = UserFactory()
+        source = DataSourceFactory(user=user, provider=ProviderName.STRAVA, source="strava", device_model=_DEVICE_MODEL)
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        EventRecordFactory(data_source=source, external_id="modern", start_datetime=now - timedelta(days=1))
+        with _settings_on(), patch.object(strava_workouts, "_make_api_request", return_value=_ROUTE_STREAMS):
+            strava_workouts.ingest_streams_for_activity(db, user.id, "modern")
+
+        # Act
+        with _settings_on(), patch.object(strava_workouts, "_make_api_request") as mock_api:
+            report = strava_workouts.backfill_route_streams(
+                db, user.id, since=now - timedelta(days=30), dry_run=True, force=True, sleep=lambda _: None
+            )
+
+        # Assert - the wider selection is counted, nothing is fetched.
+        assert report.candidates == 1
+        assert report.fetched == 0
+        mock_api.assert_not_called()
+
     def test_second_run_is_a_no_op(self, strava_workouts: StravaWorkouts, db: Session) -> None:
         # Arrange
         user = UserFactory()

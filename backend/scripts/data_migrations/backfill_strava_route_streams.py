@@ -13,11 +13,20 @@ that already have the route series are skipped without a provider call, and the
 Strava has not finished processing is reported as "not ready" and left for a
 later run.
 
+``--force`` widens the run to **every** Strava workout since the cut-off and
+re-fetches it even when the route series are already there. Use it when the
+samples exist but their stored values are wrong -- coordinates ingested while
+``data_point_series.value`` was NUMERIC(10, 3) are quantized to ~100 m, and only
+a re-fetch (the upsert overwrites in place) restores the real precision. It
+spends one Strava request per workout, so it is off by default.
+
 Usage (inside Docker):
     docker compose exec app uv run python scripts/data_migrations/backfill_strava_route_streams.py \\
         --user-id <UUID> --since-days 30 --dry-run
     docker compose exec app uv run python scripts/data_migrations/backfill_strava_route_streams.py \\
         --user-id <UUID> --since-days 30
+    docker compose exec app uv run python scripts/data_migrations/backfill_strava_route_streams.py \\
+        --user-id <UUID> --since-days 30 --force
 """
 
 import argparse
@@ -37,6 +46,11 @@ def parse_args() -> argparse.Namespace:
     group.add_argument("--since-days", type=int, default=30, help="Look back this many days (default: 30)")
     group.add_argument("--since", help="ISO-8601 cut-off, e.g. 2026-08-10T00:00:00Z (overrides --since-days)")
     parser.add_argument("--dry-run", action="store_true", help="Only count candidates; no provider call, no write")
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Re-fetch every workout since the cut-off, including ones that already have the route series",
+    )
     return parser.parse_args()
 
 
@@ -62,9 +76,12 @@ def main() -> int:
         return 2
 
     since = resolve_since(args)
-    print(f"Back-filling Strava route streams for {user_id} since {since.isoformat()} (dry_run={args.dry_run})")
+    print(
+        f"Back-filling Strava route streams for {user_id} since {since.isoformat()} "
+        f"(dry_run={args.dry_run}, force={args.force})"
+    )
     with SessionLocal() as db:
-        report = workouts.backfill_route_streams(db, user_id, since=since, dry_run=args.dry_run)
+        report = workouts.backfill_route_streams(db, user_id, since=since, dry_run=args.dry_run, force=args.force)
 
     for field, value in asdict(report).items():
         print(f"  {field}: {value}")

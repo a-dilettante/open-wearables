@@ -302,9 +302,11 @@ class EventRecordRepository(
         if by_external:
             identity_rows = (
                 db_session.query(WorkoutSourceIdentity)
-                .filter(tuple_(WorkoutSourceIdentity.data_source_id, WorkoutSourceIdentity.healthkit_workout_uuid).in_(
-                    list(by_external.keys())
-                ))
+                .filter(
+                    tuple_(WorkoutSourceIdentity.data_source_id, WorkoutSourceIdentity.healthkit_workout_uuid).in_(
+                        list(by_external.keys())
+                    )
+                )
                 .all()
             )
             load({row.event_record_id for row in identity_rows})
@@ -581,9 +583,7 @@ class EventRecordRepository(
         ``include_deleted`` is what a lifecycle announcement needs: a tombstoned
         workout still has to be describable when its deletion is published.
         """
-        query = db_session.query(EventRecord, DataSource).join(
-            DataSource, EventRecord.data_source_id == DataSource.id
-        )
+        query = db_session.query(EventRecord, DataSource).join(DataSource, EventRecord.data_source_id == DataSource.id)
         if include_deleted:
             query = query.execution_options(**{INCLUDE_DELETED: True})
         return query.filter(EventRecord.id == record_id).one_or_none()
@@ -1266,6 +1266,25 @@ class EventRecordRepository(
             missing = or_(*(~self._source_samples_exist_clause(user_id, source, sid) for sid in series_type_ids))
         else:
             missing = ~self._source_samples_exist_clause(user_id, source, None)
+        return self._source_workouts_query(db_session, user_id, source, since).filter(missing).all()
+
+    def get_workouts_from_source(
+        self,
+        db_session: DbSession,
+        user_id: UUID,
+        source: str,
+        since: datetime,
+    ) -> list[EventRecord]:
+        """Every workout from ``source`` starting at/after ``since``, oldest first.
+
+        The unfiltered counterpart of ``get_workouts_missing_source_samples``: a
+        forced re-ingest revisits workouts whose samples exist but were stored
+        wrongly, which the "missing" predicate by definition never selects.
+        """
+        return self._source_workouts_query(db_session, user_id, source, since).all()
+
+    def _source_workouts_query(self, db_session: DbSession, user_id: UUID, source: str, since: datetime) -> Query:
+        """Base query both back-fill selections share: one user's ``source`` workouts since a cut-off."""
         return (
             db_session.query(self.model)
             .join(DataSource, self.model.data_source_id == DataSource.id)
@@ -1274,10 +1293,8 @@ class EventRecordRepository(
                 DataSource.source == source,
                 self.model.category == "workout",
                 self.model.start_datetime >= since,
-                missing,
             )
             .order_by(asc(self.model.start_datetime))
-            .all()
         )
 
     def get_daily_workout_aggregates(
