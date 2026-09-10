@@ -201,6 +201,30 @@ class TestBuildWorkoutSamples:
         assert distances == [Decimal("0.0"), Decimal("10.0")]
         assert {s.series_type for s in samples} == {SeriesType.distance, SeriesType.heart_rate}
 
+    def test_latlng_keeps_full_coordinate_precision(
+        self,
+        strava_workouts: StravaWorkouts,
+        db: Session,
+    ) -> None:
+        """Coordinates reach the sample unrounded.
+
+        Strava serves 6-7 decimals of degrees. Three would be ~100 m of error,
+        enough to flatten a route into a staircase and zero out GPS-derived pace,
+        so the builder must not quantize on the way in.
+        """
+        user_id = uuid4()
+        streams: dict[str, Any] = {
+            "time": {"data": [0, 1]},
+            "latlng": {"data": [[51.5074123, -0.1277654], [51.5074987, -0.1276321]]},
+        }
+        with patch.object(strava_workouts, "_make_api_request", return_value=streams):
+            samples = strava_workouts._build_workout_samples(db, user_id, 98765, _START_DT, _ZONE_OFFSET, _DEVICE_MODEL)
+
+        latitudes = [s.value for s in samples if s.series_type == SeriesType.latitude]
+        longitudes = [s.value for s in samples if s.series_type == SeriesType.longitude]
+        assert latitudes == [Decimal("51.5074123"), Decimal("51.5074987")]
+        assert longitudes == [Decimal("-0.1277654"), Decimal("-0.1276321")]
+
 
 class TestFlagGuard:
     """Ensure flag OFF prevents any Strava streams API call."""

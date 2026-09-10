@@ -40,6 +40,10 @@ str_255 = Annotated[str, mapped_column(String(255))]
 numeric_5_2 = Annotated[Decimal, mapped_column(Numeric(5, 2))]
 numeric_6_3 = Annotated[Decimal, mapped_column(Numeric(6, 3))]
 numeric_10_3 = Annotated[Decimal, mapped_column(Numeric(10, 3))]
+# Sample values carry raw provider units, including GPS degrees: 3 decimals quantize a
+# coordinate to ~100 m, so the time-series value column keeps 6 (~0.1 m) at the same
+# 7 integer digits.
+numeric_13_6 = Annotated[Decimal, mapped_column(Numeric(13, 6))]
 numeric_10_2 = Annotated[Decimal, mapped_column(Numeric(10, 2))]
 numeric_15_5 = Annotated[Decimal, mapped_column(Numeric(15, 5))]
 

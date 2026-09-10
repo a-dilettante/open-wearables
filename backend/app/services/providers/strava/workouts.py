@@ -585,6 +585,7 @@ class StravaWorkouts(BaseWorkoutsTemplate):
         retry_attempt: int = 0,
         schedule_retry: bool = True,
         required_series: Sequence[SeriesType] | None = None,
+        force: bool = False,
     ) -> StreamIngestOutcome:
         """Fetch + persist streams for a stored Strava workout.
 
@@ -596,16 +597,22 @@ class StravaWorkouts(BaseWorkoutsTemplate):
         specific series, so a back-fill can revisit a workout that has heart rate but
         not the route streams OW only started requesting later; the write itself
         upserts on ``(data_source, series, recorded_at)``, so re-ingesting never
-        duplicates rows.
+        duplicates rows. ``force`` skips the short-circuit entirely, so a workout
+        whose series are all present is re-fetched and its values overwritten --
+        how a stored-precision repair reaches rows the presence check calls done.
         """
-        existing = timeseries_service.count_samples_for_source_window(
-            db,
-            user_id,
-            "strava",
-            record.start_datetime,
-            record.end_datetime,
-            required_series,
-            record.data_source_id,
+        existing = (
+            0
+            if force
+            else timeseries_service.count_samples_for_source_window(
+                db,
+                user_id,
+                "strava",
+                record.start_datetime,
+                record.end_datetime,
+                required_series,
+                record.data_source_id,
+            )
         )
         if existing:
             return StreamIngestOutcome(status="already_present", sample_count=existing)
@@ -690,6 +697,7 @@ class StravaWorkouts(BaseWorkoutsTemplate):
         *,
         since: datetime,
         dry_run: bool = False,
+        force: bool = False,
         sleep: Callable[[float], None] = time.sleep,
     ) -> StreamBackfillReport:
         """Re-ingest streams for stored Strava workouts missing the route series.
@@ -700,11 +708,22 @@ class StravaWorkouts(BaseWorkoutsTemplate):
         refreshed rather than duplicated. Throttled to Strava's read rate limit
         (``strava_backfill_requests_per_window`` per ``strava_backfill_window_seconds``)
         by spacing the ``/streams`` fetches evenly across the window.
+
+        ``force`` widens the selection to **every** Strava workout since the cut-off
+        and re-fetches it even when the route series already exist. That is the
+        repair path for samples that were stored but stored wrongly -- coordinates
+        ingested while ``value`` was NUMERIC(10, 3) are quantized to ~100 m, and the
+        upsert on ``(data_source, series, recorded_at)`` overwrites them in place.
+        It costs one Strava request per workout, so it stays opt-in.
         """
         required = list(BACKFILL_REQUIRED_SERIES)
         series_type_ids = [get_series_type_id(series_type) for series_type in required]
-        records = self.workout_repo.get_workouts_missing_source_samples(
-            db, user_id, "strava", since, series_type_ids=series_type_ids
+        records = (
+            self.workout_repo.get_workouts_from_source(db, user_id, "strava", since)
+            if force
+            else self.workout_repo.get_workouts_missing_source_samples(
+                db, user_id, "strava", since, series_type_ids=series_type_ids
+            )
         )
         report = StreamBackfillReport(candidates=len(records))
         if dry_run or not records:
@@ -716,6 +735,7 @@ class StravaWorkouts(BaseWorkoutsTemplate):
                 action="strava_route_streams_backfilled",
                 user_id=str(user_id),
                 dry_run=dry_run,
+                force=force,
                 **asdict(report),
             )
             return report
@@ -732,6 +752,7 @@ class StravaWorkouts(BaseWorkoutsTemplate):
                 device_model=data_source.device_model if data_source else None,
                 schedule_retry=False,
                 required_series=required,
+                force=force,
             )
             report = report.with_outcome(outcome)
 
@@ -743,6 +764,7 @@ class StravaWorkouts(BaseWorkoutsTemplate):
             action="strava_route_streams_backfilled",
             user_id=str(user_id),
             dry_run=dry_run,
+            force=force,
             **asdict(report),
         )
         return report
