@@ -115,7 +115,9 @@ services:
       - DB_HOST=db
       - REDIS_HOST=redis
     ports:
-      - "${FLOWER_PORT:-5555}:5555"
+      # Host 5556, not 5555: Maestro's start-up ADB scan probes localhost:5555
+      # and hangs on a socket that accepts but never answers.
+      - "${FLOWER_PORT:-5556}:5555"
     depends_on:
       - redis
       - db

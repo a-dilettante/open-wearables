@@ -54,7 +54,7 @@ make stop
 - Frontend: http://localhost:3000
 - API: http://localhost:8000
 - API Docs: http://localhost:8000/docs
-- Celery Flower: http://localhost:5555
+- Celery Flower: http://localhost:5556 (host port remapped from 5555: Maestro's ADB scan hangs on it)
 
 ### Makefile Commands
 
