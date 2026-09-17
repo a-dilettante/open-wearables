@@ -9,3 +9,11 @@ HealthKit initial exports can enqueue large JSON batches faster than the SDK wor
 Compression applies to newly published messages. Existing messages remain readable and are not rewritten or deleted. Monitor the `sdk_sync` queue length and Redis memory while an initial export runs. A successful upload response acknowledges the queued batch, not completion of processing. SDK sync-log acknowledgements are separate requests.
 
 If Redis is OOM-killed, restore its persisted queue and reconnect the API's Celery client. Do not clear queues or reset device anchors to recover from broker failure.
+
+## Slow metric replacement during backfill
+
+SDK imports replace samples by exact parent or external metric ID, scoped to the data source and metric type. The `sdk_metric_identity_indexes` migration adds a composite index for each ID branch. Without these indexes, each incoming parent can scan the source's metric history even when that parent is absent, holding workers on database lookups while uploads accumulate in Redis.
+
+Apply the migration with `uv run alembic upgrade head`. It builds indexes concurrently so existing imports can continue writing; it does not rewrite queue messages or reset HealthKit anchors. Concurrent builds may wait for existing transactions. If a build is interrupted, inspect `pg_index.indisvalid` and remove the indexes created by this migration with `DROP INDEX CONCURRENTLY` before retrying the unstamped migration.
+
+Verify both indexes are valid and use `EXPLAIN` on the exact metric lookup to confirm the ID predicates are index conditions. Compare completed SDK task durations and queue depth before increasing worker concurrency. The indexes add storage and insertion overhead in exchange for avoiding repeated history scans.

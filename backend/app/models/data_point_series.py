@@ -1,7 +1,7 @@
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import UniqueConstraint
+from sqlalchemy import Index, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database import BaseDbModel
@@ -20,6 +20,10 @@ class DataPointSeries(BaseDbModel):
 
     __tablename__ = "data_point_series"
     __table_args__ = (
+        Index(
+            "ix_data_point_series_parent_identity", "parent_external_id", "data_source_id", "series_type_definition_id"
+        ),
+        Index("ix_data_point_series_external_identity", "external_id", "data_source_id", "series_type_definition_id"),
         UniqueConstraint(
             "data_source_id",
             "series_type_definition_id",
