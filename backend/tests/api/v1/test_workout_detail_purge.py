@@ -250,7 +250,7 @@ class TestWorkoutDeletion:
 
         response = client.delete(
             f"/api/v1/users/{user.id}/events/workouts/{workout_id}",
-            headers=api_key_headers(api_key.id),
+            headers=api_key_headers(api_key.plain_key),
         )
 
         assert response.status_code == 204
@@ -282,7 +282,7 @@ class TestWorkoutDeletion:
 
         response = client.delete(
             f"/api/v1/users/{user.id}/events/workouts/{doomed}",
-            headers=api_key_headers(api_key.id),
+            headers=api_key_headers(api_key.plain_key),
         )
 
         assert response.status_code == 204
@@ -314,7 +314,7 @@ class TestWorkoutDeletion:
 
         client.delete(
             f"/api/v1/users/{user.id}/events/workouts/{workout_id}",
-            headers=api_key_headers(api_key.id),
+            headers=api_key_headers(api_key.plain_key),
         )
 
         row = db.execute(text("SELECT state, published_generation_id FROM workout_detail_upload")).one()

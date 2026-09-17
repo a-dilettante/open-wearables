@@ -70,7 +70,7 @@ class ReadApi:
     def __init__(self, client: TestClient, prefix: str, user_id: Any) -> None:
         self.client = client
         self.base = f"{prefix}/users/{user_id}/events/workouts"
-        self.headers = api_key_headers(ApiKeyFactory().id)
+        self.headers = api_key_headers(ApiKeyFactory().plain_key)
 
     def _get(self, workout_id: Any, suffix: str, etag: str | None = None, **params: Any) -> Any:
         headers = dict(self.headers)
