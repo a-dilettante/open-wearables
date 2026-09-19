@@ -204,10 +204,7 @@ class TestReplayedBatches:
 class TestTombstonedWorkouts:
     def _tombstone(self, db: Session, record_id: Any) -> None:
         record = (
-            db.query(EventRecord)
-            .filter(EventRecord.id == record_id)
-            .execution_options(**{INCLUDE_DELETED: True})
-            .one()
+            db.query(EventRecord).filter(EventRecord.id == record_id).execution_options(**{INCLUDE_DELETED: True}).one()
         )
         record.deleted_at = datetime(2025, 3, 26, tzinfo=timezone.utc)
         db.commit()
@@ -244,3 +241,49 @@ class TestTombstonedWorkouts:
         assert revived[0].deleted_at is None
         assert webhooks.created.call_count == 0
         assert webhooks.updated_ids == [record_id]
+
+
+class TestWorkoutFailureIsolation:
+    """One workout the store rejects must not cost the batch its sleep and samples.
+
+    The SDK advances its HealthKit anchors once a batch is accepted, so whatever
+    a failed batch carried is never sent again.
+    """
+
+    def test_a_rejected_workout_still_saves_the_batch_records_and_sleep(
+        self, db: Session, import_service: ImportService, user: User
+    ) -> None:
+        payload = workout_payload()
+        payload["data"]["records"] = [
+            {
+                "id": "ED008640-6873-4647-92B2-24F7680014A0",
+                "type": "HKQuantityTypeIdentifierRestingHeartRate",
+                "unit": "count/min",
+                "value": 43,
+                "startDate": "2025-03-25T23:00:00Z",
+                "endDate": "2025-03-25T23:00:00Z",
+                "source": SOURCE,
+            }
+        ]
+        payload["data"]["sleep"] = [
+            {
+                "id": "E3D5647B-2B0E-43AA-BE3F-9FAD43D35581",
+                "stage": "asleepCore",
+                "startDate": "2025-03-25T22:00:00Z",
+                "endDate": "2025-03-25T23:00:00Z",
+                "source": SOURCE,
+            }
+        ]
+
+        with (
+            patch.object(
+                import_service.event_record_service, "bulk_create", side_effect=RuntimeError("window collision")
+            ),
+            patch("app.services.apple.healthkit.import_service.handle_sleep_data") as handle_sleep,
+        ):
+            result = import_service.load_data(db, payload, str(user.id))
+
+        assert result["workouts_saved"] == 0
+        assert result["records_saved"] == 1
+        assert result["sleep_saved"] == 1
+        handle_sleep.assert_called_once()

@@ -24,8 +24,7 @@ MIGRATION = (
 )
 INDEX = "uq_event_record_source_external_id"
 INDEX_SQL = text(
-    f"CREATE UNIQUE INDEX {INDEX} ON event_record (data_source_id, external_id) "
-    "WHERE external_id IS NOT NULL"
+    f"CREATE UNIQUE INDEX {INDEX} ON event_record (data_source_id, external_id) WHERE external_id IS NOT NULL"
 )
 
 
@@ -135,10 +134,7 @@ class TestMigrationDedupe:
         assert [record.id for record in survivors] == [oldest.id]
 
         tombstoned = (
-            db.query(EventRecord)
-            .filter(EventRecord.id == newer.id)
-            .execution_options(**{INCLUDE_DELETED: True})
-            .one()
+            db.query(EventRecord).filter(EventRecord.id == newer.id).execution_options(**{INCLUDE_DELETED: True}).one()
         )
         assert tombstoned.deleted_at is not None, "a duplicate is tombstoned, never destroyed"
         assert tombstoned.external_id is None, "identity belongs to the surviving row"
@@ -230,3 +226,52 @@ class TestInBatchDuplicates:
         assert len(result.inserted_ids) == 1
         assert result.id_map[second.id] == first.id
         assert db.query(EventRecord).filter_by(data_source_id=data_source.id).count() == 1
+
+
+class TestCorrectedWindowOwnedByAnotherRecord:
+    """A writer that re-exports one session under a fresh UUID leaves two rows.
+
+    Garmin Connect did this through HealthKit: the second copy landed with a
+    millisecond end time, so the window key did not catch it. A later upload of
+    that copy with the truncated end time would move it onto the first copy's
+    window and fail the whole SDK batch on ``ix_event_record_source_time``.
+    """
+
+    def test_update_onto_a_window_owned_by_another_record_keeps_its_own_window(self, db: Session) -> None:
+        data_source = DataSourceFactory(source="apple")
+        repository = EventRecordRepository(EventRecord)
+        start = datetime(2026, 9, 12, 8, 0, 12, tzinfo=timezone.utc)
+        end = start + timedelta(minutes=10)
+        created_at = datetime(2026, 9, 12, tzinfo=timezone.utc)
+
+        original = _record(db, data_source.id, "HK-UUID-ORIGINAL", created_at, start=start)
+        reexport = _record(db, data_source.id, "HK-UUID-REEXPORT", created_at, start=start)
+        reexport.end_datetime = end + timedelta(milliseconds=174)
+        db.flush()
+
+        incoming = EventRecordCreate(
+            id=uuid4(),
+            external_id="HK-UUID-REEXPORT",
+            user_id=data_source.user_id,  # ty:ignore[unresolved-attribute]
+            provider="apple",
+            source=data_source.source,  # ty:ignore[unresolved-attribute]
+            device_model=data_source.device_model,  # ty:ignore[unresolved-attribute]
+            category="workout",
+            type="running",
+            source_name="Apple Watch",
+            duration_seconds=900,
+            start_datetime=start,
+            end_datetime=end,
+        )
+
+        result = repository.bulk_create(db, [incoming])
+        db.flush()
+
+        assert result.inserted_ids == []
+        assert result.id_map[incoming.id] == reexport.id
+        db.expire_all()
+        rows = {row.id: row for row in db.query(EventRecord).filter_by(data_source_id=data_source.id).all()}  # ty:ignore[unresolved-attribute]
+        assert set(rows) == {original.id, reexport.id}
+        assert rows[reexport.id].end_datetime == end + timedelta(milliseconds=174)
+        assert rows[reexport.id].duration_seconds == 900, "non-window corrections still apply"
+        assert rows[original.id].end_datetime == end

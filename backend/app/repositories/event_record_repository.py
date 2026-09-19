@@ -66,6 +66,8 @@ EVENT_RECORD_UPSERT_COLUMNS = (
     "zone_offset",
 )
 
+WINDOW_COLUMNS = ("start_datetime", "end_datetime")
+
 
 class EventRecordUpsertResult(NamedTuple):
     """What a bulk upsert did, split by outcome so callers can react per row.
@@ -344,6 +346,29 @@ class EventRecordRepository(
 
         return resolved
 
+    def _window_is_owned_by_another_record(
+        self,
+        db_session: DbSession,
+        existing: EventRecord,
+        values: dict[str, Any],
+        changes: dict[str, Any],
+    ) -> bool:
+        """Whether moving ``existing`` onto the incoming window would hit another row's window key."""
+        if not any(column in changes for column in WINDOW_COLUMNS):
+            return False
+        owner = (
+            db_session.query(self.model.id)
+            .filter(
+                self.model.data_source_id == existing.data_source_id,
+                self.model.start_datetime == values["start_datetime"],
+                self.model.end_datetime == values["end_datetime"],
+                self.model.id != existing.id,
+            )
+            .execution_options(**{INCLUDE_DELETED: True})
+            .first()
+        )
+        return owner is not None
+
     @staticmethod
     def _dedupe_pending_inserts(
         pending_inserts: list[dict[str, Any]],
@@ -465,6 +490,13 @@ class EventRecordRepository(
                 for column in EVENT_RECORD_UPSERT_COLUMNS
                 if values[column] != getattr(existing, column)
             }
+            if self._window_is_owned_by_another_record(db_session, existing, values, changes):
+                # The source re-exported one session under a fresh UUID, so the
+                # corrected window already belongs to the other copy. Keep this
+                # row's window rather than failing the whole upload on
+                # ix_event_record_source_time.
+                changes = {column: value for column, value in changes.items() if column not in WINDOW_COLUMNS}
+
             revived = existing.deleted_at is not None
             if not changes and not revived:
                 unchanged_ids.append(existing.id)
