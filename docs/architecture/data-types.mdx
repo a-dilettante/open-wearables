@@ -223,6 +223,15 @@ Common workout types returned by the events/workouts endpoint. This is not an ex
 
 ---
 
+## Time series pagination
+
+The time series endpoint accepts `limit` from 1 to 1,000 samples per page
+(default 50). Larger pages reduce round trips when reading full recordings.
+Continue with `pagination.next_cursor` while `pagination.has_more` is true,
+keeping the user, time range, metric filters, and resolution unchanged. Requests
+above 1,000 return HTTP 400. Pagination reads samples already stored in Open
+Wearables; it does not trigger a provider sync.
+
 ## Resolution Options
 
 The `resolution` parameter for timeseries aggregation:
