@@ -55,7 +55,9 @@ POLYLINE_ENCODING = "google_polyline_5"
 # Metrics the streams endpoint will serve. An unknown metric is a 422 rather
 # than an empty stream: silently returning nothing would make a client typo
 # indistinguishable from a workout with no heart rate.
-STREAM_METRIC_ALLOWLIST: frozenset[str] = frozenset({"heart_rate"})
+STREAM_METRIC_ALLOWLIST: frozenset[str] = frozenset(
+    {"heart_rate", "speed", "cadence", "power", "elevation", "distance", "grade"}
+)
 
 # Activity Details Premium accepts at most 600 points per timeline series and
 # defaults to 400. OW keeps full resolution internally; the cap is a property of
@@ -95,6 +97,7 @@ class SensorSource(OwnedDetailModel):
     """Writer/device lineage for one selected sensor stream."""
 
     association: Literal["exact_workout", "unresolved", "unknown"] = "unknown"
+    provider: str | None = None
     source_name: str | None = None
     source_bundle_id: str | None = None
     source_version: str | None = None
@@ -113,6 +116,9 @@ class RouteFamilyManifest(OwnedDetailModel):
     point_count: int
     gap_count: int
     bounds: RouteBounds | None = None
+    source_provider: str | None = None
+    source_fetched_at: datetime | None = None
+    source_expires_at: datetime | None = None
     observed_at: datetime | None = None
     received_at: datetime | None = None
 
@@ -134,6 +140,9 @@ class StreamFamilyManifest(OwnedDetailModel):
     sensor_source: SensorSource | None = None
     coverage: StreamCoverage | None = None
     gaps: list[StreamGap] = Field(default_factory=list)
+    source_provider: str | None = None
+    source_fetched_at: datetime | None = None
+    source_expires_at: datetime | None = None
     observed_at: datetime | None = None
 
 
@@ -163,6 +172,11 @@ class OwnedDetailFamilies(OwnedDetailModel):
 
     route: RouteFamilyManifest | None = None
     heart_rate: StreamFamilyManifest | None = None
+    # All eligible, exact-generation sensor sources, keyed by
+    # ``<metric>:<source_key>``. This preserves provider identity when two
+    # devices supplied the same metric; ``heart_rate`` remains the compact
+    # selected-family slot used by existing Apple detail consumers.
+    streams_by_source: dict[str, StreamFamilyManifest] = Field(default_factory=dict)
     events: EventsFamilyManifest | None = None
     activities: ActivitiesFamilyManifest | None = None
 
@@ -210,6 +224,9 @@ class ServedStream(OwnedDetailModel):
     unit: str
     axis: Literal["point", "interval"]
     source_key: str
+    source_provider: str | None = None
+    source_fetched_at: datetime | None = None
+    source_expires_at: datetime | None = None
     sensor_source: SensorSource | None = None
     sample_count_full: int
     downsampled: bool

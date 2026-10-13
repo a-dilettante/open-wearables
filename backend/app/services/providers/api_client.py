@@ -2,6 +2,7 @@
 
 import logging
 import time
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from uuid import UUID
@@ -20,6 +21,14 @@ logger = logging.getLogger(__name__)
 # Rate limiting configuration (Garmin: 100 req / 60s window)
 MAX_RETRIES = 3
 RETRY_BASE_DELAY = 15.0  # Base delay for exponential backoff (seconds): 15s, 30s, 60s
+
+
+@dataclass(frozen=True, slots=True)
+class AuthenticatedJsonResponse:
+    """A provider payload and the instant OW received its successful response."""
+
+    payload: Any
+    received_at: datetime
 
 
 def _get_valid_token(
@@ -109,6 +118,11 @@ def make_authenticated_request(
     json_data: dict[str, Any] | None = None,
     expect_json: bool = True,
     http2: bool = False,
+    timeout_seconds: float = 30.0,
+    max_response_bytes: int | None = None,
+    max_rate_limit_retries: int | None = None,
+    include_response_metadata: bool = False,
+    redact_provider_errors: bool = False,
 ) -> Any:
     """Make authenticated request to provider API.
 
@@ -131,8 +145,17 @@ def make_authenticated_request(
         expect_json: Whether to parse response as JSON (default True).
             Set to False for endpoints that return empty bodies (e.g., 202 Accepted).
         http2: Enable HTTP/2 for this request (default False). Requires the h2
-            package (installed via httpx[http2]).  Use for providers that require
-            HTTP/2, e.g. Sensor Bio.  Other providers are unaffected.
+            package (installed via httpx[http2]). Use for providers that require
+            HTTP/2, e.g. Sensor Bio. Other providers are unaffected.
+        timeout_seconds: Per-request HTTP timeout.
+        max_response_bytes: Optional decoded response-body ceiling for bounded
+            provider reads.
+        max_rate_limit_retries: Number of 429 retries. None preserves the
+            existing provider behavior; zero returns Retry-After immediately.
+        include_response_metadata: Return the payload with its response-received
+            timestamp for receipts that must prove a fresh upstream fetch.
+        redact_provider_errors: Omit provider bodies and transport details from
+            logs/errors when the endpoint can contain health data.
 
     Returns:
         Any: API response JSON, or dict with status_code if expect_json=False
@@ -156,8 +179,9 @@ def make_authenticated_request(
 
     # Make request with retry logic for rate limiting
     url = f"{api_base_url}{endpoint}"
+    max_retries = MAX_RETRIES if max_rate_limit_retries is None else max(0, max_rate_limit_retries)
 
-    for attempt in range(MAX_RETRIES + 1):
+    for attempt in range(max_retries + 1):
         try:
             with httpx.Client(http2=http2) as client:
                 response = client.request(
@@ -167,12 +191,17 @@ def make_authenticated_request(
                     params=params or {},
                     data=form_data,
                     json=json_data,
-                    timeout=30.0,
+                    timeout=timeout_seconds,
+                )
+            response_received_at = datetime.now(timezone.utc)
+            if max_response_bytes is not None and len(response.content) > max_response_bytes:
+                raise HTTPException(
+                    status_code=502, detail=f"{provider_name.capitalize()} response exceeded its size limit"
                 )
 
             # Handle 429 rate limiting with retry
             if response.status_code == 429:
-                if attempt < MAX_RETRIES:
+                if attempt < max_retries:
                     backoff_delay = RETRY_BASE_DELAY * (2**attempt)  # 1s, 2s, 4s
                     log_structured(
                         logger,
@@ -180,7 +209,7 @@ def make_authenticated_request(
                         "Rate limited (429), retrying",
                         provider_name=provider_name,
                         attempt=attempt + 1,
-                        max_retries=MAX_RETRIES,
+                        max_retries=max_retries,
                         backoff_delay=backoff_delay,
                     )
                     time.sleep(backoff_delay)
@@ -192,21 +221,31 @@ def make_authenticated_request(
                     "Rate limited (429), max retries exceeded",
                     provider_name=provider_name,
                     attempt=attempt + 1,
-                    max_retries=MAX_RETRIES,
+                    max_retries=max_retries,
                 )
                 raise HTTPException(
                     status_code=429,
-                    detail=f"{provider_name.capitalize()} API error: {response.text}",
+                    detail=(
+                        f"{provider_name.capitalize()} API error"
+                        if redact_provider_errors
+                        else f"{provider_name.capitalize()} API error: {response.text}"
+                    ),
+                    headers=(
+                        {"Retry-After": response.headers["Retry-After"]}
+                        if response.headers.get("Retry-After")
+                        else None
+                    ),
                 )
 
             response.raise_for_status()
 
             # Handle non-JSON responses (e.g., 202 Accepted with empty body)
             if not expect_json:
-                return {
+                result = {
                     "status_code": response.status_code,
                     "accepted": response.status_code == 202,
                 }
+                return AuthenticatedJsonResponse(result, response_received_at) if include_response_metadata else result
 
             result = response.json()
 
@@ -218,7 +257,11 @@ def make_authenticated_request(
                 has_error_code = "code" in result and result.get("code") not in (200, None)
 
                 if has_error or has_error_code:
-                    error_msg = result.get("message") or result.get("error") or str(result)
+                    error_msg = (
+                        "provider returned an error response"
+                        if redact_provider_errors
+                        else result.get("message") or result.get("error") or str(result)
+                    )
                     log_structured(
                         logger,
                         "error",
@@ -231,11 +274,11 @@ def make_authenticated_request(
                         detail=f"{provider_name.capitalize()} API error: {error_msg}",
                     )
 
-            return result
+            return AuthenticatedJsonResponse(result, response_received_at) if include_response_metadata else result
 
         except httpx.HTTPStatusError as e:
             # Handle 429 from raise_for_status (shouldn't happen due to early check, but just in case)
-            if e.response.status_code == 429 and attempt < MAX_RETRIES:
+            if e.response.status_code == 429 and attempt < max_retries:
                 backoff_delay = RETRY_BASE_DELAY * (2**attempt)
                 log_structured(
                     logger,
@@ -243,7 +286,7 @@ def make_authenticated_request(
                     "Rate limited (429), retrying",
                     provider_name=provider_name,
                     attempt=attempt + 1,
-                    max_retries=MAX_RETRIES,
+                    max_retries=max_retries,
                     backoff_delay=backoff_delay,
                 )
                 time.sleep(backoff_delay)
@@ -255,7 +298,7 @@ def make_authenticated_request(
                 "API error",
                 provider_name=provider_name,
                 user_id=str(user_id),
-                error=e.response.text,
+                error=("<redacted>" if redact_provider_errors else e.response.text),
             )
             if e.response.status_code == 401:
                 raise HTTPException(
@@ -264,7 +307,16 @@ def make_authenticated_request(
                 )
             raise HTTPException(
                 status_code=e.response.status_code,
-                detail=f"{provider_name.capitalize()} API error: {e.response.text}",
+                detail=(
+                    f"{provider_name.capitalize()} API error"
+                    if redact_provider_errors
+                    else f"{provider_name.capitalize()} API error: {e.response.text}"
+                ),
+                headers=(
+                    {"Retry-After": e.response.headers["Retry-After"]}
+                    if e.response.headers.get("Retry-After")
+                    else None
+                ),
             )
         except HTTPException:
             # Re-raise HTTPExceptions as-is
@@ -276,11 +328,15 @@ def make_authenticated_request(
                 "API request failed",
                 provider_name=provider_name,
                 user_id=str(user_id),
-                error=str(e),
+                error=("<redacted>" if redact_provider_errors else str(e)),
             )
             raise HTTPException(
                 status_code=500,
-                detail=f"Failed to fetch data from {provider_name.capitalize()}: {str(e)}",
+                detail=(
+                    f"Failed to fetch data from {provider_name.capitalize()}"
+                    if redact_provider_errors
+                    else f"Failed to fetch data from {provider_name.capitalize()}: {str(e)}"
+                ),
             )
 
     # Should not reach here, but just in case

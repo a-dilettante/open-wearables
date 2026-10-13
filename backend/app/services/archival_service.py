@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date, timedelta
+from datetime import datetime, timedelta, timezone
 from logging import Logger, getLogger
 
 from app.database import DbSession
@@ -65,9 +65,23 @@ class ArchivalService:
 
         Returns a summary dict for logging/monitoring.
         """
+        now = datetime.now(timezone.utc)
+        strava_cleanup = self.archive_repo.cleanup_expired_strava_material(db, now)
         setting = self.settings_repo.get(db)
-        today = date.today()
-        summary: dict = {"archived_rows": 0, "deleted_rows": 0, "deleted_live_rows": 0}
+        today = now.date()
+        summary: dict = {
+            "archived_rows": 0,
+            "deleted_rows": 0,
+            "deleted_live_rows": 0,
+            "strava_expiry_cleanup": strava_cleanup,
+        }
+        log_structured(
+            self.logger,
+            "info",
+            "Strava expiry cleanup processed bounded old material",
+            action="strava_expiry_cleanup",
+            **strava_cleanup,
+        )
 
         archive_days = setting.archive_after_days
         delete_days = setting.delete_after_days

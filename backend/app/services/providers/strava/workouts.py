@@ -27,6 +27,7 @@ from app.schemas.providers.strava import (
     StravaStreamSet,
 )
 from app.services.event_record_service import event_record_service
+from app.services.providers.api_client import AuthenticatedJsonResponse, make_authenticated_request
 from app.services.providers.strava.coverage import (
     STREAM_KEY_SERIES_TYPE,
     STREAM_KEY_SERIES_TYPE_PAIR,
@@ -205,6 +206,63 @@ class StravaWorkouts(BaseWorkoutsTemplate):
         """Get detailed activity data from Strava API."""
         # hard-coded value - update with base template changes
         return self._make_api_request(db, user_id, f"/api/v3/activities/{workout_id}")
+
+    def fetch_refresh_component(
+        self,
+        db: DbSession,
+        user_id: UUID,
+        endpoint: str,
+        *,
+        params: dict[str, Any] | None = None,
+    ) -> AuthenticatedJsonResponse:
+        """Fetch one refresh component once, with a bounded timeout and no 429 sleep.
+
+        The normal sync client retries provider rate limits with long sleeps.
+        Demand refresh runs in a bounded worker attempt instead: a 429 is
+        committed as failure evidence with Retry-After so Circle can schedule
+        its durable retry without holding a request thread.
+        """
+        result = make_authenticated_request(
+            db=db,
+            user_id=user_id,
+            connection_repo=self.connection_repo,
+            oauth=self.oauth,
+            api_base_url=self.api_base_url,
+            provider_name=self.provider_name,
+            endpoint=endpoint,
+            params=params,
+            timeout_seconds=20.0,
+            max_response_bytes=32 * 1024 * 1024,
+            max_rate_limit_retries=0,
+            include_response_metadata=True,
+            redact_provider_errors=True,
+        )
+        if not isinstance(result, AuthenticatedJsonResponse):
+            raise TypeError("Strava refresh request did not return response metadata")
+        return result
+
+    def fetch_refresh_detail(
+        self,
+        db: DbSession,
+        user_id: UUID,
+        strava_activity_id: str,
+    ) -> AuthenticatedJsonResponse:
+        """Fetch current detail directly, bypassing all local sample shortcuts."""
+        return self.fetch_refresh_component(db, user_id, f"/api/v3/activities/{strava_activity_id}")
+
+    def fetch_refresh_streams(
+        self,
+        db: DbSession,
+        user_id: UUID,
+        strava_activity_id: str,
+    ) -> AuthenticatedJsonResponse:
+        """Fetch current key-by-type streams directly for this exact workout."""
+        return self.fetch_refresh_component(
+            db,
+            user_id,
+            f"/api/v3/activities/{strava_activity_id}/streams",
+            params={"keys": STREAM_KEYS_PARAM, "key_by_type": "true"},
+        )
 
     def _extract_dates_from_iso(self, start_iso: str, elapsed_time: int) -> tuple[datetime, datetime]:
         """Extract start and end dates from ISO string and elapsed time."""

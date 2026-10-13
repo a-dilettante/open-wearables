@@ -412,7 +412,9 @@ class DataPointSeriesRepository(
                 DataSource,
                 self.model.data_source_id == DataSource.id,
             )
-            .filter(DataSource.user_id == user_id)
+            # Legacy Strava samples have no durable component receipt or exact
+            # read provenance; refreshed data is served from owned generations.
+            .filter(DataSource.user_id == user_id, DataSource.provider != ProviderName.STRAVA)
         )
 
         if types:
@@ -586,7 +588,7 @@ class DataPointSeriesRepository(
             )
             .join(DataSource, self.model.data_source_id == DataSource.id)
             .join(SeriesTypeDefinition, self.model.series_type_definition_id == SeriesTypeDefinition.id)
-            .filter(DataSource.user_id == user_id)
+            .filter(DataSource.user_id == user_id, DataSource.provider != ProviderName.STRAVA)
         )
         if start_datetime is not None:
             query = query.filter(self.model.recorded_at >= start_datetime)
@@ -621,7 +623,7 @@ class DataPointSeriesRepository(
         )
         if group_by is TimelineGroupBy.SERIES_TYPE:
             query = query.join(SeriesTypeDefinition, self.model.series_type_definition_id == SeriesTypeDefinition.id)
-        query = query.filter(DataSource.user_id == user_id)
+        query = query.filter(DataSource.user_id == user_id, DataSource.provider != ProviderName.STRAVA)
         if start_datetime is not None:
             query = query.filter(self.model.recorded_at >= start_datetime)
         if end_datetime is not None:
@@ -690,9 +692,13 @@ class DataPointSeriesRepository(
                 AND dps.series_type_definition_id = :hr_type_id
                 AND dps.recorded_at >= ww.start_time
                 AND dps.recorded_at < ww.end_time
+            JOIN data_source ds
+                ON ds.id = dps.data_source_id
+                AND ds.provider <> :strava_provider
             GROUP BY ww.record_id
         """)
 
+        params["strava_provider"] = ProviderName.STRAVA.value
         rows = db_session.execute(sql, params).fetchall()
         return {UUID(str(record_id)): int(avg) for record_id, avg in rows}
 
@@ -789,6 +795,7 @@ class DataPointSeriesRepository(
             .join(DataSource, self.model.data_source_id == DataSource.id)
             .filter(
                 DataSource.user_id == user_id,
+                DataSource.provider != ProviderName.STRAVA,
                 self.model.recorded_at >= start_date - timedelta(days=1),
                 local_date >= cast(start_date, Date),
                 local_date < cast(end_date, Date),
@@ -876,6 +883,7 @@ class DataPointSeriesRepository(
             .join(DataSource, self.model.data_source_id == DataSource.id)
             .filter(
                 DataSource.user_id == user_id,
+                DataSource.provider != ProviderName.STRAVA,
                 self.model.recorded_at >= start_date - timedelta(days=1),
                 local_date >= cast(start_date, Date),
                 local_date < cast(end_date, Date),
@@ -979,6 +987,7 @@ class DataPointSeriesRepository(
             .join(DataSource, self.model.data_source_id == DataSource.id)
             .filter(
                 DataSource.user_id == user_id,
+                DataSource.provider != ProviderName.STRAVA,
                 self.model.recorded_at >= start_date - timedelta(days=1),
                 local_date >= cast(start_date, Date),
                 local_date < cast(end_date, Date),
@@ -1088,6 +1097,7 @@ class DataPointSeriesRepository(
             .join(DataSource, self.model.data_source_id == DataSource.id)
             .filter(
                 DataSource.user_id == user_id,
+                DataSource.provider != ProviderName.STRAVA,
                 self.model.recorded_at < before_date,
                 self.model.series_type_definition_id.in_(type_ids),
             )
@@ -1119,7 +1129,7 @@ class DataPointSeriesRepository(
                 (self.model.series_type_definition_id == latest_subq.c.series_type_definition_id)
                 & (self.model.recorded_at == latest_subq.c.max_recorded_at),
             )
-            .filter(DataSource.user_id == user_id)
+            .filter(DataSource.user_id == user_id, DataSource.provider != ProviderName.STRAVA)
             # DISTINCT ON (PostgreSQL) ensures exactly one result per series type
             # Order by priorities (lower number = higher priority), then id desc as tiebreaker
             .distinct(self.model.series_type_definition_id)

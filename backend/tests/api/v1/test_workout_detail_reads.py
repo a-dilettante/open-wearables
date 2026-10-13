@@ -391,7 +391,7 @@ class TestStreams:
     def test_unknown_metric_is_422(self, uploads: UploadApi, reads: ReadApi, db: Session) -> None:
         assert uploads.publish("upload-streams-004", build_upload(heart_rate_chunks=_hr())).status_code == 200
 
-        response = reads.streams(_workout_id(db), metrics="heart_rate,cadence")
+        response = reads.streams(_workout_id(db), metrics="heart_rate,unknown_metric")
 
         assert response.status_code == 422
         assert response.json()["detail"] == "unknown_metric"
