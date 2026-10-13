@@ -10,6 +10,7 @@ from app.models.archival_setting import ArchivalSetting
 from app.repositories.archival_repository import (
     ArchivalSettingRepository,
     DataPointSeriesArchiveRepository,
+    StravaExpiryCleanupCounts,
 )
 from app.schemas.utils import (
     ArchivalSettingRead,
@@ -53,6 +54,22 @@ class ArchivalService:
 
     # ── Daily job (called by Celery) ──────────────────────────────
 
+    def run_strava_expiry_cleanup(self, db: DbSession, *, now: datetime | None = None) -> StravaExpiryCleanupCounts:
+        """Run the maintained bounded Strava purge, independently of archive settings.
+
+        Safety budgets apply between batches; this does not promise a physical
+        deletion deadline or a maximum duration for an individual SQL statement.
+        """
+        summary = self.archive_repo.cleanup_expired_strava_material(db, now or datetime.now(timezone.utc))
+        log_structured(
+            self.logger,
+            "info",
+            "Strava expiry cleanup processed bounded old material",
+            action="strava_expiry_cleanup",
+            **summary,
+        )
+        return summary
+
     def run_daily_archival(self, db: DbSession) -> dict:
         """Execute archival + retention cleanup.
 
@@ -66,7 +83,7 @@ class ArchivalService:
         Returns a summary dict for logging/monitoring.
         """
         now = datetime.now(timezone.utc)
-        strava_cleanup = self.archive_repo.cleanup_expired_strava_material(db, now)
+        strava_cleanup = self.run_strava_expiry_cleanup(db, now=now)
         setting = self.settings_repo.get(db)
         today = now.date()
         summary: dict = {
@@ -75,14 +92,6 @@ class ArchivalService:
             "deleted_live_rows": 0,
             "strava_expiry_cleanup": strava_cleanup,
         }
-        log_structured(
-            self.logger,
-            "info",
-            "Strava expiry cleanup processed bounded old material",
-            action="strava_expiry_cleanup",
-            **strava_cleanup,
-        )
-
         archive_days = setting.archive_after_days
         delete_days = setting.delete_after_days
         both_active = archive_days is not None and delete_days is not None

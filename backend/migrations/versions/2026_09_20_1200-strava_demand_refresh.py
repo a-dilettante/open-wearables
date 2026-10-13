@@ -134,7 +134,8 @@ def upgrade() -> None:
         ),
         sa.CheckConstraint(
             "detail_status NOT IN ('ready', 'empty') OR "
-            "(detail_fetched_at IS NOT NULL AND detail_expires_at > detail_fetched_at "
+            "(detail_fetched_at IS NOT NULL AND detail_expires_at IS NOT NULL "
+            "AND detail_expires_at > detail_fetched_at "
             "AND detail_expires_at <= detail_fetched_at + interval '7 days')",
             name="ck_strava_activity_refresh_detail_retention",
         ),
@@ -157,7 +158,8 @@ def upgrade() -> None:
         ),
         sa.CheckConstraint(
             "streams_status NOT IN ('ready', 'empty') OR "
-            "(streams_fetched_at IS NOT NULL AND streams_expires_at > streams_fetched_at "
+            "(streams_fetched_at IS NOT NULL AND streams_expires_at IS NOT NULL "
+            "AND streams_expires_at > streams_fetched_at "
             "AND streams_expires_at <= streams_fetched_at + interval '7 days')",
             name="ck_strava_activity_refresh_streams_retention",
         ),

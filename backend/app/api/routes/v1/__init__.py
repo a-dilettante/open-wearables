@@ -34,6 +34,7 @@ from .user_invitation_code import router as user_invitation_code_router
 from .users import router as users_router
 from .vendor_workouts import router as vendor_workouts_router
 from .webhooks import router as providers_webhooks_router
+from .workout_analytics_evidence import router as workout_analytics_evidence_router
 from .workout_detail_reads import router as workout_detail_reads_router
 from .workout_detail_uploads import router as workout_detail_uploads_router
 
@@ -64,6 +65,7 @@ v1_router.include_router(data_sources_router, tags=["External: Data Sources"])
 v1_router.include_router(outgoing_webhooks_router, prefix="/webhooks", tags=["External: Webhooks"])
 
 # --- Internal: dashboard endpoints ---
+v1_router.include_router(workout_analytics_evidence_router, tags=["Internal: workout-analytics-evidence"])
 v1_router.include_router(auth_router, prefix="/auth", tags=["Internal: Auth"])
 v1_router.include_router(developers_router, prefix="/developers", tags=["Internal: Developers"])
 v1_router.include_router(invitations_router, prefix="/invitations", tags=["Internal: Invitations"])

@@ -51,6 +51,18 @@ commits.
 
 Two fields identify what you are looking at, and both appear on all four responses:
 
+The owner, parent clock, published generation and source eligibility are refreshed
+after response assembly and immediately before a conditional `304`. If that
+snapshot changes, the assembled response is discarded with the existing
+`404 {"detail":"no_owned_detail"}` refusal. A cached validator never permits
+expired or revoked component bytes to escape the final fence.
+
+Strava component material additionally requires an accepted detail clock whose
+explicit aware start and strict integer elapsed duration match the current owned
+workout start/end exactly. Historical missing clock proof and later known clock
+corrections make older native material ineligible, including carried copies.
+Neither refresh nor reads shift timestamps or create another proof store.
+
 | Field | Meaning |
 | ----- | ------- |
 | `generation_number` | Server-assigned, monotonic per workout. A higher number is strictly newer. |
@@ -184,11 +196,11 @@ laps, and a default whole-workout activity is not an interval session.
 Every response carries `Cache-Control: private` and a weak `ETag`:
 
 ```text
-ETag: W/"owd-{event_record_id}-{generation_number}-{hash16}-{endpoint}-{params}"
+ETag: W/"owd-read4-{event_record_id}-{generation_number}-{hash16}-{endpoint}-{params}"
 ```
 
-The validator covers the workout, the generation number, the first sixteen characters of the root
-content hash, the endpoint, and the normalized query parameters — because one generation
+The validator binds the owned workout, parent clock, generation content,
+eligible source/connection facts, endpoint and normalized query parameters — because one generation
 legitimately has several representations, and a 100-point chart must not share a validator with a
 600-point chart of the same stream.
 
@@ -196,7 +208,7 @@ Send it back on the next request:
 
 ```bash
 curl -H "X-Open-Wearables-API-Key: YOUR_API_KEY" \
-     -H 'If-None-Match: W/"owd-3f2504e0-4f89-41d3-9a0c-0305e82c3301-2-9f2b7c1e0a4d5f61-route-max_points=1500"' \
+     -H 'If-None-Match: W/"owd-read4-3f2504e0-4f89-41d3-9a0c-0305e82c3301-2-9f2b7c1e0a4d5f61-route-clock=2&max_points=1500"' \
   "https://api.openwearables.io/api/v1/users/USER_ID/events/workouts/EVENT_RECORD_ID/route"
 ```
 
@@ -206,6 +218,13 @@ ETag changes with them, and you get a `200` with the new content.
 
 `Cache-Control: private` is deliberate: these bodies are personal health data. Revalidation by the
 client that fetched them is fine; a shared cache is not.
+
+Expiry is checked independently of physical cleanup. A dedicated 60-second
+cleanup schedule is prepared to improve availability and reports remaining
+backlog after a capped pass. Scheduling does not guarantee a hard physical
+deadline during worker outages or backlog. Activation remains a separate
+approved operation; source and synthetic test authoring do not establish runtime
+verification.
 
 ## Status codes
 

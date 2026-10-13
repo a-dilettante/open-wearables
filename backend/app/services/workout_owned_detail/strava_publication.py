@@ -13,7 +13,8 @@ import gzip
 import hashlib
 import json
 import math
-from datetime import datetime, timedelta
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from typing import Any, Literal, TypedDict
 from uuid import UUID, uuid4
 
@@ -54,6 +55,41 @@ STREAMS: dict[str, tuple[str, str]] = {
 }
 
 NONNEGATIVE_METRICS = frozenset({"speed", "cadence", "power", "distance"})
+
+
+@dataclass(frozen=True)
+class AcceptedActivityClock:
+    """Exact provider origin and duration; never a corrected/resampled axis."""
+
+    start: datetime
+    end: datetime
+    duration_seconds: int
+
+
+def validated_activity_clock(start_date: object, elapsed_time: object) -> AcceptedActivityClock | None:
+    """Validate only the two original detail scalars without coercing a clock."""
+    if not isinstance(start_date, str) or type(elapsed_time) is not int or elapsed_time < 0:
+        return None
+    try:
+        start = datetime.fromisoformat(start_date.replace("Z", "+00:00"))
+        if start.tzinfo is None or start.utcoffset() is None:
+            return None
+        start = start.astimezone(timezone.utc)
+        return AcceptedActivityClock(start, start + timedelta(seconds=elapsed_time), elapsed_time)
+    except (ValueError, OverflowError):
+        return None
+
+
+def clock_matches_event(clock: AcceptedActivityClock | None, event: EventRecord) -> bool:
+    """Clock proof must match the current locked/read parent, with no tolerance."""
+    return bool(
+        clock is not None
+        and event.start_datetime.tzinfo is not None
+        and event.end_datetime.tzinfo is not None
+        and clock.start == event.start_datetime
+        and clock.end == event.end_datetime
+        and (event.duration_seconds is None or clock.duration_seconds == event.duration_seconds)
+    )
 
 
 class StreamGap(TypedDict):

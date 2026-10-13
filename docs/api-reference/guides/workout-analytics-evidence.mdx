@@ -17,6 +17,28 @@ publication, deletion, original source retention and current connection/refresh
 eligibility. Provider component generation IDs can precede the serving
 generation when a stream was carried forward; its original expiry stays fixed.
 
+Strava native eligibility also requires the original accepted detail clock:
+an explicit aware start instant and strict integer elapsed duration must match
+the current owned workout start/end exactly. The reader projects only those two
+existing receipt JSON scalars; it does not load historical provider bodies.
+Unknown or mismatched historical clock proof is ineligible. A later known clock
+correction invalidates older native proof, including copied components. There
+is no reanchoring, resampling or second proof store. Publication checks the same
+clock under the existing owner/connection/lease locks before accepting native
+components; streams alone cannot establish their origin.
+
+Authority is refreshed after assembly and before returning the selected native
+page or inventory. Source loss, expiry or an identity/generation change discards
+the response. Canonical wire fixtures keep the same schemas and hashes; the
+separate synthetic router test source models accepted clock metadata and
+historical correction barriers. Runtime verification remains deferred.
+
+A dedicated 60-second cleanup schedule is prepared to improve cleanup
+availability and report capped passes with remaining backlog. Read eligibility
+expires independently of physical cleanup. A timer does not guarantee a hard
+physical deadline during worker outages, lock contention or backlog; rollout
+and activation remain separate approved operations.
+
 OW read eligibility does not grant coaching or derivation rights. The consumer
 must independently enforce its source policy, safety, method and acceptance
 rules. No threshold, confidence, cadence convention or sensor modality is

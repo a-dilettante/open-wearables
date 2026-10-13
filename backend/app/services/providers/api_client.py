@@ -21,6 +21,7 @@ logger = logging.getLogger(__name__)
 # Rate limiting configuration (Garmin: 100 req / 60s window)
 MAX_RETRIES = 3
 RETRY_BASE_DELAY = 15.0  # Base delay for exponential backoff (seconds): 15s, 30s, 60s
+_RESPONSE_READ_CHUNK_BYTES = 64 * 1024
 
 
 @dataclass(frozen=True, slots=True)
@@ -29,6 +30,61 @@ class AuthenticatedJsonResponse:
 
     payload: Any
     received_at: datetime
+
+
+def _request_bounded_response(
+    client: httpx.Client,
+    *,
+    method: str,
+    url: str,
+    headers: dict[str, str],
+    params: dict[str, Any],
+    data: dict[str, Any] | None,
+    json: dict[str, Any] | None,
+    timeout: float,
+    max_response_bytes: int,
+    provider_name: str,
+    redact_provider_errors: bool,
+) -> httpx.Response:
+    """Bound allocation while reading identity-encoded provider bytes.
+
+    Redacted HTTP errors need only status and headers. Closing their stream
+    without reading it keeps provider bodies out of memory and error handling.
+    Content-Length is deliberately not trusted as proof of the body size.
+    """
+    bounded_headers = httpx.Headers(headers)
+    bounded_headers["Accept-Encoding"] = "identity"
+    with client.stream(
+        method=method,
+        url=url,
+        headers=bounded_headers,
+        params=params,
+        data=data,
+        json=json,
+        timeout=timeout,
+    ) as response:
+        if redact_provider_errors and response.status_code >= 400:
+            # An empty replacement body must not inherit a content decoder or
+            # framing headers for the discarded upstream body.
+            error_headers = httpx.Headers(response.headers)
+            for name in ("Content-Encoding", "Content-Length", "Transfer-Encoding"):
+                if name in error_headers:
+                    del error_headers[name]
+            return httpx.Response(response.status_code, headers=error_headers, request=response.request, content=b"")
+        if response.headers.get("Content-Encoding", "").strip().lower() not in {"", "identity"}:
+            raise HTTPException(
+                status_code=502, detail=f"{provider_name.capitalize()} response used unsupported content encoding"
+            )
+        body = bytearray()
+        for chunk in response.iter_raw(chunk_size=_RESPONSE_READ_CHUNK_BYTES):
+            if len(chunk) > max_response_bytes - len(body):
+                raise HTTPException(
+                    status_code=502, detail=f"{provider_name.capitalize()} response exceeded its size limit"
+                )
+            body.extend(chunk)
+        return httpx.Response(
+            response.status_code, headers=response.headers, request=response.request, content=bytes(body)
+        )
 
 
 def _get_valid_token(
@@ -148,8 +204,9 @@ def make_authenticated_request(
             package (installed via httpx[http2]). Use for providers that require
             HTTP/2, e.g. Sensor Bio. Other providers are unaffected.
         timeout_seconds: Per-request HTTP timeout.
-        max_response_bytes: Optional decoded response-body ceiling for bounded
-            provider reads.
+        max_response_bytes: Optional response-body ceiling enforced while
+            streaming raw bytes. Bounded reads demand identity encoding and
+            refuse encoded bodies before consuming them.
         max_rate_limit_retries: Number of 429 retries. None preserves the
             existing provider behavior; zero returns Retry-After immediately.
         include_response_metadata: Return the payload with its response-received
@@ -184,20 +241,31 @@ def make_authenticated_request(
     for attempt in range(max_retries + 1):
         try:
             with httpx.Client(http2=http2) as client:
-                response = client.request(
-                    method=method,
-                    url=url,
-                    headers=request_headers,
-                    params=params or {},
-                    data=form_data,
-                    json=json_data,
-                    timeout=timeout_seconds,
-                )
+                if max_response_bytes is None:
+                    response = client.request(
+                        method=method,
+                        url=url,
+                        headers=request_headers,
+                        params=params or {},
+                        data=form_data,
+                        json=json_data,
+                        timeout=timeout_seconds,
+                    )
+                else:
+                    response = _request_bounded_response(
+                        client,
+                        method=method,
+                        url=url,
+                        headers=request_headers,
+                        params=params or {},
+                        data=form_data,
+                        json=json_data,
+                        timeout=timeout_seconds,
+                        max_response_bytes=max_response_bytes,
+                        provider_name=provider_name,
+                        redact_provider_errors=redact_provider_errors,
+                    )
             response_received_at = datetime.now(timezone.utc)
-            if max_response_bytes is not None and len(response.content) > max_response_bytes:
-                raise HTTPException(
-                    status_code=502, detail=f"{provider_name.capitalize()} response exceeded its size limit"
-                )
 
             # Handle 429 rate limiting with retry
             if response.status_code == 429:
@@ -304,6 +372,13 @@ def make_authenticated_request(
                 raise HTTPException(
                     status_code=401,
                     detail=f"{provider_name.capitalize()} authorization expired. Please re-authorize.",
+                    headers=(
+                        {"Retry-After": e.response.headers["Retry-After"]}
+                        if max_response_bytes is not None
+                        and redact_provider_errors
+                        and e.response.headers.get("Retry-After")
+                        else None
+                    ),
                 )
             raise HTTPException(
                 status_code=e.response.status_code,

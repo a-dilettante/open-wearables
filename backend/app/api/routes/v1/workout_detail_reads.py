@@ -48,8 +48,10 @@ from app.services import ApiKeyDep
 from app.services.workout_owned_detail.reads import (
     ResolvedOwnedDetail,
     build_etag,
+    completion_resolution,
     has_ineligible_strava_component,
     owned_detail_read_service,
+    refresh_owned_resolution,
 )
 
 _BASE = "/users/{user_id}/events/workouts/{event_record_id}"
@@ -115,6 +117,13 @@ def _apply(response: Response, etag: str) -> None:
     response.headers["Cache-Control"] = _CACHE_CONTROL
 
 
+def _fence_response(db: DbSession, resolved: ResolvedOwnedDetail, endpoint: str, params: str, etag: str) -> None:
+    """Discard a body or conditional response if current authority has changed."""
+    fresh = refresh_owned_resolution(db, resolved)
+    if fresh is None or build_etag(fresh, endpoint, params, db) != etag:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=_NOT_FOUND)
+
+
 def _parse_metrics(metrics: str) -> list[str]:
     """CSV against a fixed allowlist, normalized to a sorted unique list.
 
@@ -173,6 +182,7 @@ def get_workout_owned_detail(
     """
     resolved = _resolve(db, user_id, event_record_id)
     etag = build_etag(resolved, "detail", "", db)
+    resolved = completion_resolution(resolved)
 
     cached = _not_modified(
         request,
@@ -180,10 +190,13 @@ def get_workout_owned_detail(
         allow_not_modified=not has_ineligible_strava_component(db, resolved, "detail"),
     )
     if cached is not None:
+        _fence_response(db, resolved, "detail", "", etag)
         return cached
 
+    body = owned_detail_read_service.detail(db, resolved)
+    _fence_response(db, resolved, "detail", "", etag)
     _apply(response, etag)
-    return owned_detail_read_service.detail(db, resolved)
+    return body
 
 
 @router.get(f"{_BASE}/streams", response_model=WorkoutStreamsResponse, responses=_RESPONSES)
@@ -241,6 +254,7 @@ def get_workout_owned_streams(
         f"metrics={','.join(requested)}&max_points={budget}&source_provider={source_provider or ''}",
         db,
     )
+    resolved = completion_resolution(resolved)
 
     cached = _not_modified(
         request,
@@ -254,10 +268,25 @@ def get_workout_owned_streams(
         ),
     )
     if cached is not None:
+        _fence_response(
+            db,
+            resolved,
+            "streams",
+            f"metrics={','.join(requested)}&max_points={budget}&source_provider={source_provider or ''}",
+            etag,
+        )
         return cached
 
+    body = owned_detail_read_service.streams(db, resolved, requested, budget, source_provider)
+    _fence_response(
+        db,
+        resolved,
+        "streams",
+        f"metrics={','.join(requested)}&max_points={budget}&source_provider={source_provider or ''}",
+        etag,
+    )
     _apply(response, etag)
-    return owned_detail_read_service.streams(db, resolved, requested, budget, source_provider)
+    return body
 
 
 @router.get(f"{_BASE}/route", response_model=WorkoutRouteResponse, responses=_RESPONSES)
@@ -296,6 +325,7 @@ def get_workout_owned_route(
     resolved = _resolve(db, user_id, event_record_id)
     budget = _bounded(max_points, ROUTE_MAX_POINTS_MIN, ROUTE_MAX_POINTS_CAP)
     etag = build_etag(resolved, "route", f"clock=2&max_points={budget}", db)
+    resolved = completion_resolution(resolved)
 
     cached = _not_modified(
         request,
@@ -303,10 +333,13 @@ def get_workout_owned_route(
         allow_not_modified=not has_ineligible_strava_component(db, resolved, "route"),
     )
     if cached is not None:
+        _fence_response(db, resolved, "route", f"clock=2&max_points={budget}", etag)
         return cached
 
+    body = owned_detail_read_service.route(db, resolved, budget)
+    _fence_response(db, resolved, "route", f"clock=2&max_points={budget}", etag)
     _apply(response, etag)
-    return owned_detail_read_service.route(db, resolved, budget)
+    return body
 
 
 @router.get(f"{_BASE}/structure", response_model=WorkoutStructureResponse, responses=_RESPONSES)
@@ -336,6 +369,7 @@ def get_workout_owned_structure(
     """
     resolved = _resolve(db, user_id, event_record_id)
     etag = build_etag(resolved, "structure", "", db)
+    resolved = completion_resolution(resolved)
 
     cached = _not_modified(
         request,
@@ -343,7 +377,10 @@ def get_workout_owned_structure(
         allow_not_modified=not has_ineligible_strava_component(db, resolved, "structure"),
     )
     if cached is not None:
+        _fence_response(db, resolved, "structure", "", etag)
         return cached
 
+    body = owned_detail_read_service.structure(db, resolved)
+    _fence_response(db, resolved, "structure", "", etag)
     _apply(response, etag)
-    return owned_detail_read_service.structure(db, resolved)
+    return body

@@ -155,6 +155,12 @@ def create_celery() -> Celery:
             "args": (),
             "kwargs": {},
         },
+        "strava-expiry-cleanup": {
+            "task": "app.integrations.celery.tasks.archival_task.cleanup_expired_strava_material",
+            "schedule": 60.0,
+            "args": (),
+            "kwargs": {},
+        },
         "fill-missing-sleep-scores": {
             "task": "app.integrations.celery.tasks.fill_missing_sleep_scores_task.fill_missing_sleep_scores",
             "schedule": float(settings.sleep_score_interval_seconds),

@@ -6,6 +6,7 @@ Legacy provenance without a supported per-stream recipe is deliberately excluded
 """
 
 import json
+from datetime import datetime, timezone
 from hashlib import sha256
 from typing import Any
 from uuid import UUID
@@ -40,6 +41,7 @@ from app.services.workout_owned_detail.reads import (
     _manifest_is_eligible,
     _provider_value,
     owned_detail_read_service,
+    refresh_owned_resolution,
 )
 from app.services.workout_owned_detail.transport import ChunkTransportError, decode_and_verify
 
@@ -219,7 +221,7 @@ class WorkoutAnalyticsEvidenceService:
         if identity is not None and identity.data_source_id != resolved.data_source.id:
             raise AnalyticsEvidenceError(409, "evidence_integrity_failed")
         recording = AnalyticsRecordingIdentity(
-            owner_id=resolved.data_source.user_id,
+            owner_id=resolved.owner_id,
             event_record_id=resolved.event_record.id,
             data_source_id=resolved.data_source.id,
             source_identity_id=identity.id if identity else None,
@@ -276,19 +278,26 @@ class WorkoutAnalyticsEvidenceService:
                     receipt.streams_generation_id if receipt else None,
                 )
             )
+        # Inventory queries can wait past an original deadline. Recheck only
+        # already-loaded authority with a time sampled after the last query;
+        # expired material never enters the returned inventory/page proof.
+        now = datetime.now(timezone.utc)
+        live_ids = {row.id for row in manifests if _manifest_is_eligible(resolved, row, "streams", now)}
         return AnalyticsManifestResponse(
-            recording=recording, generation=generation, manifests=entries, exclusions=exclusions
+            recording=recording,
+            generation=generation,
+            manifests=[entry for entry in entries if entry.manifest_id in live_ids],
+            exclusions=[entry for entry in exclusions if entry.manifest_id in live_ids],
         )
 
     def _refresh(self, db: DbSession, resolved: ResolvedOwnedDetail) -> ResolvedOwnedDetail:
-        owner_id, event_id = resolved.data_source.user_id, resolved.event_record.id
-        identity = owned_detail_read_service.identities.for_event_record(db, event_id)
-        self.repository.expire_fence(
-            db,
-            [resolved.event_record, resolved.data_source, resolved.generation, *resolved.strava_refreshes]
-            + ([identity] if identity is not None else []),
-        )
-        return self._resolve(db, owner_id, event_id)
+        try:
+            fresh = refresh_owned_resolution(db, resolved, native_streams_only=True)
+        except NativeStreamResolutionLimitError:
+            raise AnalyticsEvidenceError(409, "evidence_integrity_failed") from None
+        if fresh is None or fresh.event_record.deleted_at is not None or fresh.generation.published_at is None:
+            raise AnalyticsEvidenceError(404, "no_owned_detail")
+        return fresh
 
     def manifest(self, db: DbSession, owner_id: UUID, event_id: UUID) -> AnalyticsManifestResponse:
         try:

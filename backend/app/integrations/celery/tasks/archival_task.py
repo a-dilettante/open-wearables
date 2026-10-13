@@ -41,3 +41,19 @@ def run_daily_archival() -> dict:
         except Exception:
             logger.exception("Daily archival task failed")
             raise
+
+
+@shared_task(
+    name="app.integrations.celery.tasks.archival_task.cleanup_expired_strava_material",
+    soft_time_limit=150,
+    time_limit=180,
+    acks_late=True,
+)
+def cleanup_expired_strava_material() -> dict:
+    """Run the maintained bounded cleanup independently of daily archival.
+
+    Frequent scheduling improves availability; worker outages or a backlog can
+    still delay physical scrubbing. Read eligibility expires independently.
+    """
+    with SessionLocal() as db:
+        return archival_service.run_strava_expiry_cleanup(db)

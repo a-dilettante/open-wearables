@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from threading import Event
-from typing import Callable
+from typing import Any, Callable
 from uuid import UUID, uuid4
 
 import httpx
@@ -18,8 +18,10 @@ from fastapi.testclient import TestClient
 from pydantic import BaseModel
 from sqlalchemy import delete, select
 from sqlalchemy.engine import Engine
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.api.routes.v1 import workout_detail_reads as detail_routes
 from app.config import settings
 from app.models import (
     ApiKey,
@@ -39,15 +41,20 @@ from app.models import (
     WorkoutStreamChunk,
     WorkoutStreamManifest,
 )
+from app.repositories import strava_activity_refresh_repository as refresh_repository
 from app.repositories.archival_repository import DataPointSeriesArchiveRepository
 from app.repositories.data_point_series_repository import DataPointSeriesRepository
 from app.schemas.auth import ConnectionStatus
 from app.schemas.enums import AggregationMethod, ProviderName
 from app.schemas.model_crud.activities.data_point_series import TimeSeriesQueryParams
 from app.schemas.providers.strava.refresh import STRAVA_REFRESH_TTL, StravaActivityRefreshReceipt
+from app.services import strava_activity_refresh_service as refresh_service_module
 from app.services.event_record_service import event_record_service
 from app.services.providers.api_client import AuthenticatedJsonResponse
 from app.services.strava_activity_refresh_service import strava_activity_refresh_service
+from app.services.workout_owned_detail import reads as reads_module
+from app.services.workout_owned_detail import strava_publication as native_publication
+from app.services.workout_owned_detail.reads import owned_detail_read_service
 from tests.factories import (
     DataPointSeriesFactory,
     DataSourceFactory,
@@ -149,7 +156,7 @@ def strava_source(db: Session) -> StravaSourceFixture:
 
 
 def _activity_payload(source: StravaSourceFixture) -> dict[str, object]:
-    start = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat().replace("+00:00", "Z")
+    start = source.record.start_datetime.isoformat().replace("+00:00", "Z")
     return ActivityPayload(
         id=int(source.activity_id),
         name="Mocked Strava run",
@@ -301,6 +308,629 @@ def test_refresh_commits_generation_receipt_and_generic_outbox_and_replays_same_
     assert route.json()["availability"] == "available"
     assert structure.json()["events"]["entries"] == []
     assert structure.json()["activities"]["entries"] == []
+
+
+@pytest.mark.parametrize(
+    ("start", "elapsed"),
+    [
+        ("2026-10-13T12:00:00", 3600),
+        ("not-an-instant", 3600),
+        (None, 3600),
+        (123, 3600),
+        ("2026-10-13T12:00:00Z", True),
+        ("2026-10-13T12:00:00Z", False),
+        ("2026-10-13T12:00:00Z", "3600"),
+        ("2026-10-13T12:00:00Z", 3600.0),
+        ("2026-10-13T12:00:00Z", -1),
+    ],
+)
+def test_raw_native_clock_rejects_naive_malformed_and_coerced_fields(start: object, elapsed: object) -> None:
+    assert native_publication.validated_activity_clock(start, elapsed) is None
+
+
+def test_native_clock_compares_exact_instants_and_optional_parent_duration(
+    strava_source: StravaSourceFixture,
+) -> None:
+    record = strava_source.record
+    offset_start = record.start_datetime.astimezone(timezone(timedelta(hours=5, minutes=30)))
+    clock = native_publication.validated_activity_clock(offset_start.isoformat(), 3600)
+    assert clock is not None
+    assert clock.start == record.start_datetime
+    assert clock.end == record.end_datetime
+    assert clock.duration_seconds == 3600
+    assert native_publication.clock_matches_event(clock, record)
+    record.duration_seconds = None
+    assert native_publication.clock_matches_event(clock, record)
+    record.duration_seconds = 3599
+    assert not native_publication.clock_matches_event(clock, record)
+    assert not native_publication.clock_matches_event(None, record)
+
+
+@pytest.mark.parametrize(
+    ("mutation", "reason"),
+    [
+        ("shifted_start", "source_clock_changed"),
+        ("different_elapsed", "source_clock_changed"),
+        ("naive_start", "invalid_provider_response"),
+        ("invalid_start", "invalid_provider_response"),
+        ("bool_elapsed", "invalid_provider_response"),
+        ("string_elapsed", "invalid_provider_response"),
+    ],
+)
+def test_fresh_strava_detail_requires_exact_strict_parent_clock_before_native_publication(
+    mutation: str,
+    reason: str,
+    client: TestClient,
+    api_v1_prefix: str,
+    api_key: ApiKey,
+    strava_source: StravaSourceFixture,
+    db: Session,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = _install_provider_stubs(monkeypatch, strava_source)
+    payload = _activity_payload(strava_source)
+    if mutation == "shifted_start":
+        payload["start_date"] = (strava_source.record.start_datetime + timedelta(microseconds=1)).isoformat()
+    elif mutation == "different_elapsed":
+        payload["elapsed_time"] = 3601
+    elif mutation == "naive_start":
+        payload["start_date"] = strava_source.record.start_datetime.replace(tzinfo=None).isoformat()
+    elif mutation == "invalid_start":
+        payload["start_date"] = "synthetic-invalid-time"
+    elif mutation == "bool_elapsed":
+        payload["elapsed_time"] = True
+    else:
+        payload["elapsed_time"] = "3600"
+
+    def detail_with_clock(_db: Session, _user_id: UUID, _activity_id: str) -> AuthenticatedJsonResponse:
+        calls.detail += 1
+        return AuthenticatedJsonResponse(payload=payload, received_at=datetime.now(timezone.utc))
+
+    monkeypatch.setattr(strava_activity_refresh_service.workouts, "fetch_refresh_detail", detail_with_clock)
+    response = _refresh(
+        client, api_v1_prefix, strava_source, api_key_headers(api_key.plain_key), f"strict-clock-{mutation}"
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] in {"failed", "unavailable"}
+    assert body["reason_code"] == reason
+    assert body["components"]["detail"]["payload"] is None
+    assert body["components"]["streams"]["payload"] is None
+    assert db.query(WorkoutDetailGeneration).filter_by(event_record_id=strava_source.record.id).count() == 0
+    assert db.query(WorkoutDetailRevisionOutbox).filter_by(event_record_id=strava_source.record.id).count() == 0
+
+
+@pytest.mark.parametrize("field", ["start_datetime", "end_datetime", "duration_seconds"])
+def test_locked_parent_clock_change_during_fetch_discards_original_provider_result(
+    field: str,
+    client: TestClient,
+    api_v1_prefix: str,
+    api_key: ApiKey,
+    strava_source: StravaSourceFixture,
+    db: Session,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_provider_stubs(monkeypatch, strava_source)
+    original_payload = _activity_payload(strava_source)
+
+    def fetch_then_change_parent(session: Session, _user_id: UUID, _activity_id: str) -> AuthenticatedJsonResponse:
+        record = session.get(EventRecord, strava_source.record.id)
+        assert record is not None
+        if field == "duration_seconds":
+            record.duration_seconds = 3601
+        else:
+            setattr(record, field, getattr(record, field) + timedelta(microseconds=1))
+        session.flush()
+        return AuthenticatedJsonResponse(payload=original_payload, received_at=datetime.now(timezone.utc))
+
+    monkeypatch.setattr(strava_activity_refresh_service.workouts, "fetch_refresh_detail", fetch_then_change_parent)
+    response = _refresh(
+        client, api_v1_prefix, strava_source, api_key_headers(api_key.plain_key), f"locked-clock-{field}"
+    )
+    assert response.status_code == 200
+    assert response.json()["reason_code"] == "source_clock_changed"
+    assert response.json()["components"]["detail"]["payload"] is None
+    assert response.json()["components"]["streams"]["payload"] is None
+    assert db.query(WorkoutDetailGeneration).filter_by(event_record_id=strava_source.record.id).count() == 0
+    assert db.query(WorkoutDetailRevisionOutbox).filter_by(event_record_id=strava_source.record.id).count() == 0
+
+
+def test_timezone_equivalent_provider_clock_is_accepted_without_parent_retiming(
+    client: TestClient,
+    api_v1_prefix: str,
+    api_key: ApiKey,
+    strava_source: StravaSourceFixture,
+    db: Session,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_provider_stubs(monkeypatch, strava_source)
+    original_start, original_end = strava_source.record.start_datetime, strava_source.record.end_datetime
+    payload = _activity_payload(strava_source)
+    payload["start_date"] = original_start.astimezone(timezone(timedelta(hours=-4))).isoformat()
+
+    def offset_detail(_db: Session, _user_id: UUID, _activity_id: str) -> AuthenticatedJsonResponse:
+        return AuthenticatedJsonResponse(payload=payload, received_at=datetime.now(timezone.utc))
+
+    monkeypatch.setattr(strava_activity_refresh_service.workouts, "fetch_refresh_detail", offset_detail)
+    response = _refresh(client, api_v1_prefix, strava_source, api_key_headers(api_key.plain_key), "equivalent-clock")
+    assert response.status_code == 200
+    assert response.json()["status"] == "succeeded"
+    assert db.query(WorkoutDetailGeneration).filter_by(event_record_id=strava_source.record.id).count() == 1
+    db.refresh(strava_source.record)
+    assert strava_source.record.start_datetime == original_start
+    assert strava_source.record.end_datetime == original_end
+
+
+def test_detail_failure_skips_stream_fetch_and_native_publication(
+    client: TestClient,
+    api_v1_prefix: str,
+    api_key: ApiKey,
+    strava_source: StravaSourceFixture,
+    db: Session,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = FetchCounts()
+
+    def failed_detail(_db: Session, _user_id: UUID, _activity_id: str) -> AuthenticatedJsonResponse:
+        calls.detail += 1
+        raise HTTPException(status_code=502, detail="synthetic-provider-failure")
+
+    def unproved_streams(_db: Session, _user_id: UUID, _activity_id: str) -> AuthenticatedJsonResponse:
+        calls.streams += 1
+        return AuthenticatedJsonResponse(payload=_streams_payload(), received_at=datetime.now(timezone.utc))
+
+    def refuse_publication(*args: object, **kwargs: object) -> None:
+        raise AssertionError("unproved source clock reached native publication")
+
+    monkeypatch.setattr(strava_activity_refresh_service.workouts, "fetch_refresh_detail", failed_detail)
+    monkeypatch.setattr(strava_activity_refresh_service.workouts, "fetch_refresh_streams", unproved_streams)
+    monkeypatch.setattr(refresh_repository, "publish_strava_refresh_generation", refuse_publication)
+    response = _refresh(client, api_v1_prefix, strava_source, api_key_headers(api_key.plain_key), "detail-failed-clock")
+    assert response.status_code == 200
+    assert calls == FetchCounts(detail=1, streams=0)
+    assert response.json()["components"]["streams"]["payload"] is None
+    assert db.query(WorkoutDetailGeneration).filter_by(event_record_id=strava_source.record.id).count() == 0
+    assert db.query(WorkoutDetailRevisionOutbox).filter_by(event_record_id=strava_source.record.id).count() == 0
+
+
+def test_repository_refuses_ready_streams_when_no_detail_clock_was_accepted(
+    strava_source: StravaSourceFixture, db: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repository = strava_activity_refresh_service.repository
+    revision = f"{strava_source.connection.id}:{strava_source.connection.authorization_version}"
+    row, token, should_run = repository.claim(
+        db,
+        strava_source.record,
+        strava_source.connection,
+        user_id=strava_source.user_id,
+        activity_id=strava_source.activity_id,
+        idempotency_key="repository-ready-streams-unproved-clock",
+        connection_revision=revision,
+        lease_seconds=120,
+        prior=None,
+    )
+    assert should_run is True
+
+    def refuse_publication(*args: object, **kwargs: object) -> None:
+        raise AssertionError("ready streams without an accepted clock reached native publication")
+
+    monkeypatch.setattr(refresh_repository, "publish_strava_refresh_generation", refuse_publication)
+    finished, _authority_loss = repository.finish(
+        db,
+        row_id=row.id,
+        lease_token=token,
+        user_id=strava_source.user_id,
+        activity_id=strava_source.activity_id,
+        connection_id=strava_source.connection.id,
+        connection_revision=revision,
+        detail=None,
+        detail_failure="provider_error",
+        detail_retry_after=None,
+        streams=AuthenticatedJsonResponse(payload=_streams_payload(), received_at=datetime.now(timezone.utc)),
+        streams_failure=None,
+        streams_retry_after=None,
+    )
+    # The primary detail failure retains its public receipt reason; the ready
+    # stream's unproved clock still prevents all native publication and bytes.
+    assert finished.reason_code == "provider_error"
+    assert finished.streams_payload is None
+    assert finished.streams_generation_id is None
+    assert db.query(WorkoutDetailGeneration).filter_by(event_record_id=strava_source.record.id).count() == 0
+    assert db.query(WorkoutDetailRevisionOutbox).filter_by(event_record_id=strava_source.record.id).count() == 0
+
+
+@pytest.mark.parametrize("component", ["detail", "streams"])
+@pytest.mark.parametrize("status", ["ready", "empty"])
+def test_accepted_component_requires_nonnull_deadline_in_database(
+    strava_source: StravaSourceFixture, db: Session, component: str, status: str
+) -> None:
+    now = datetime.now(timezone.utc)
+    values: dict[str, Any] = {
+        "id": uuid4(),
+        "user_id": strava_source.user_id,
+        "event_record_id": strava_source.record.id,
+        "user_connection_id": strava_source.connection.id,
+        "provider_activity_id": strava_source.activity_id,
+        "idempotency_key": f"missing-expiry-{component}-{status}",
+        "connection_revision": f"{strava_source.connection.id}:1",
+        "status": "failed",
+        "requested_at": now,
+        "completed_at": now,
+        "attempt_count": 1,
+        "detail_status": "unavailable",
+        "streams_status": "unavailable",
+        f"{component}_status": status,
+        f"{component}_fetched_at": now,
+        f"{component}_expires_at": None,
+    }
+
+    # The savepoint isolates the expected constraint violation from the fixture
+    # transaction, so subsequent assertions still use a healthy session.
+    def insert_without_deadline() -> None:
+        with db.begin_nested():
+            db.add(StravaActivityRefresh(**values))
+            db.flush()
+
+    with pytest.raises(IntegrityError) as error:
+        insert_without_deadline()
+    assert error.value.orig.diag.constraint_name == f"ck_strava_activity_refresh_{component}_retention"
+    assert db.get(EventRecord, strava_source.record.id) is not None
+    assert db.query(StravaActivityRefresh).filter_by(idempotency_key=values["idempotency_key"]).count() == 0
+
+
+@pytest.mark.parametrize("mutation", ["expired", "revoked", "deleted", "clock_drift"])
+@pytest.mark.parametrize("conditional", [False, True])
+def test_strava_route_rechecks_authority_after_assembly_and_before_cached_304(
+    client: TestClient,
+    api_v1_prefix: str,
+    api_key: ApiKey,
+    strava_source: StravaSourceFixture,
+    db: Session,
+    monkeypatch: pytest.MonkeyPatch,
+    mutation: str,
+    conditional: bool,
+) -> None:
+    _install_provider_stubs(monkeypatch, strava_source)
+    headers = api_key_headers(api_key.plain_key)
+    published = _refresh(client, api_v1_prefix, strava_source, headers, "route-final-authority")
+    assert published.json()["status"] == "succeeded"
+    route_url = f"{api_v1_prefix}/users/{strava_source.user_id}/events/workouts/{strava_source.record.id}/route"
+    initial = client.get(route_url, headers=headers)
+    assert initial.status_code == 200
+    receipt = db.query(StravaActivityRefresh).filter_by(idempotency_key="route-final-authority").one()
+    changed = False
+
+    def change_authority() -> None:
+        nonlocal changed
+        if changed:
+            return
+        changed = True
+        if mutation == "revoked":
+            strava_source.connection.status = ConnectionStatus.REVOKED
+        elif mutation == "deleted":
+            strava_source.record.deleted_at = datetime.now(timezone.utc)
+        elif mutation == "clock_drift":
+            strava_source.record.start_datetime += timedelta(microseconds=1)
+            strava_source.record.end_datetime += timedelta(microseconds=1)
+        else:
+            fetched = datetime.now(timezone.utc) - timedelta(days=8)
+            expiry = fetched + STRAVA_REFRESH_TTL
+            receipt.streams_fetched_at = fetched
+            receipt.streams_expires_at = expiry
+            for manifest in db.query(WorkoutStreamManifest).all():
+                manifest.source_fetched_at = fetched
+                manifest.source_expires_at = expiry
+            route = db.query(WorkoutRouteManifest).one()
+            route.source_fetched_at = fetched
+            route.source_expires_at = expiry
+        db.flush()
+
+    if conditional:
+        original_conditional = detail_routes._not_modified
+
+        def change_before_cached_response(*args: Any, **kwargs: Any) -> Any:
+            cached = original_conditional(*args, **kwargs)
+            assert cached is not None
+            change_authority()
+            return cached
+
+        monkeypatch.setattr(detail_routes, "_not_modified", change_before_cached_response)
+    else:
+        original_decode = owned_detail_read_service._decode_route
+
+        def change_after_geometry_decoding(*args: Any, **kwargs: Any) -> Any:
+            geometry = original_decode(*args, **kwargs)
+            change_authority()
+            return geometry
+
+        monkeypatch.setattr(owned_detail_read_service, "_decode_route", change_after_geometry_decoding)
+    response = client.get(
+        route_url, headers={**headers, **({"If-None-Match": initial.headers["ETag"]} if conditional else {})}
+    )
+    assert changed is True
+    assert response.status_code == 404
+    assert response.json() == {"detail": "no_owned_detail"}
+    assert "polyline" not in response.text
+    assert "relief_parts" not in response.text
+    assert "ETag" not in response.headers
+
+
+@pytest.mark.parametrize("conditional", [False, True])
+@pytest.mark.parametrize("metadata_phase", ["initial_etag", "final_fence"])
+def test_route_expiry_after_etag_metadata_read_refuses_live_body_or_304_without_deadline_changes(
+    client: TestClient,
+    api_v1_prefix: str,
+    api_key: ApiKey,
+    strava_source: StravaSourceFixture,
+    db: Session,
+    monkeypatch: pytest.MonkeyPatch,
+    conditional: bool,
+    metadata_phase: str,
+) -> None:
+    _install_provider_stubs(monkeypatch, strava_source)
+    headers = api_key_headers(api_key.plain_key)
+    published = _refresh(client, api_v1_prefix, strava_source, headers, "late-etag-metadata-expiry")
+    assert published.json()["status"] == "succeeded"
+    route_url = f"{api_v1_prefix}/users/{strava_source.user_id}/events/workouts/{strava_source.record.id}/route"
+    initial = client.get(route_url, headers=headers)
+    assert initial.status_code == 200
+    receipt = db.query(StravaActivityRefresh).filter_by(idempotency_key="late-etag-metadata-expiry").one()
+    deadlines = receipt.detail_expires_at, receipt.streams_expires_at
+    assert deadlines[0] is not None
+    assert deadlines[1] is not None
+    route_manifest = db.query(WorkoutRouteManifest).one()
+    route_deadline = route_manifest.source_expires_at
+    stream_deadlines = {row.id: row.source_expires_at for row in db.query(WorkoutStreamManifest).all()}
+    future_now: datetime | None = None
+    in_final_fence = False
+    advanced_after_metadata = False
+
+    class MetadataClock(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> datetime:
+            if future_now is None:
+                return datetime.now(tz)
+            return future_now.astimezone(tz) if tz is not None else future_now.replace(tzinfo=None)
+
+    original_scalar = db.scalar
+
+    def finish_metadata_then_advance(statement: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal future_now, advanced_after_metadata
+        result = original_scalar(statement, *args, **kwargs)
+        is_route_metadata = any(
+            column.get("expr") is WorkoutRouteManifest for column in getattr(statement, "column_descriptions", [])
+        )
+        phase_matches = in_final_fence if metadata_phase == "final_fence" else not in_final_fence
+        if phase_matches and is_route_metadata and future_now is None:
+            assert result is not None
+            future_now = max(deadlines) + timedelta(microseconds=1)
+            advanced_after_metadata = True
+        return result
+
+    original_fence = detail_routes._fence_response
+
+    def enter_final_fence(*args: Any, **kwargs: Any) -> None:
+        nonlocal in_final_fence
+        in_final_fence = True
+        original_fence(*args, **kwargs)
+
+    monkeypatch.setattr(reads_module, "datetime", MetadataClock)
+    monkeypatch.setattr(db, "scalar", finish_metadata_then_advance)
+    monkeypatch.setattr(detail_routes, "_fence_response", enter_final_fence)
+    response = client.get(
+        route_url, headers={**headers, **({"If-None-Match": initial.headers["ETag"]} if conditional else {})}
+    )
+    assert advanced_after_metadata is True
+    if metadata_phase == "final_fence":
+        assert response.status_code == 404
+        assert response.json() == {"detail": "no_owned_detail"}
+        assert "polyline" not in response.text
+        assert "relief_parts" not in response.text
+        assert "ETag" not in response.headers
+    else:
+        # The initial validator was built after expiry. Its body must use that
+        # same completed-time context instead of the older live resolution.
+        assert response.status_code == 200
+        assert response.json()["availability"] == "not_available_or_not_authorized"
+        assert response.json()["polyline"] is None
+        assert response.json()["relief_parts"] == []
+        assert response.headers["ETag"] != initial.headers["ETag"]
+    assert (receipt.detail_expires_at, receipt.streams_expires_at) == deadlines
+    assert route_manifest.source_expires_at == route_deadline
+    assert {row.id: row.source_expires_at for row in db.query(WorkoutStreamManifest).all()} == stream_deadlines
+
+
+def test_resolver_resamples_utc_after_last_clock_barrier_metadata_query(
+    client: TestClient,
+    api_v1_prefix: str,
+    api_key: ApiKey,
+    strava_source: StravaSourceFixture,
+    db: Session,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_provider_stubs(monkeypatch, strava_source)
+    published = _refresh(
+        client, api_v1_prefix, strava_source, api_key_headers(api_key.plain_key), "late-resolution-metadata-expiry"
+    )
+    assert published.json()["status"] == "succeeded"
+    receipt = db.query(StravaActivityRefresh).filter_by(idempotency_key="late-resolution-metadata-expiry").one()
+    deadlines = receipt.detail_expires_at, receipt.streams_expires_at
+    assert deadlines[0] is not None
+    assert deadlines[1] is not None
+    future_now: datetime | None = None
+
+    class ResolutionClock(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> datetime:
+            if future_now is None:
+                return datetime.now(tz)
+            return future_now.astimezone(tz) if tz is not None else future_now.replace(tzinfo=None)
+
+    original_scalar = db.scalar
+
+    def finish_clock_barrier_then_advance(statement: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal future_now
+        result = original_scalar(statement, *args, **kwargs)
+        is_clock_barrier = any(
+            column.get("entity") is StravaActivityRefresh and column.get("name") == "completed_at"
+            for column in getattr(statement, "column_descriptions", [])
+        )
+        if is_clock_barrier:
+            future_now = max(deadlines) + timedelta(microseconds=1)
+        return result
+
+    monkeypatch.setattr(reads_module, "datetime", ResolutionClock)
+    monkeypatch.setattr(db, "scalar", finish_clock_barrier_then_advance)
+    resolved = owned_detail_read_service.resolve(db, strava_source.user_id, strava_source.record.id)
+    assert future_now is not None
+    assert resolved is not None
+    assert resolved.read_at == future_now
+    assert resolved.strava_detail_receipt is None
+    assert reads_module.has_ineligible_strava_component(db, resolved, "route") is True
+    assert (receipt.detail_expires_at, receipt.streams_expires_at) == deadlines
+
+
+@pytest.mark.parametrize("mutation", ["revoked", "deleted", "expired", "clock_drift"])
+def test_repeated_post_redacts_receipt_when_authority_changes_during_serialization(
+    client: TestClient,
+    api_v1_prefix: str,
+    api_key: ApiKey,
+    strava_source: StravaSourceFixture,
+    db: Session,
+    monkeypatch: pytest.MonkeyPatch,
+    mutation: str,
+) -> None:
+    calls = _install_provider_stubs(monkeypatch, strava_source)
+    key = "cached-receipt-final-fence"
+    headers = api_key_headers(api_key.plain_key)
+    assert _refresh(client, api_v1_prefix, strava_source, headers, key).json()["status"] == "succeeded"
+    original = strava_activity_refresh_service._to_receipt
+    changed = False
+
+    def change_after_receipt_snapshot(row: StravaActivityRefresh, now: datetime) -> StravaActivityRefreshReceipt:
+        nonlocal changed
+        receipt = original(row, now)
+        assert receipt.components.detail.payload is not None
+        assert receipt.components.streams.payload is not None
+        if not changed:
+            changed = True
+            if mutation == "revoked":
+                strava_source.connection.status = ConnectionStatus.REVOKED
+            elif mutation == "deleted":
+                strava_source.record.deleted_at = datetime.now(timezone.utc)
+            elif mutation == "clock_drift":
+                strava_source.record.start_datetime += timedelta(microseconds=1)
+                strava_source.record.end_datetime += timedelta(microseconds=1)
+            else:
+                fetched = datetime.now(timezone.utc) - timedelta(days=8)
+                for component in ("detail", "streams"):
+                    setattr(row, f"{component}_fetched_at", fetched)
+                    setattr(row, f"{component}_expires_at", fetched + STRAVA_REFRESH_TTL)
+            db.flush()
+        return receipt
+
+    monkeypatch.setattr(strava_activity_refresh_service, "_to_receipt", change_after_receipt_snapshot)
+    response = _refresh(client, api_v1_prefix, strava_source, headers, key)
+    assert response.status_code == 200
+    assert changed is True
+    assert response.json()["components"]["detail"]["payload"] is None
+    assert response.json()["components"]["streams"]["payload"] is None
+    assert calls == FetchCounts(detail=1, streams=1)
+
+
+def test_rejected_new_provider_clock_records_barrier_without_republishing_old_native_material(
+    client: TestClient,
+    api_v1_prefix: str,
+    api_key: ApiKey,
+    strava_source: StravaSourceFixture,
+    db: Session,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_provider_stubs(monkeypatch, strava_source)
+    headers = api_key_headers(api_key.plain_key)
+    published = _refresh(client, api_v1_prefix, strava_source, headers, "clock-before-correction")
+    assert published.json()["status"] == "succeeded"
+    native_url = (
+        f"{api_v1_prefix}/users/{strava_source.user_id}/events/workouts/{strava_source.record.id}/analytics/manifest"
+    )
+    before = client.get(native_url, headers=headers)
+    assert before.status_code == 200
+    assert len(before.json()["manifests"]) == 4
+    payload = _activity_payload(strava_source)
+    payload["start_date"] = (strava_source.record.start_datetime + timedelta(seconds=1)).isoformat()
+    original_start, original_end = strava_source.record.start_datetime, strava_source.record.end_datetime
+
+    def corrected_clock(_db: Session, _user_id: UUID, _activity_id: str) -> AuthenticatedJsonResponse:
+        return AuthenticatedJsonResponse(payload=payload, received_at=datetime.now(timezone.utc))
+
+    monkeypatch.setattr(strava_activity_refresh_service.workouts, "fetch_refresh_detail", corrected_clock)
+    rejected = _refresh(client, api_v1_prefix, strava_source, headers, "clock-correction-refused")
+    assert rejected.status_code == 200
+    assert rejected.json()["reason_code"] == "source_clock_changed"
+    assert rejected.json()["components"]["detail"]["payload"] is None
+    assert rejected.json()["components"]["streams"]["payload"] is None
+    barrier = db.query(StravaActivityRefresh).filter_by(idempotency_key="clock-correction-refused").one()
+    assert barrier.completed_at is not None
+    assert barrier.reason_code == "source_clock_changed"
+    assert db.query(WorkoutDetailGeneration).filter_by(event_record_id=strava_source.record.id).count() == 1
+    assert db.query(WorkoutDetailRevisionOutbox).filter_by(event_record_id=strava_source.record.id).count() == 1
+    after = client.get(native_url, headers=headers)
+    assert after.status_code == 200
+    assert after.json()["generation"] == before.json()["generation"]
+    assert after.json()["manifests"] == []
+    assert strava_source.record.start_datetime == original_start
+    assert strava_source.record.end_datetime == original_end
+
+
+def test_repeated_post_uses_latest_utc_after_receipt_snapshot_without_changing_deadlines(
+    client: TestClient,
+    api_v1_prefix: str,
+    api_key: ApiKey,
+    strava_source: StravaSourceFixture,
+    db: Session,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = _install_provider_stubs(monkeypatch, strava_source)
+    headers = api_key_headers(api_key.plain_key)
+    key = "receipt-clock-advances-during-assembly"
+    first = _refresh(client, api_v1_prefix, strava_source, headers, key)
+    assert first.json()["status"] == "succeeded"
+    row = db.query(StravaActivityRefresh).filter_by(idempotency_key=key).one()
+    deadlines = row.detail_expires_at, row.streams_expires_at
+    assert deadlines[0] is not None
+    assert deadlines[1] is not None
+    future_now: datetime | None = None
+
+    class ReceiptClock(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> datetime:
+            if future_now is None:
+                return datetime.now(tz)
+            return future_now.astimezone(tz) if tz is not None else future_now.replace(tzinfo=None)
+
+    original = strava_activity_refresh_service._to_receipt
+
+    def advance_clock_after_snapshot(receipt_row: StravaActivityRefresh, now: datetime) -> StravaActivityRefreshReceipt:
+        nonlocal future_now
+        receipt = original(receipt_row, now)
+        if future_now is None:
+            assert receipt.components.detail.payload is not None
+            assert receipt.components.streams.payload is not None
+            future_now = max(deadlines) + timedelta(microseconds=1)
+        return receipt
+
+    monkeypatch.setattr(refresh_service_module, "datetime", ReceiptClock)
+    monkeypatch.setattr(strava_activity_refresh_service, "_to_receipt", advance_clock_after_snapshot)
+    repeated = _refresh(client, api_v1_prefix, strava_source, headers, key)
+    assert repeated.status_code == 200
+    assert future_now is not None
+    assert repeated.json()["components"]["detail"]["payload"] is None
+    assert repeated.json()["components"]["streams"]["payload"] is None
+    for component in ("detail", "streams"):
+        original_expiry = first.json()["components"][component]["expires_at"]
+        assert repeated.json()["components"][component]["expires_at"] == original_expiry
+    assert (row.detail_expires_at, row.streams_expires_at) == deadlines
+    assert calls == FetchCounts(detail=1, streams=1)
 
 
 def test_detail_rate_limit_skips_second_upstream_component_request(
@@ -621,10 +1251,7 @@ def test_expired_components_are_independent_and_cleanup_preserves_overlapping_ap
     assert db.query(WorkoutStreamManifest).filter_by(generation_id=generation.id).count() == 0
     assert db.query(WorkoutRouteManifest).filter_by(generation_id=generation.id).count() == 0
     assert (
-        db.query(WorkoutStreamChunk)
-        .filter(WorkoutStreamChunk.stream_manifest_id.in_(stream_manifest_ids))
-        .count()
-        == 0
+        db.query(WorkoutStreamChunk).filter(WorkoutStreamChunk.stream_manifest_id.in_(stream_manifest_ids)).count() == 0
     )
     assert db.query(WorkoutRoutePart).filter_by(route_manifest_id=route_manifest_id).count() == 0
     assert db.query(WorkoutRouteChunk).filter(WorkoutRouteChunk.route_part_id.in_(route_part_ids)).count() == 0
@@ -774,7 +1401,7 @@ def test_final_publication_fence_rechecks_lease_clock_after_waiting_on_source_lo
             name="Lease fence run",
             type="Run",
             sport_type="Run",
-            start_date=(datetime.now(timezone.utc) - timedelta(days=1)).isoformat().replace("+00:00", "Z"),
+            start_date=(now - timedelta(days=1)).isoformat().replace("+00:00", "Z"),
             elapsed_time=3600,
             distance=10000.0,
             moving_time=3500,

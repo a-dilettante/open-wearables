@@ -25,6 +25,7 @@ from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.models import (
+    DataSource,
     EventRecord,
     StravaActivityRefresh,
     User,
@@ -40,6 +41,7 @@ from app.schemas.enums import ProviderName
 from app.schemas.workout_owned_detail.manifest import StreamProvenance
 from app.services.sdk_token_service import create_sdk_user_token
 from app.services.workout_owned_detail import analytics as analytics_service
+from app.services.workout_owned_detail import reads as reads_module
 from app.services.workout_owned_detail.hashing import stream_family_hash
 from app.services.workout_owned_detail.reads import NATIVE_STREAM_MANIFEST_CAP, NativeStreamResolutionLimitError
 from app.services.workout_owned_detail.strava_publication import (
@@ -658,7 +660,7 @@ def test_source_identity_revision_changes_invalidate_pinned_receipt(
     _assert_refusal(evidence.page(record.id, before), 409, "evidence_generation_changed")
 
 
-@pytest.mark.parametrize("kind", ["identity_time", "identity_version", "unit", "deleted"])
+@pytest.mark.parametrize("kind", ["identity_time", "identity_version", "unit", "deleted", "owner_transfer"])
 def test_final_fence_detects_changes_after_page_inventory_before_response(
     uploads: UploadApi, evidence: EvidenceApi, db: Session, monkeypatch: pytest.MonkeyPatch, kind: str
 ) -> None:
@@ -677,6 +679,10 @@ def test_final_fence_detects_changes_after_page_inventory_before_response(
             identity.healthkit_sync_version = 3
         elif kind == "unit":
             manifest.canonical_unit = "beats/s"
+        elif kind == "owner_transfer":
+            source = db.get(DataSource, record.data_source_id)
+            assert source is not None
+            source.user_id = UserFactory().id
         else:
             record.deleted_at = datetime.now(timezone.utc)
         db.flush()
@@ -685,8 +691,8 @@ def test_final_fence_detects_changes_after_page_inventory_before_response(
     monkeypatch.setattr(repository, "page", change_after_selection)
     _assert_refusal(
         evidence.page(record.id, snapshot),
-        404 if kind == "deleted" else 409,
-        "no_owned_detail" if kind == "deleted" else "evidence_generation_changed",
+        404 if kind in {"deleted", "owner_transfer"} else 409,
+        "no_owned_detail" if kind in {"deleted", "owner_transfer"} else "evidence_generation_changed",
     )
 
 
@@ -725,6 +731,10 @@ def strava_evidence(db: Session, client: TestClient, api_v1_prefix: str) -> Stra
         "heartrate": {"data": [130, 140, 141, 142]},
         "cadence": {"data": [80, None, 81, 82]},
     }
+    detail_clock = {
+        "start_date": record.start_datetime.isoformat(),
+        "elapsed_time": int((record.end_datetime - record.start_datetime).total_seconds()),
+    }
     refresh_id = "synthetic-strava-evidence-001"
     revision = f"{connection.id}:1"
     expires = now + timedelta(days=7)
@@ -737,7 +747,7 @@ def strava_evidence(db: Session, client: TestClient, api_v1_prefix: str) -> Stra
         user_id=user.id,
         refresh_id=refresh_id,
         connection_revision=revision,
-        detail_content_hash=None,
+        detail_content_hash=payload_hash(detail_clock),
         streams_payload=streams,
         streams_fetched_at=now,
         streams_expires_at=expires,
@@ -752,11 +762,16 @@ def strava_evidence(db: Session, client: TestClient, api_v1_prefix: str) -> Stra
         provider_activity_id=record.external_id,
         idempotency_key=refresh_id,
         connection_revision=revision,
-        status="partial",
+        status="succeeded",
         requested_at=now,
         completed_at=now,
         attempt_count=1,
-        detail_status="unavailable",
+        detail_status="ready",
+        detail_fetched_at=now,
+        detail_expires_at=expires,
+        detail_generation_id=generation.id,
+        detail_content_hash=payload_hash(detail_clock),
+        detail_payload=detail_clock,
         streams_status="ready",
         streams_fetched_at=now,
         streams_expires_at=expires,
@@ -790,6 +805,73 @@ def test_strava_native_sources_preserve_exact_recipe_unknown_cadence_and_gaps(
     assert cadence["availability"] == "partial"
     assert cadence["sample_count"] == 3
     assert cadence["gaps"] == [{"start_elapsed_us": 0, "end_elapsed_us": 1_250_000}]
+
+
+@pytest.mark.parametrize("request_kind", ["manifest", "initial_page_inventory", "final_page_inventory"])
+def test_native_expiry_after_final_inventory_query_filters_entries_and_refuses_bytes_with_original_deadlines(
+    strava_evidence: StravaEvidenceFixture, db: Session, monkeypatch: pytest.MonkeyPatch, request_kind: str
+) -> None:
+    fixture = strava_evidence
+    before = _snapshot(fixture.evidence, fixture.record)
+    deadlines = fixture.receipt.detail_expires_at, fixture.receipt.streams_expires_at
+    assert deadlines[0] is not None
+    assert deadlines[1] is not None
+    manifests = db.query(WorkoutStreamManifest).order_by(WorkoutStreamManifest.metric).all()
+    manifest_deadlines = {row.id: row.source_expires_at for row in manifests}
+    manifest_count = len(manifests)
+    last_manifest_id = manifests[-1].id
+    assert manifest_count == 2
+    future_now: datetime | None = None
+    inventory_calls = 0
+    decoded_chunks = 0
+    advance_on_call = manifest_count * (2 if request_kind == "final_page_inventory" else 1)
+
+    class InventoryClock(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> datetime:
+            if future_now is None:
+                return datetime.now(tz)
+            return future_now.astimezone(tz) if tz is not None else future_now.replace(tzinfo=None)
+
+    repository = analytics_service.workout_analytics_evidence_service.repository
+    original_inventory = repository.inventory
+    original_decode = analytics_service.decode_native_chunk
+
+    def finish_inventory_then_advance(session: Session, manifest_id: UUID) -> list[WorkoutStreamChunk]:
+        nonlocal inventory_calls, future_now
+        rows = original_inventory(session, manifest_id)
+        inventory_calls += 1
+        if inventory_calls == advance_on_call:
+            # Move time only after the final SQL inventory has returned. This
+            # leaves the resolved read time and every stored deadline unchanged.
+            assert manifest_id == last_manifest_id
+            future_now = max(deadlines) + timedelta(microseconds=1)
+        return rows
+
+    def count_native_decode(*args: Any, **kwargs: Any) -> Any:
+        nonlocal decoded_chunks
+        decoded_chunks += 1
+        return original_decode(*args, **kwargs)
+
+    monkeypatch.setattr(reads_module, "datetime", InventoryClock)
+    monkeypatch.setattr(analytics_service, "datetime", InventoryClock)
+    monkeypatch.setattr(repository, "inventory", finish_inventory_then_advance)
+    monkeypatch.setattr(analytics_service, "decode_native_chunk", count_native_decode)
+    if request_kind == "manifest":
+        response = fixture.evidence.manifest(fixture.record.id)
+        assert response.status_code == 200
+        assert response.json()["manifests"] == []
+        assert response.json()["exclusions"] == []
+        assert decoded_chunks == 0
+    else:
+        response = fixture.evidence.page(fixture.record.id, before)
+        _assert_refusal(response, 404, "no_owned_detail")
+        assert decoded_chunks == (1 if request_kind == "final_page_inventory" else 0)
+    assert future_now is not None
+    assert inventory_calls == advance_on_call
+    assert "raw_json" not in response.text
+    assert (fixture.receipt.detail_expires_at, fixture.receipt.streams_expires_at) == deadlines
+    assert {row.id: row.source_expires_at for row in db.query(WorkoutStreamManifest).all()} == manifest_deadlines
 
 
 @pytest.mark.parametrize(
@@ -912,12 +994,24 @@ def test_native_resolver_loads_only_current_receipt_metadata_and_refuses_payload
     db.flush()
     db.expunge_all()
     receipt_selects: list[str] = []
+    metadata_selects: list[str] = []
+    full_payload_projections: list[str] = []
 
     def capture_receipt_projection(execute_state: Any) -> None:
         if execute_state.is_select:
             sql = str(execute_state.statement)
             if "FROM strava_activity_refresh" in sql:
                 receipt_selects.append(sql)
+                if any(
+                    column.get("expr") is StravaActivityRefresh
+                    for column in execute_state.statement.column_descriptions
+                ):
+                    metadata_selects.append(sql)
+                for column in execute_state.statement.selected_columns:
+                    if getattr(getattr(column, "table", None), "name", None) == "strava_activity_refresh" and getattr(
+                        column, "key", None
+                    ) in {"detail_payload", "streams_payload"}:
+                        full_payload_projections.append(sql)
 
     event.listen(db, "do_orm_execute", capture_receipt_projection)
     try:
@@ -931,19 +1025,21 @@ def test_native_resolver_loads_only_current_receipt_metadata_and_refuses_payload
         assert not loaded_receipts.intersection(historical_ids)
         receipt = resolved.strava_refreshes[0]
         assert {"detail_payload", "streams_payload"} <= inspect(receipt).unloaded
-        assert len(receipt_selects) == 1
-        assert "strava_activity_refresh.detail_payload" not in receipt_selects[0]
-        assert "strava_activity_refresh.streams_payload" not in receipt_selects[0]
+        assert len(metadata_selects) == 1
+        assert full_payload_projections == []
+        # Two raw detail clock scalars may be read with JSON operators; the
+        # historical/provider JSON object itself must never be selected.
+        assert any("detail_payload" in sql for sql in receipt_selects)
+        queries_before_refusal = len(receipt_selects)
         for column in ("detail_payload", "streams_payload"):
             with pytest.raises(InvalidRequestError, match="raiseload"):
                 getattr(receipt, column)
         # Refusal must not issue a lazy provider-payload SELECT.
-        assert len(receipt_selects) == 1
+        assert len(receipt_selects) == queries_before_refusal
         response = fixture.evidence.manifest(event_id)
         assert response.status_code == 200
         assert len(response.json()["manifests"]) == 2
-        assert all("strava_activity_refresh.detail_payload" not in sql for sql in receipt_selects)
-        assert all("strava_activity_refresh.streams_payload" not in sql for sql in receipt_selects)
+        assert full_payload_projections == []
     finally:
         event.remove(db, "do_orm_execute", capture_receipt_projection)
 
@@ -1002,3 +1098,170 @@ def test_native_reference_overflow_refuses_before_loading_receipts_or_chunk_inve
         assert receipt_selects == []
     finally:
         event.remove(db, "do_orm_execute", capture_receipt_select)
+
+
+@pytest.mark.parametrize("kind", ["absent", "shifted_start", "naive_start", "bool_elapsed"])
+def test_historical_stream_receipt_without_exact_raw_clock_proof_is_not_native_evidence(
+    strava_evidence: StravaEvidenceFixture, db: Session, kind: str
+) -> None:
+    fixture = strava_evidence
+    before = _snapshot(fixture.evidence, fixture.record)
+    if kind == "absent":
+        fixture.receipt.detail_status = "failed"
+        fixture.receipt.detail_payload = None
+    else:
+        # Native resolution intentionally makes the full detail body raiseload;
+        # construct the synthetic mutation from its owned clock metadata.
+        payload = {
+            "start_date": fixture.record.start_datetime.isoformat(),
+            "elapsed_time": int((fixture.record.end_datetime - fixture.record.start_datetime).total_seconds()),
+        }
+        if kind == "shifted_start":
+            payload["start_date"] = (fixture.record.start_datetime + timedelta(microseconds=1)).isoformat()
+        elif kind == "naive_start":
+            payload["start_date"] = fixture.record.start_datetime.replace(tzinfo=None).isoformat()
+        else:
+            payload["elapsed_time"] = True
+        fixture.receipt.detail_payload = payload
+        fixture.receipt.detail_content_hash = payload_hash(payload)
+    db.flush()
+    after = _snapshot(fixture.evidence, fixture.record)
+    assert after["generation"] == before["generation"]
+    assert after["manifests"] == []
+    _assert_refusal(fixture.evidence.page(fixture.record.id, before), 404, "no_owned_detail")
+
+
+def test_later_clock_change_barrier_blocks_old_copies_until_new_stream_clock_proof_is_accepted(
+    strava_evidence: StravaEvidenceFixture, db: Session
+) -> None:
+    fixture = strava_evidence
+    before = _snapshot(fixture.evidence, fixture.record)
+    original_start, original_end = fixture.record.start_datetime, fixture.record.end_datetime
+    original_component = fixture.receipt.streams_generation_id
+    barrier_at = datetime.now(timezone.utc)
+    barrier = StravaActivityRefresh(
+        id=uuid4(),
+        user_id=fixture.receipt.user_id,
+        event_record_id=fixture.record.id,
+        user_connection_id=fixture.connection.id,
+        provider_activity_id=fixture.record.external_id,
+        idempotency_key="synthetic-clock-change-barrier",
+        connection_revision=fixture.receipt.connection_revision,
+        status="failed",
+        requested_at=barrier_at,
+        completed_at=barrier_at,
+        attempt_count=1,
+        reason_code="source_clock_changed",
+        detail_status="failed",
+        streams_status="unavailable",
+    )
+    db.add(barrier)
+    db.flush()
+    assert _snapshot(fixture.evidence, fixture.record)["manifests"] == []
+    _assert_refusal(fixture.evidence.page(fixture.record.id, before), 404, "no_owned_detail")
+
+    repository = WorkoutDetailGenerationRepository()
+    repository.lock_event_record(db, fixture.record.id)
+    now = datetime.now(timezone.utc)
+    detail = {"start_date": original_start.isoformat(), "elapsed_time": 3600}
+    # A fresh detail-only publication copies the old stream receipt untouched;
+    # that receipt must remain behind the barrier despite the newer generation.
+    copied = publish_strava_refresh_generation(
+        db,
+        repository,
+        fixture.record,
+        user_id=fixture.receipt.user_id,
+        refresh_id="synthetic-new-detail-old-streams",
+        connection_revision=fixture.receipt.connection_revision,
+        detail_content_hash=payload_hash(detail),
+        streams_payload=None,
+        streams_fetched_at=None,
+        streams_expires_at=None,
+        streams_replaced=False,
+        now=now,
+    )
+    db.add(
+        StravaActivityRefresh(
+            id=uuid4(),
+            user_id=fixture.receipt.user_id,
+            event_record_id=fixture.record.id,
+            user_connection_id=fixture.connection.id,
+            provider_activity_id=fixture.record.external_id,
+            idempotency_key="synthetic-new-detail-old-streams",
+            connection_revision=fixture.receipt.connection_revision,
+            status="partial",
+            requested_at=now,
+            completed_at=now,
+            attempt_count=1,
+            detail_status="ready",
+            detail_fetched_at=now,
+            detail_expires_at=now + timedelta(days=7),
+            detail_generation_id=copied.id,
+            detail_content_hash=payload_hash(detail),
+            detail_payload=detail,
+            streams_status="failed",
+        )
+    )
+    db.flush()
+    copied_snapshot = _snapshot(fixture.evidence, fixture.record)
+    assert copied_snapshot["generation"]["generation_id"] == str(copied.id)
+    assert copied_snapshot["manifests"] == []
+    copied_manifests = db.query(WorkoutStreamManifest).filter_by(generation_id=copied.id).all()
+    assert {row.source_refresh_id for row in copied_manifests} == {fixture.receipt.idempotency_key}
+
+    now = datetime.now(timezone.utc)
+    expiry = now + timedelta(days=7)
+    streams = {"time": {"data": [0, 1.25]}, "heartrate": {"data": [144, 145]}}
+    new_key = "synthetic-accepted-clock-after-barrier"
+    repository.lock_event_record(db, fixture.record.id)
+    accepted = publish_strava_refresh_generation(
+        db,
+        repository,
+        fixture.record,
+        user_id=fixture.receipt.user_id,
+        refresh_id=new_key,
+        connection_revision=fixture.receipt.connection_revision,
+        detail_content_hash=payload_hash(detail),
+        streams_payload=streams,
+        streams_fetched_at=now,
+        streams_expires_at=expiry,
+        streams_replaced=True,
+        now=now,
+    )
+    db.add(
+        StravaActivityRefresh(
+            id=uuid4(),
+            user_id=fixture.receipt.user_id,
+            event_record_id=fixture.record.id,
+            user_connection_id=fixture.connection.id,
+            provider_activity_id=fixture.record.external_id,
+            idempotency_key=new_key,
+            connection_revision=fixture.receipt.connection_revision,
+            status="succeeded",
+            requested_at=now,
+            completed_at=now,
+            attempt_count=1,
+            detail_status="ready",
+            detail_fetched_at=now,
+            detail_expires_at=expiry,
+            detail_generation_id=accepted.id,
+            detail_content_hash=payload_hash(detail),
+            detail_payload=detail,
+            streams_status="ready",
+            streams_fetched_at=now,
+            streams_expires_at=expiry,
+            streams_generation_id=accepted.id,
+            streams_content_hash=payload_hash(streams),
+            streams_payload=streams,
+        )
+    )
+    db.flush()
+    after = _snapshot(fixture.evidence, fixture.record)
+    assert len(after["manifests"]) == 1
+    assert after["manifests"][0]["source_refresh_id"] == new_key
+    assert after["manifests"][0]["component_generation_id"] == str(accepted.id)
+    assert after["manifests"][0]["component_generation_id"] != str(original_component)
+    assert fixture.evidence.page(fixture.record.id, after).status_code == 200
+    _assert_refusal(fixture.evidence.page(fixture.record.id, before), 409, "evidence_generation_changed")
+    assert fixture.record.start_datetime == original_start
+    assert fixture.record.end_datetime == original_end

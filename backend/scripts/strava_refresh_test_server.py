@@ -223,7 +223,7 @@ def _create_ow_tables(engine: Engine) -> None:
     BaseDbModel.metadata.create_all(bind=engine, tables=tables)
 
 
-def _seed_source() -> tuple[UUID, UUID, UUID, UUID, str, str]:
+def _seed_source() -> tuple[UUID, UUID, UUID, UUID, str, str, datetime, datetime]:
     from app.database import SessionLocal
     from app.models import ApiKey, DataSource, EventRecord, User, UserConnection
     from app.schemas.auth import ConnectionStatus
@@ -238,6 +238,7 @@ def _seed_source() -> tuple[UUID, UUID, UUID, UUID, str, str]:
     raw_api_key = f"sk-{secrets.token_hex(16)}"
     connection_revision = f"{connection_id}:1"
     start = now - timedelta(days=1)
+    end = start + timedelta(hours=1)
 
     with SessionLocal() as db:
         db.add(User(id=user_id, email=f"refresh-{user_id.hex}@test.invalid"))
@@ -283,7 +284,7 @@ def _seed_source() -> tuple[UUID, UUID, UUID, UUID, str, str]:
                 source_name="Strava",
                 duration_seconds=3600,
                 start_datetime=start,
-                end_datetime=start + timedelta(hours=1),
+                end_datetime=end,
                 zone_offset="+00:00",
             )
         )
@@ -297,7 +298,7 @@ def _seed_source() -> tuple[UUID, UUID, UUID, UUID, str, str]:
             )
         )
         db.commit()
-    return user_id, connection_id, source_id, event_record_id, raw_api_key, connection_revision
+    return user_id, connection_id, source_id, event_record_id, raw_api_key, connection_revision, start, end
 
 
 def _register_test_controls(
@@ -440,19 +441,21 @@ def _register_test_controls(
     )
 
 
-def _install_provider_stubs(counter: FetchCounter) -> None:
+def _install_provider_stubs(counter: FetchCounter, *, workout_start: datetime, workout_end: datetime) -> None:
     from app.services.providers.api_client import AuthenticatedJsonResponse
     from app.services.strava_activity_refresh_service import strava_activity_refresh_service
+    from app.services.workout_owned_detail.strava_publication import validated_activity_clock
 
-    now = datetime.now(timezone.utc)
-    start = (now - timedelta(days=1)).isoformat().replace("+00:00", "Z")
+    start = workout_start.isoformat().replace("+00:00", "Z")
+    elapsed_seconds = (workout_end - workout_start) // timedelta(seconds=1)
+    assert workout_end - workout_start == timedelta(seconds=elapsed_seconds)
     detail = ActivityPayload(
         id=int(_ACTIVITY_ID),
         name="Cross-service refresh fixture",
         type="Run",
         sport_type="Run",
         start_date=start,
-        elapsed_time=3600,
+        elapsed_time=elapsed_seconds,
         distance=10000.0,
         moving_time=3500,
         average_heartrate=150.0,
@@ -460,6 +463,10 @@ def _install_provider_stubs(counter: FetchCounter) -> None:
         average_speed=2.85,
         max_speed=4.2,
     ).model_dump()
+    accepted_clock = validated_activity_clock(detail["start_date"], detail["elapsed_time"])
+    assert accepted_clock is not None
+    assert accepted_clock.start == workout_start
+    assert accepted_clock.end == workout_end
     streams = StreamsPayload(
         time=StreamPayload(data=[0, 1, 2]),
         heartrate=StreamPayload(data=[145, 150, 155]),
@@ -506,9 +513,18 @@ def main() -> None:
 
         ow_engine = engine
         _create_ow_tables(ow_engine)
-        user_id, connection_id, _source_id, event_record_id, raw_api_key, connection_revision = _seed_source()
+        (
+            user_id,
+            connection_id,
+            _source_id,
+            event_record_id,
+            raw_api_key,
+            connection_revision,
+            workout_start,
+            workout_end,
+        ) = _seed_source()
         counter = FetchCounter()
-        _install_provider_stubs(counter)
+        _install_provider_stubs(counter, workout_start=workout_start, workout_end=workout_end)
         control_token = secrets.token_urlsafe(32)
         _register_test_controls(
             api,

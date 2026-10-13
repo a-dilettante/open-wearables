@@ -15,6 +15,7 @@ from app.database import DbSession
 from app.models import StravaActivityRefresh, UserConnection
 from app.repositories.strava_activity_refresh_repository import StravaActivityRefreshRepository
 from app.schemas.auth import ConnectionStatus
+from app.schemas.providers.strava.activity_import import ActivityJSON
 from app.schemas.providers.strava.refresh import (
     StravaActivityRefreshReceipt,
     StravaRefreshComponent,
@@ -25,6 +26,7 @@ from app.services.providers.strava.strategy import StravaStrategy
 from app.services.workout_owned_detail.strava_publication import (
     MAX_STREAM_POINTS,
     payload_hash,
+    validated_activity_clock,
 )
 from app.utils.structured_logging import log_structured
 
@@ -67,7 +69,7 @@ class StravaActivityRefreshService:
             now = datetime.now(timezone.utc)
             if existing.status != "running" or (existing.lease_expires_at and existing.lease_expires_at > now):
                 row, authority_loss = self.repository.receipt_state(db, existing, release_lock=True)
-                return self._receipt_response(row, now, authority_loss)
+                return self._receipt_response(db, row, authority_loss)
 
         record, source = self.repository.find_activity(db, user_id, activity_id)
         if record is None or source is None:
@@ -81,7 +83,7 @@ class StravaActivityRefreshService:
                 reason="source_deleted",
                 connection_revision=existing.connection_revision,
             )
-            return self._receipt_response(row, datetime.now(timezone.utc), "source_deleted")
+            return self._receipt_response(db, row, "source_deleted")
         if record.deleted_at is not None:
             row = self.repository.commit_unavailable(
                 db,
@@ -94,7 +96,7 @@ class StravaActivityRefreshService:
                 reason="source_deleted",
                 prior=existing,
             )
-            return self._receipt_response(row, datetime.now(timezone.utc), "source_deleted")
+            return self._receipt_response(db, row, "source_deleted")
 
         connection = self.repository.connection_for_user(db, user_id)
         if (
@@ -122,7 +124,7 @@ class StravaActivityRefreshService:
                 prior=existing,
             )
             row, authority_loss = self.repository.receipt_state(db, row)
-            return self._receipt_response(row, datetime.now(timezone.utc), authority_loss or reason)
+            return self._receipt_response(db, row, authority_loss or reason)
 
         claim_revision = self._connection_revision(connection)
         row, lease_token, should_run = self.repository.claim(
@@ -138,7 +140,7 @@ class StravaActivityRefreshService:
         )
         if not should_run:
             row, authority_loss = self.repository.receipt_state(db, row)
-            return self._receipt_response(row, datetime.now(timezone.utc), authority_loss)
+            return self._receipt_response(db, row, authority_loss)
 
         # The claim is committed before either call. Provider I/O is deliberately
         # outside row locks; final publication locks and revalidates authority.
@@ -147,7 +149,7 @@ class StravaActivityRefreshService:
         detail, detail_failure, detail_retry_after = self._fetch_detail(
             db, user_id, activity_id, connection, correlation_id
         )
-        if detail_failure in {"identity_mismatch", "rate_limited"}:
+        if detail is None:
             streams, streams_failure, streams_retry_after = None, detail_failure, detail_retry_after
         else:
             streams, streams_failure, streams_retry_after = self._fetch_streams(
@@ -169,7 +171,7 @@ class StravaActivityRefreshService:
             streams_failure=streams_failure,
             streams_retry_after=streams_retry_after,
         )
-        return self._receipt_response(row, datetime.now(timezone.utc), authority_loss)
+        return self._receipt_response(db, row, authority_loss)
 
     def get_receipt(
         self,
@@ -183,7 +185,7 @@ class StravaActivityRefreshService:
         if row is None:
             raise HTTPException(status_code=404, detail="source_refresh_not_found")
         row, authority_loss = self.repository.receipt_state(db, row)
-        return self._receipt_response(row, datetime.now(timezone.utc), authority_loss)
+        return self._receipt_response(db, row, authority_loss)
 
     @staticmethod
     def _connection_revision(connection: UserConnection | None) -> str | None:
@@ -227,9 +229,9 @@ class StravaActivityRefreshService:
             return None, "identity_mismatch", None
         try:
             # Validate required fields before accepting a fresh detail epoch.
-            from app.schemas.providers.strava.activity_import import ActivityJSON
-
             ActivityJSON.model_validate(payload)
+            if validated_activity_clock(payload.get("start_date"), payload.get("elapsed_time")) is None:
+                raise ValueError("invalid_provider_clock")
             payload_hash(payload)
         except Exception:
             self._observe_provider_fetch("detail", correlation_id, "invalid_provider_response")
@@ -398,12 +400,43 @@ class StravaActivityRefreshService:
 
     def _receipt_response(
         self,
+        db: DbSession,
         row: StravaActivityRefresh,
-        now: datetime,
         authority_loss: str | None,
     ) -> StravaActivityRefreshReceipt:
         """Build the wire receipt and redact it if current exact-source authority is lost."""
-        receipt = self._to_receipt(row, now)
+        receipt = self._to_receipt(row, datetime.now(timezone.utc))
+        row, fresh_loss = self.repository.receipt_state(db, row)
+        authority_loss = fresh_loss or authority_loss
+        now = datetime.now(timezone.utc)
+        if (
+            str(row.user_id) != receipt.user_id
+            or row.provider_activity_id != receipt.provider_activity_id
+            or row.idempotency_key != receipt.refresh_id
+            or (str(row.event_record_id) if row.event_record_id is not None else None) != receipt.event_record_id
+            or row.connection_revision != receipt.connection_revision
+            or row.status != receipt.status
+            or row.completed_at != receipt.completed_at
+        ):
+            authority_loss = authority_loss or "source_or_connection_changed"
+        components: dict[str, StravaRefreshComponent] = {}
+        for prefix in ("detail", "streams"):
+            component = getattr(receipt.components, prefix)
+            generation_id = getattr(row, f"{prefix}_generation_id")
+            expires_at = getattr(row, f"{prefix}_expires_at")
+            changed = (
+                getattr(row, f"{prefix}_status") != component.status
+                or (str(generation_id) if generation_id is not None else None) != component.generation_id
+                or getattr(row, f"{prefix}_content_hash") != component.content_hash
+                or getattr(row, f"{prefix}_fetched_at") != component.fetched_at
+                or expires_at != component.expires_at
+            )
+            if changed:
+                authority_loss = authority_loss or "source_or_connection_changed"
+            if expires_at is None or expires_at <= now or getattr(row, f"{prefix}_payload") is None:
+                component = component.model_copy(update={"payload": None})
+            components[prefix] = component
+        receipt = receipt.model_copy(update={"components": StravaRefreshComponents(**components)})
         if authority_loss is None:
             return receipt
         detail = receipt.components.detail.model_copy(update={"status": "unavailable", "payload": None})

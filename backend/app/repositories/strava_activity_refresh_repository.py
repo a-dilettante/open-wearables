@@ -25,8 +25,10 @@ from app.schemas.auth import ConnectionStatus
 from app.schemas.enums import ProviderName
 from app.schemas.providers.strava.refresh import STRAVA_REFRESH_TTL
 from app.services.workout_owned_detail.strava_publication import (
+    clock_matches_event,
     payload_hash,
     publish_strava_refresh_generation,
+    validated_activity_clock,
 )
 from app.utils.structured_logging import log_structured
 
@@ -54,10 +56,14 @@ class StravaActivityRefreshRepository:
         *,
         lock: bool = False,
     ) -> StravaActivityRefresh | None:
-        statement = select(StravaActivityRefresh).where(
-            StravaActivityRefresh.user_id == user_id,
-            StravaActivityRefresh.provider_activity_id == activity_id,
-            StravaActivityRefresh.idempotency_key == refresh_id,
+        statement = (
+            select(StravaActivityRefresh)
+            .where(
+                StravaActivityRefresh.user_id == user_id,
+                StravaActivityRefresh.provider_activity_id == activity_id,
+                StravaActivityRefresh.idempotency_key == refresh_id,
+            )
+            .execution_options(populate_existing=True)
         )
         if lock:
             statement = statement.with_for_update()
@@ -395,6 +401,22 @@ class StravaActivityRefreshRepository:
         if streams is not None and not row.requested_at <= streams.received_at <= now:
             streams, streams_failure = None, "invalid_provider_response"
 
+        # The parent is locked above. A fresh detail hash cannot attest native
+        # offsets anchored to a different or unproved event clock.
+        if detail is not None:
+            payload = detail.payload
+            clock = (
+                validated_activity_clock(payload.get("start_date"), payload.get("elapsed_time"))
+                if isinstance(payload, dict)
+                else None
+            )
+            if clock is None or not clock_matches_event(clock, owner_row[0]):
+                failure = "invalid_provider_response" if clock is None else "source_clock_changed"
+                detail, detail_failure = None, failure
+                streams, streams_failure = None, failure
+        elif streams is not None:
+            streams, streams_failure = None, "native_clock_unproved"
+
         detail_status, detail_fetched, detail_expiry, detail_payload, detail_hash = self._component_values(
             detail, detail_failure, now, is_detail=True
         )
@@ -492,6 +514,7 @@ class StravaActivityRefreshRepository:
         release_lock: bool = False,
     ) -> tuple[StravaActivityRefresh, str | None]:
         """Return persisted receipt identity and current authorization loss."""
+        db.refresh(row)
         authority_loss = self.authority_loss_reason(db, row)
         if release_lock:
             db.commit()
@@ -510,19 +533,49 @@ class StravaActivityRefreshRepository:
                 DataSource.user_id == row.user_id,
                 DataSource.provider == ProviderName.STRAVA,
             )
-            .execution_options(**{INCLUDE_DELETED: True})
+            .execution_options(**{INCLUDE_DELETED: True, "populate_existing": True})
         ).one_or_none()
         if owner_row is None or owner_row[0].deleted_at is not None:
             return "source_deleted"
+        if row.status in {"succeeded", "partial"}:
+            clock_values = db.execute(
+                select(
+                    StravaActivityRefresh.detail_payload["start_date"],
+                    StravaActivityRefresh.detail_payload["elapsed_time"],
+                ).where(StravaActivityRefresh.id == row.id)
+            ).one()
+            clock = validated_activity_clock(*clock_values)
+            if row.detail_status != "ready" or clock is None:
+                return "native_clock_unproved"
+            if not clock_matches_event(clock, owner_row[0]):
+                return "source_clock_changed"
+            latest_clock_change = db.scalar(
+                select(StravaActivityRefresh.completed_at)
+                .where(
+                    StravaActivityRefresh.user_id == row.user_id,
+                    StravaActivityRefresh.event_record_id == row.event_record_id,
+                    StravaActivityRefresh.provider_activity_id == row.provider_activity_id,
+                    StravaActivityRefresh.reason_code == "source_clock_changed",
+                    StravaActivityRefresh.completed_at.is_not(None),
+                )
+                .order_by(StravaActivityRefresh.completed_at.desc(), StravaActivityRefresh.id.desc())
+                .limit(1)
+            )
+            if latest_clock_change is not None and (
+                row.completed_at is None or row.completed_at <= latest_clock_change
+            ):
+                return "source_clock_changed"
         if row.user_connection_id is None:
             return "connection_revoked" if owner_row[1].user_connection_id is None else "source_or_connection_changed"
         if owner_row[1].user_connection_id != row.user_connection_id:
             return "source_or_connection_changed"
         connection = db.scalar(
-            select(UserConnection).where(
+            select(UserConnection)
+            .where(
                 UserConnection.id == row.user_connection_id,
                 UserConnection.user_id == row.user_id,
             )
+            .execution_options(populate_existing=True)
         )
         if connection is None or connection.status == ConnectionStatus.REVOKED:
             return "connection_revoked"
