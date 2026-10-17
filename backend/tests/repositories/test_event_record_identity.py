@@ -3,6 +3,7 @@
 import importlib.util
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest.mock import patch
 from uuid import UUID, uuid4
 
 import pytest
@@ -226,6 +227,33 @@ class TestInBatchDuplicates:
         assert len(result.inserted_ids) == 1
         assert result.id_map[second.id] == first.id
         assert db.query(EventRecord).filter_by(data_source_id=data_source.id).count() == 1
+
+    @pytest.mark.parametrize("race_backstop", [False, True])
+    @pytest.mark.parametrize("provider", ["apple", "strava"])
+    def test_precision_replay_is_apple_only_even_at_the_insert_race_backstop(
+        self, db: Session, race_backstop: bool, provider: str
+    ) -> None:
+        source = DataSourceFactory(provider=provider, source=provider)
+        repository = EventRecordRepository(EventRecord)
+        start = datetime(2026, 8, 16, 13, tzinfo=timezone.utc)
+        record = _record(db, source.id, "PROVIDER-OBJECT", start, start=start)
+        precise_end = record.end_datetime + timedelta(milliseconds=422)
+        record.end_datetime = precise_end
+        record.duration_seconds = 900
+        db.flush()
+        incoming = self._creator(source, "PROVIDER-OBJECT", start, duration_seconds=900).model_copy(
+            update={"provider": provider}
+        )
+        if race_backstop:
+            # Simulate the row becoming visible only at ON CONFLICT.
+            with patch.object(repository, "_resolve_existing_records", return_value={}):
+                repository.bulk_create(db, [incoming])
+        else:
+            repository.bulk_create(db, [incoming])
+        db.expire_all()
+        expected_end = precise_end if provider == "apple" else incoming.end_datetime
+        assert db.get(EventRecord, record.id).end_datetime == expected_end
+        assert db.query(EventRecord).filter_by(data_source_id=source.id).count() == 1
 
 
 class TestCorrectedWindowOwnedByAnotherRecord:

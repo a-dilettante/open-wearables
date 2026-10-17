@@ -78,6 +78,17 @@ Missing is never zero. A family that is absent, unread or not yet enriched says 
 `availability`; it is never reported as an empty measurement.
 </Warning>
 
+For the same HealthKit workout UUID and identical start, a detail upload can restore
+fractional seconds omitted from an existing whole-second summary end. The whole-second
+end must match exactly; this does not reconcile timer, moving or elapsed clocks across
+providers. A later truncated summary replay preserves the precise end. Reported
+`duration_seconds` remains independent of this date refinement.
+
+A refinement publishes a new generation and the ordinary workout-updated notification,
+even when family bytes and `root_content_hash` stay unchanged. Replays are no-ops, stale
+sync versions are rejected, and a collision with another workout's window fails with
+`identity_conflict`. Existing historical rows are not automatically backfilled.
+
 ## Availability states
 
 Every family reports one of five states. There is deliberately no `permission_denied`: HealthKit
@@ -213,8 +224,9 @@ curl -H "X-Open-Wearables-API-Key: YOUR_API_KEY" \
 ```
 
 A match returns `304 Not Modified` with an empty body. When the workout republishes — a late route,
-a richer sample set, a correction — `generation_number` and `root_content_hash` both change, the
-ETag changes with them, and you get a `200` with the new content.
+a richer sample set, a correction — `generation_number` changes, the ETag changes with it,
+and you get a `200` with the new content. `root_content_hash` changes when family content
+changes; a parent end-precision refinement alone retains the same family hash.
 
 `Cache-Control: private` is deliberate: these bodies are personal health data. Revalidation by the
 client that fetched them is fine; a shared cache is not.

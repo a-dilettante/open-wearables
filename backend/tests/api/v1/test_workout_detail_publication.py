@@ -1,7 +1,7 @@
 """Generations, identity resolution and tombstones for workout-owned detail."""
 
 from collections.abc import Generator
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any
 from unittest.mock import patch
 
@@ -24,6 +24,7 @@ from app.models import (
 )
 from app.repositories.data_source_repository import DataSourceRepository
 from app.schemas.enums import ProviderName
+from app.services.apple.healthkit.import_service import import_service
 from app.services.sdk_token_service import create_sdk_user_token
 from app.services.workout_owned_detail.reads import OwnedDetailReadService
 from tests.api.v1.workout_detail_builders import (
@@ -395,10 +396,7 @@ class TestTombstones:
         # The workout is gone from every default read...
         assert db.query(EventRecord).filter_by(category="workout").count() == 0
         tombstoned = (
-            db.query(EventRecord)
-            .filter_by(category="workout")
-            .execution_options(**{INCLUDE_DELETED: True})
-            .one()
+            db.query(EventRecord).filter_by(category="workout").execution_options(**{INCLUDE_DELETED: True}).one()
         )
         assert tombstoned.deleted_at is not None
         assert OwnedDetailReadService().resolve(db, user.id, tombstoned.id) is None
@@ -464,12 +462,7 @@ class TestTombstones:
         with patch("app.services.workout_owned_detail.service.on_workout_deleted") as deleted_event:
             assert api.tombstone(corrected).json() == {"state": "deleted"}
 
-        record = (
-            db.query(EventRecord)
-            .filter_by(category="workout")
-            .execution_options(**{INCLUDE_DELETED: True})
-            .one()
-        )
+        record = db.query(EventRecord).filter_by(category="workout").execution_options(**{INCLUDE_DELETED: True}).one()
         assert record.deleted_at == corrected_at
         assert db.query(WorkoutDetailRevisionOutbox).filter_by(event_type="deleted").count() == 2
         assert deleted_event.call_count == 1
@@ -482,3 +475,172 @@ class TestTombstones:
         body = self._tombstone()
         body["identity"]["healthkit_workout_uuid"] = None
         assert api.tombstone(body).status_code == 400
+
+
+class TestHealthKitEndPrecision:
+    def _summary(self, db: Session, user: User, end: datetime) -> None:
+        import_service.load_data(
+            db,
+            {
+                "provider": "apple",
+                "sdkVersion": "1.0.0",
+                "syncTimestamp": WORKOUT_END.isoformat(),
+                "data": {
+                    "workouts": [
+                        {
+                            "id": WORKOUT_UUID,
+                            "type": "running",
+                            "startDate": WORKOUT_START.isoformat(),
+                            "endDate": end.isoformat(),
+                            "zoneOffset": "-04:00",
+                            "source": {"name": "Synthetic Watch", "deviceModel": "Watch7,1"},
+                            "values": [{"type": "duration", "unit": "s", "value": 900}],
+                        }
+                    ],
+                },
+            },
+            str(user.id),
+        )
+
+    @pytest.mark.parametrize("milliseconds", [420, 422, 259])
+    def test_detail_restores_summary_end_precision_without_changing_reported_duration(
+        self, api: UploadApi, db: Session, user: User, milliseconds: int
+    ) -> None:
+        self._summary(db, user, WORKOUT_END)
+        record = db.query(EventRecord).filter_by(category="workout").one()
+        original_id = record.id
+        precise_end = WORKOUT_END + timedelta(milliseconds=milliseconds)
+
+        with patch("app.services.workout_owned_detail.service.event_record_service") as records:
+            result = api.publish(
+                "upload-clock-precise-01",
+                build_upload(identity_block=identity(end=precise_end), heart_rate_chunks=_hr()),
+            )
+
+        assert result.json()["state"] == "published"
+        db.expire_all()
+        record = db.query(EventRecord).filter_by(category="workout").one()
+        assert record.id == original_id
+        assert record.end_datetime == precise_end
+        assert record.duration_seconds == 900
+        records.emit_workout_lifecycle_event.assert_called_once()
+        assert records.emit_workout_lifecycle_event.call_args.args[1:] == (original_id, "updated")
+
+        # The lower-precision summary can arrive again after detail.
+        self._summary(db, user, WORKOUT_END)
+        db.expire_all()
+        assert db.get(EventRecord, original_id).end_datetime == precise_end
+
+    def test_clock_only_refinement_publishes_once_even_when_family_content_is_unchanged(
+        self, api: UploadApi, db: Session
+    ) -> None:
+        api.publish("upload-clock-base-001", build_upload(heart_rate_chunks=_hr()))
+        original = db.query(WorkoutDetailGeneration).one()
+        original_hash = original.root_content_hash
+        precise = build_upload(
+            identity_block=identity(end=WORKOUT_END + timedelta(milliseconds=422)), heart_rate_chunks=_hr()
+        )
+
+        changed = api.publish("upload-clock-refine-1", precise)
+        assert changed.json() == {"state": "published", "generation_number": 2, "failure_reason": None}
+        assert db.query(WorkoutDetailGeneration).filter_by(is_published=True).one().root_content_hash == original_hash
+        assert db.query(WorkoutDetailRevisionOutbox).count() == 2
+
+        replay = api.publish("upload-clock-refine-2", precise)
+        assert replay.json()["state"] == "noop"
+        assert db.query(WorkoutDetailGeneration).count() == 2
+        assert db.query(WorkoutDetailRevisionOutbox).count() == 2
+
+    def test_summary_after_detail_keeps_precise_end_and_independent_duration(
+        self, api: UploadApi, db: Session, user: User
+    ) -> None:
+        precise_end = WORKOUT_END + timedelta(milliseconds=422)
+        api.publish(
+            "upload-clock-first-01", build_upload(identity_block=identity(end=precise_end), heart_rate_chunks=_hr())
+        )
+        self._summary(db, user, WORKOUT_END)
+        db.expire_all()
+        record = db.query(EventRecord).filter_by(category="workout").one()
+        assert record.end_datetime == precise_end
+        assert record.duration_seconds == 900
+
+    def test_unrelated_uuid_does_not_gain_another_workouts_precision(
+        self, api: UploadApi, db: Session, apple_source: DataSource
+    ) -> None:
+        other_uuid = "00000000-0000-4000-8000-0000000000ff"
+        original = EventRecordFactory(
+            data_source=apple_source,
+            category="workout",
+            external_id=WORKOUT_UUID,
+            start_datetime=WORKOUT_START,
+            end_datetime=WORKOUT_END,
+        )
+        db.commit()
+        api.publish(
+            "upload-clock-other-01",
+            build_upload(
+                identity_block=identity(workout_uuid=other_uuid, end=WORKOUT_END + timedelta(milliseconds=422)),
+                heart_rate_chunks=_hr(),
+            ),
+        )
+        db.expire_all()
+        assert db.get(EventRecord, original.id).end_datetime == WORKOUT_END
+        assert db.query(EventRecord).filter_by(category="workout").count() == 2
+
+    def test_stale_detail_cannot_refine_a_newer_versions_end(self, api: UploadApi, db: Session) -> None:
+        api.publish(
+            "upload-clock-newer-01",
+            build_upload(
+                identity_block=identity(sync_identifier="sync-clock", sync_version=5), heart_rate_chunks=_hr()
+            ),
+        )
+        stale = api.publish(
+            "upload-clock-stale-01",
+            build_upload(
+                identity_block=identity(
+                    sync_identifier="sync-clock", sync_version=3, end=WORKOUT_END + timedelta(milliseconds=422)
+                ),
+                heart_rate_chunks=_hr(),
+            ),
+        )
+        assert stale.json()["failure_reason"] == "stale_sync_version"
+        db.expire_all()
+        assert db.query(EventRecord).filter_by(category="workout").one().end_datetime == WORKOUT_END
+
+    def test_precision_collision_fails_atomically(self, api: UploadApi, db: Session, apple_source: DataSource) -> None:
+        api.publish("upload-clock-collide-1", build_upload(heart_rate_chunks=_hr()))
+        precise_end = WORKOUT_END + timedelta(milliseconds=422)
+        EventRecordFactory(
+            data_source=apple_source,
+            category="workout",
+            external_id="different-healthkit-object",
+            start_datetime=WORKOUT_START,
+            end_datetime=precise_end,
+        )
+        db.commit()
+
+        result = api.publish(
+            "upload-clock-collide-2",
+            build_upload(identity_block=identity(end=precise_end), heart_rate_chunks=_hr()),
+        )
+        assert result.json()["state"] == "failed"
+        assert result.json()["failure_reason"] == "identity_conflict"
+        db.expire_all()
+        assert db.query(EventRecord).filter_by(external_id=WORKOUT_UUID).one().end_datetime == WORKOUT_END
+        assert db.query(WorkoutDetailGeneration).count() == 1
+        assert db.query(WorkoutDetailRevisionOutbox).count() == 1
+
+    @pytest.mark.parametrize("end_delta", [timedelta(seconds=20), timedelta(milliseconds=789)])
+    def test_actual_summary_corrections_are_not_suppressed(
+        self, api: UploadApi, db: Session, user: User, end_delta: timedelta
+    ) -> None:
+        api.publish(
+            "upload-clock-correction-1",
+            build_upload(
+                identity_block=identity(end=WORKOUT_END + timedelta(milliseconds=422)), heart_rate_chunks=_hr()
+            ),
+        )
+        corrected_end = WORKOUT_END + end_delta
+        self._summary(db, user, corrected_end)
+        db.expire_all()
+        assert db.query(EventRecord).filter_by(category="workout").one().end_datetime == corrected_end

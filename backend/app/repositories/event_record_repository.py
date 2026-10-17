@@ -29,6 +29,7 @@ from sqlalchemy import update as sa_update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Query, selectinload
+from sqlalchemy.sql.elements import ColumnElement
 
 from app.database import INCLUDE_DELETED, DbSession
 from app.models import (
@@ -369,6 +370,33 @@ class EventRecordRepository(
         )
         return owner is not None
 
+    def _end_preserving_apple_precision(
+        self,
+        apple_source_ids: set[UUID],
+        external_id: Any,
+        start: Any,
+        end: Any,
+    ) -> ColumnElement[datetime]:
+        """Keep a precise Apple end when the same object replays its truncated summary.
+
+        Evaluate against the UPDATE target, including the INSERT race backstop,
+        so a concurrent detail publication cannot lose its precision.
+        """
+        return case(
+            (
+                and_(
+                    self.model.data_source_id.in_(apple_source_ids),
+                    self.model.category == "workout",
+                    self.model.external_id.is_not(None),
+                    self.model.external_id == external_id,
+                    self.model.start_datetime == start,
+                    func.date_trunc("second", self.model.end_datetime) == end,
+                ),
+                self.model.end_datetime,
+            ),
+            else_=end,
+        )
+
     @staticmethod
     def _dedupe_pending_inserts(
         pending_inserts: list[dict[str, Any]],
@@ -430,6 +458,7 @@ class EventRecordRepository(
             by_provider.setdefault(provider, []).append(c)
 
         identity_to_source_id: dict[DataSourceIdentity, UUID] = {}
+        apple_source_ids: set[UUID] = set()
 
         for provider, provider_creators in by_provider.items():
             unique_identities: set[DataSourceIdentity] = set()
@@ -441,6 +470,8 @@ class EventRecordRepository(
                 db_session, provider, user_connection_id, unique_identities
             )
             identity_to_source_id.update(batch_result)
+            if provider == ProviderName.APPLE:
+                apple_source_ids.update(batch_result.values())
 
         values_list: list[dict[str, Any]] = []
         for creator in creators:
@@ -490,6 +521,15 @@ class EventRecordRepository(
                 for column in EVENT_RECORD_UPSERT_COLUMNS
                 if values[column] != getattr(existing, column)
             }
+            if (
+                existing.data_source_id in apple_source_ids
+                and existing.category == "workout"
+                and existing.external_id is not None
+                and existing.external_id == values["external_id"]
+                and existing.start_datetime == values["start_datetime"]
+                and existing.end_datetime.replace(microsecond=0) == values["end_datetime"]
+            ):
+                changes.pop("end_datetime", None)
             if self._window_is_owned_by_another_record(db_session, existing, values, changes):
                 # The source re-exported one session under a fresh UUID, so the
                 # corrected window already belongs to the other copy. Keep this
@@ -502,6 +542,10 @@ class EventRecordRepository(
                 unchanged_ids.append(existing.id)
                 continue
 
+            if "end_datetime" in changes and apple_source_ids:
+                changes["end_datetime"] = self._end_preserving_apple_precision(
+                    apple_source_ids, values["external_id"], values["start_datetime"], values["end_datetime"]
+                )
             db_session.execute(
                 sa_update(self.model).where(self.model.id == existing.id).values(**changes, deleted_at=None)
             )
@@ -530,6 +574,12 @@ class EventRecordRepository(
                     index_where=text("external_id IS NOT NULL"),
                     set_={
                         **{column: stmt.excluded[column] for column in EVENT_RECORD_UPSERT_COLUMNS},
+                        "end_datetime": self._end_preserving_apple_precision(
+                            apple_source_ids,
+                            stmt.excluded.external_id,
+                            stmt.excluded.start_datetime,
+                            stmt.excluded.end_datetime,
+                        ),
                         "deleted_at": None,
                     },
                 )

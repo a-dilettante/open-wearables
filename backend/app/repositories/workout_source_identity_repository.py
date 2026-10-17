@@ -56,8 +56,12 @@ class WorkoutSourceIdentityRepository:
         )
         return list(db_session.execute(statement).scalars().all())
 
-    def for_event_record(self, db_session: DbSession, event_record_id: UUID) -> WorkoutSourceIdentity | None:
+    def for_event_record(
+        self, db_session: DbSession, event_record_id: UUID, *, refresh: bool = False
+    ) -> WorkoutSourceIdentity | None:
         statement = select(WorkoutSourceIdentity).where(WorkoutSourceIdentity.event_record_id == event_record_id)
+        if refresh:
+            statement = statement.execution_options(populate_existing=True)
         return db_session.execute(statement).scalars().one_or_none()
 
     def event_records_by_external_id(
