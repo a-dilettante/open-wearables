@@ -29,6 +29,8 @@ class CeleryTask(StrEnum):
     RENEW_OURA_WEBHOOKS = f"{_PREFIX}.renew_oura_webhooks_task.renew_oura_webhooks"
     GENERATE_SEED_DATA = f"{_PREFIX}.seed_data_task.generate_seed_data"
     SEND_INVITATION_EMAIL = f"{_PREFIX}.send_email_task.send_invitation_email_task"
+    BACKFILL_STRAVA_STREAMS = f"{_PREFIX}.strava_stream_backfill_task.backfill_strava_streams"
+    RETRY_STRAVA_WORKOUT_STREAMS = f"{_PREFIX}.strava_stream_retry_task.retry_strava_workout_streams"
     SYNC_VENDOR_DATA = f"{_PREFIX}.sync_vendor_data_task.sync_vendor_data"
     SEND_TELEMETRY_PING = f"{_PREFIX}.telemetry_task.send_telemetry_ping"
     PROCESS_WEBHOOK_PUSH = f"{_PREFIX}.webhook_push_task.process_webhook_push"

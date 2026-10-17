@@ -38,6 +38,8 @@ from .refresh_dashboard_stats_task import refresh_dashboard_total_data_points
 from .renew_oura_webhooks_task import renew_oura_webhooks
 from .seed_data_task import generate_seed_data
 from .send_email_task import send_invitation_email_task
+from .strava_stream_backfill_task import backfill_strava_streams
+from .strava_stream_retry_task import retry_strava_workout_streams
 from .sync_vendor_data_task import sync_vendor_data
 from .telemetry_task import send_telemetry_ping
 from .webhook_push_task import process_webhook_push
@@ -79,6 +81,8 @@ __all__ = [
     "process_webhook_push",
     "reconcile_provider_webhooks",
     "sync_withings_user_subscriptions",
+    "backfill_strava_streams",
+    "retry_strava_workout_streams",
     "renew_oura_webhooks",
     "send_telemetry_ping",
     # Outgoing webhooks

@@ -1,5 +1,6 @@
 import threading
 from collections import defaultdict
+from collections.abc import Sequence
 from datetime import datetime
 from decimal import Decimal
 from logging import Logger, getLogger
@@ -227,6 +228,24 @@ class TimeSeriesService(
     def get_count_in_range(self, db_session: DbSession, start_datetime: datetime, end_datetime: datetime) -> int:
         """Get count of data points within a datetime range."""
         return self.crud.get_count_in_range(db_session, start_datetime, end_datetime)
+
+    def count_samples_for_source_window(
+        self,
+        db_session: DbSession,
+        user_id: UUID,
+        source: str,
+        start_datetime: datetime,
+        end_datetime: datetime,
+        series_types: Sequence[SeriesType] | None = None,
+        data_source_id: UUID | None = None,
+    ) -> int:
+        """Count one user's samples from ``source`` inside a workout window.
+
+        ``data_source_id`` scopes the count to a single connection.
+        """
+        return self.crud.count_samples_for_source_window(
+            db_session, user_id, source, start_datetime, end_datetime, series_types, data_source_id
+        )
 
     def get_daily_histogram(
         self,
