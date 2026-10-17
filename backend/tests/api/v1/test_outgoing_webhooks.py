@@ -35,6 +35,8 @@ from app.services.outgoing_webhooks.events import (
     on_sync_data_type_finished,
     on_timeseries_batch_saved,
     on_workout_created,
+    on_workout_deleted,
+    on_workout_updated,
 )
 from app.services.timeseries_service import timeseries_service
 from app.utils.context import sync_run_context
@@ -99,6 +101,88 @@ class TestWebhookEmit:
         assert args.kwargs["args"][1]["data"]["calories_kcal"] == 450.0
         assert args.kwargs["args"][1]["data"]["distance_meters"] == 10000.0
         assert args.kwargs["args"][1]["data"]["avg_heart_rate_bpm"] == 155
+
+    @patch("app.services.outgoing_webhooks.events.celery_app")
+    def test_on_workout_updated_mirrors_created_with_its_own_key(self, mock_task: MagicMock) -> None:
+        uid = uuid4()
+        rid = uuid4()
+        common = {
+            "record_id": rid,
+            "user_id": uid,
+            "provider": "apple",
+            "device": "Watch7,5",
+            "workout_type": "RUNNING",
+            "start_time": "2026-01-01T00:00:00",
+            "end_time": "2026-01-01T01:00:00",
+            "zone_offset": "+01:00",
+            "duration_seconds": 3600,
+            "distance_meters": 10000.0,
+        }
+        on_workout_created(**common)
+        created_call = mock_task.send_task.call_args
+        mock_task.send_task.reset_mock()
+
+        on_workout_updated(**common)
+        updated_call = mock_task.send_task.call_args
+
+        assert updated_call.kwargs["args"][0] == "workout.updated"
+        created_data = created_call.kwargs["args"][1]["data"]
+        assert updated_call.kwargs["args"][1]["data"] == created_data, "the payload mirrors workout.created"
+
+        created_key = created_call.kwargs["kwargs"]["idempotency_key"]
+        updated_key = updated_call.kwargs["kwargs"]["idempotency_key"]
+        assert created_key == f"workout.created.{rid}"
+        assert updated_key.startswith(f"workout.updated.{rid}.")
+        assert updated_key != created_key
+
+    @patch("app.services.outgoing_webhooks.events.celery_app")
+    def test_workout_updated_key_tracks_the_revision(self, mock_task: MagicMock) -> None:
+        uid = uuid4()
+        rid = uuid4()
+        common = {
+            "record_id": rid,
+            "user_id": uid,
+            "provider": "apple",
+            "device": "Watch7,5",
+            "workout_type": "RUNNING",
+            "start_time": "2026-01-01T00:00:00",
+            "end_time": "2026-01-01T01:00:00",
+            "zone_offset": "+01:00",
+            "duration_seconds": 3600,
+        }
+        on_workout_updated(**common, distance_meters=10000.0)
+        first = mock_task.send_task.call_args.kwargs["kwargs"]["idempotency_key"]
+        on_workout_updated(**common, distance_meters=10000.0)
+        replay = mock_task.send_task.call_args.kwargs["kwargs"]["idempotency_key"]
+        on_workout_updated(**common, distance_meters=10500.0)
+        corrected = mock_task.send_task.call_args.kwargs["kwargs"]["idempotency_key"]
+
+        assert replay == first, "an identical re-emission stays deduplicated"
+        assert corrected != first, "a real correction must be delivered"
+
+    @patch("app.services.outgoing_webhooks.events.celery_app")
+    def test_on_workout_deleted_dispatches(self, mock_task: MagicMock) -> None:
+        uid = uuid4()
+        rid = uuid4()
+        dsid = uuid4()
+        on_workout_deleted(
+            record_id=rid,
+            user_id=uid,
+            provider="apple",
+            data_source_id=dsid,
+            external_id="801B68D7-F4AA-4A23-BD26-A3BA1BA6B08D",
+            deleted_at="2026-01-02T00:00:00+00:00",
+        )
+        mock_task.send_task.assert_called_once()
+        args = mock_task.send_task.call_args
+        assert args.kwargs["args"][0] == "workout.deleted"
+        data = args.kwargs["args"][1]["data"]
+        assert data["id"] == str(rid)
+        assert data["user_id"] == str(uid)
+        assert data["data_source_id"] == str(dsid)
+        assert data["external_id"] == "801B68D7-F4AA-4A23-BD26-A3BA1BA6B08D"
+        assert data["deleted_at"] == "2026-01-02T00:00:00+00:00"
+        assert args.kwargs["kwargs"]["idempotency_key"].startswith(f"workout.deleted.{rid}.")
 
     @patch("app.services.outgoing_webhooks.events.celery_app")
     def test_on_sleep_created_dispatches(self, mock_task: MagicMock) -> None:

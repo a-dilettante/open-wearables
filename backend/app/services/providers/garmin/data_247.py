@@ -2076,27 +2076,34 @@ class Garmin247Data(Base247DataTemplate):
 
         # Single bulk insert for EventRecords
         if all_records:
-            inserted_ids = event_record_service.bulk_create(db, all_records)
+            upsert = event_record_service.bulk_create(db, all_records)
             db.flush()
 
-            inserted_set = set(inserted_ids)
+            # Details are written for the records this batch actually inserted,
+            # as before. The existing/changed sets are still handed over so the
+            # webhook action is derived from the upsert outcome rather than
+            # assumed to be "created".
+            inserted_set = set(upsert.inserted_ids)
+            existing_ids = {*upsert.updated_ids, *upsert.unchanged_ids}
+            changed_ids = set(upsert.updated_ids)
 
-            # Bulk create sleep details for actually inserted records
-            sleep_details = [d for d in all_sleep_details if d.record_id in inserted_set]
-            if sleep_details:
-                event_record_service.bulk_create_details(db, sleep_details, detail_type="sleep")
+            for details, detail_type in (
+                (all_sleep_details, "sleep"),
+                (all_workout_details, "workout"),
+                (all_mct_details, "menstrual_cycle"),
+            ):
+                inserted_details = [d for d in details if d.record_id in inserted_set]
+                if not inserted_details:
+                    continue
+                event_record_service.bulk_create_details(
+                    db,
+                    inserted_details,
+                    detail_type=detail_type,
+                    existing_record_ids=existing_ids,
+                    changed_record_ids=changed_ids,
+                )
 
-            # Bulk create workout details for actually inserted records
-            workout_details = [d for d in all_workout_details if d.record_id in inserted_set]
-            if workout_details:
-                event_record_service.bulk_create_details(db, workout_details, detail_type="workout")
-
-            # Bulk create MCT details for actually inserted records
-            mct_details = [d for d in all_mct_details if d.record_id in inserted_set]
-            if mct_details:
-                event_record_service.bulk_create_details(db, mct_details, detail_type="menstrual_cycle")  # ty:ignore[invalid-argument-type]
-
-            count += WriteCounts(len(inserted_ids), 0)
+            count += WriteCounts(len(upsert.inserted_ids), len(upsert.updated_ids))
 
         if all_health_scores:
             count += health_score_service.bulk_create(db, all_health_scores)

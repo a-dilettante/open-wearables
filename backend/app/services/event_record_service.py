@@ -33,6 +33,7 @@ from app.repositories import (
 from app.repositories.data_point_series_repository import WorkoutWindow
 from app.repositories.data_type_coverage_repository import data_type_coverage_repository
 from app.repositories.device_type_priority_repository import DeviceTypePriorityRepository
+from app.repositories.event_record_repository import EventRecordUpsertResult
 from app.schemas.enums import HealthScoreCategory, SeriesType, get_series_type_unit
 from app.schemas.model_crud.activities import (
     EventRecordCreate,
@@ -72,6 +73,7 @@ from app.services.outgoing_webhooks.events import (
     on_menstrual_cycle_created,
     on_sleep_created,
     on_workout_created,
+    on_workout_updated,
 )
 from app.services.scores.sleep_service import sleep_score_service
 from app.services.services import AppService
@@ -617,9 +619,16 @@ class EventRecordService(
         data_source: DataSource,
         detail: EventRecordDetailCreate,
         sync: dict[str, str] | None = None,
+        action: str = "created",
     ) -> None:
-        """Fire the appropriate outgoing webhook for a newly created event record."""
+        """Fire the appropriate outgoing webhook for a created or corrected event record.
+
+        Only workouts carry an ``updated`` action: they are the only records with
+        a stable source identity that survives a correction.
+        """
         if not svix_service.is_enabled():
+            return
+        if action == "updated" and (record.category or "").lower() != "workout":
             return
         category = (record.category or "").lower()
         provider = str(data_source.provider)
@@ -691,7 +700,8 @@ class EventRecordService(
                     as_float(detail.distance),
                     detail.moving_time_seconds if detail.moving_time_seconds is not None else record.duration_seconds,
                 )
-                on_workout_created(
+                emit = on_workout_updated if action == "updated" else on_workout_created
+                emit(
                     record_id=record.id,
                     user_id=data_source.user_id,
                     provider=provider,
@@ -730,14 +740,42 @@ class EventRecordService(
                     sync=sync,
                 )
 
+    def emit_workout_lifecycle_event(
+        self,
+        db_session: DbSession,
+        record_id: UUID,
+        action: str,
+    ) -> None:
+        """Announce a workout that changed outside the ingest batch path.
+
+        Used by the owned-detail surface, where a tombstone or a revival happens
+        without any summary batch passing through bulk_create_details.
+        """
+        if not svix_service.is_enabled():
+            return
+        joined = self.crud.get_with_data_source(db_session, record_id, include_deleted=True)
+        if joined is None:
+            return
+        record, data_source = joined
+        stored = self.event_record_detail_repo.get_by_record_id(db_session, record_id, "workout")
+        detail = (
+            EventRecordDetailCreate.model_validate(stored, from_attributes=True)
+            if stored is not None
+            else EventRecordDetailCreate(record_id=record_id)
+        )
+        self._emit_event_record_webhook(record, data_source, detail, current_sync_payload(), action)
+
     def bulk_create(
         self,
         db_session: DbSession,
         records: list[EventRecordCreate],
-    ) -> list[UUID]:
-        """Bulk create event records with batch data source resolution."""
-        # Webhooks are not emitted for bulk-created records; they fire from
-        # bulk_create_details() when the matching details are inserted.
+    ) -> EventRecordUpsertResult:
+        """Upsert event records with batch data source resolution.
+
+        Existing workouts are corrected in place and keep their id. Webhooks are
+        not emitted here; they fire from bulk_create_details() once the matching
+        details are written, so a single event carries the full workout.
+        """
         return self.crud.bulk_create(db_session, records)
 
     def bulk_create_details(
@@ -745,33 +783,49 @@ class EventRecordService(
         db_session: DbSession,
         details: list[EventRecordDetailCreate],
         detail_type: str = "workout",
+        existing_record_ids: set[UUID] | None = None,
+        changed_record_ids: set[UUID] | None = None,
     ) -> None:
-        """Bulk create event record details and fire one webhook per detail on commit."""
-        self.event_record_detail_repo.bulk_create(db_session, details, detail_type=detail_type)  # ty:ignore[invalid-argument-type]
+        """Upsert event record details and fire one webhook per changed detail on commit.
+
+        ``existing_record_ids`` marks the records that already existed before this
+        batch: those emit ``workout.updated`` instead of ``workout.created``.
+        ``changed_record_ids`` marks the ones whose own columns this batch
+        corrected. An existing record that changed neither its own columns nor
+        its detail said nothing new and is announced not at all.
+        """
+        changed_detail_ids = self.event_record_detail_repo.bulk_create(db_session, details, detail_type=detail_type)  # ty:ignore[invalid-argument-type]
+        existing_ids = existing_record_ids or set()
+        changed_ids = changed_record_ids or set()
 
         if not details or not svix_service.is_enabled():
+            return
+
+        details = [
+            detail
+            for detail in details
+            if detail.record_id not in existing_ids
+            or detail.record_id in changed_ids
+            or detail.record_id in changed_detail_ids
+        ]
+        if not details:
             return
 
         record_ids = [d.record_id for d in details if d.record_id is not None]
         if not record_ids:
             return
 
-        records = self.crud.get_by_ids(db_session, record_ids)
-        records_by_id = {r.id: r for r in records}
+        joined = self.crud.get_many_with_data_source(db_session, record_ids)
+        joined_by_record_id = {record.id: (record, data_source) for record, data_source in joined}
 
-        data_source_ids = {r.data_source_id for r in records if r.data_source_id is not None}
-        data_sources = self.data_source_repo.get_by_ids(db_session, data_source_ids)
-        data_sources_by_id = {ds.id: ds for ds in data_sources}
-
-        dispatches: list[tuple[EventRecord, DataSource, EventRecordDetailCreate]] = []
+        dispatches: list[tuple[EventRecord, DataSource, EventRecordDetailCreate, str]] = []
         for detail in details:
-            record = records_by_id.get(detail.record_id)
-            if record is None or record.data_source_id is None:
+            pair = joined_by_record_id.get(detail.record_id)
+            if pair is None:
                 continue
-            data_source = data_sources_by_id.get(record.data_source_id)
-            if data_source is None:
-                continue
-            dispatches.append((record, data_source, detail))
+            record, data_source = pair
+            action = "updated" if detail.record_id in existing_ids else "created"
+            dispatches.append((record, data_source, detail, action))
 
         if not dispatches:
             return
@@ -779,17 +833,16 @@ class EventRecordService(
         # Detach so expire_on_commit doesn't expire these; reading expired attributes
         # inside after_commit (committed session) would raise. Only loaded scalars are
         # read, and these objects are local (callers get only IDs), so detaching is safe.
-        for record in records:
-            db_session.expunge(record)
-        for data_source in data_sources:
-            db_session.expunge(data_source)
+        # The same data source backs many records, so expunge each object once.
+        for instance in {id(obj): obj for pair in joined for obj in pair}.values():
+            db_session.expunge(instance)
 
         sync = current_sync_payload()
 
         @sa_event.listens_for(db_session, "after_commit", once=True)
         def _dispatch_bulk_webhooks(session: DbSession) -> None:  # noqa: ARG001
-            for record, data_source, detail in dispatches:
-                self._emit_event_record_webhook(record, data_source, detail, sync)
+            for record, data_source, detail, action in dispatches:
+                self._emit_event_record_webhook(record, data_source, detail, sync, action)
 
     @handle_exceptions
     def _get_records_with_filters(

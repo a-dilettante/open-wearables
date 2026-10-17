@@ -36,7 +36,8 @@ _REFRESH_EVENTS = text(f"""
                min(er.start_datetime) AS first_start, max(er.end_datetime) AS last_end
         FROM ({_KEYS}) k
         LEFT JOIN data_source ds ON ds.user_id = k.user_id AND ds.provider = k.provider
-        LEFT JOIN event_record er ON er.data_source_id = ds.id AND er.category = k.data_type
+        LEFT JOIN event_record er
+            ON er.data_source_id = ds.id AND er.category = k.data_type AND er.deleted_at IS NULL
         GROUP BY k.user_id, k.provider, k.data_type
     ), emptied AS (
         DELETE FROM data_type_coverage c USING spans s WHERE {_SAME_KEY} AND s.first_start IS NULL
@@ -144,6 +145,7 @@ _HELD_EVENT_SPANS = """
     JOIN data_source ds ON ds.id = er.data_source_id
     WHERE er.data_source_id > :after AND er.data_source_id <= :upto
       AND er.category IS NOT NULL AND er.category <> ''
+      AND er.deleted_at IS NULL
     GROUP BY ds.user_id, ds.provider, er.category
 """
 

@@ -390,8 +390,17 @@ class TestAppleSDKImport:
         first = import_service.import_data_from_request(db, json.dumps(payload), "application/json", str(user.id))
         assert (first.records_inserted, first.records_updated) == (1, 0)
 
-        # re-send the first sample (upsert in place) alongside a genuinely new one
+        # An identified record is a replacement snapshot in this fork: its exact
+        # parent/metric identity is deleted before the new rows land, so a re-send
+        # with the same id counts as inserted again rather than updated in place.
         payload["data"]["records"] = [record, second]
+        replaced = import_service.import_data_from_request(db, json.dumps(payload), "application/json", str(user.id))
+        assert (replaced.records_saved, replaced.records_inserted, replaced.records_updated) == (2, 2, 0)
+
+        # An anonymous re-send cannot be replaced by identity, so it takes the
+        # upsert path and must surface as updated alongside the genuinely new one.
+        third = {**second, "id": None, "startDate": "2022-05-29T02:00:00Z", "endDate": "2022-05-29T02:05:00Z"}
+        payload["data"]["records"] = [{**record, "id": None}, third]
         again = import_service.import_data_from_request(db, json.dumps(payload), "application/json", str(user.id))
 
         assert again.records_saved == 2

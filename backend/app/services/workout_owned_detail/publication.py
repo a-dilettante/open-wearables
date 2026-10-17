@@ -73,6 +73,7 @@ class PublicationOutcome:
     root_content_hash: str
     replaced_families: list[str]
     carried_families: list[str]
+    parent_clock_changed: bool = False
 
 
 def _elapsed_to_timestamp(workout_start: datetime, elapsed_us: int) -> datetime:
@@ -119,11 +120,23 @@ def publish(
     event_record: EventRecord,
     provenance: dict[str, Any] | None,
     now: datetime,
+    same_workout_uuid: bool,
 ) -> PublicationOutcome:
     """Create and publish the next generation, or report a no-op."""
-    # Lock the workout, not just the upload: generation numbering and the
-    # published flip are both read-then-write and two uploads can race here.
-    repository.lock_event_record(db_session, event_record.id)
+    # The caller holds the workout lock across identity/version checks and
+    # publication, so both the parent clock and generation allocation serialize.
+
+    # Restore only the demonstrated precision loss for the same HealthKit object.
+    # Moving/timer duration and larger clock corrections do not participate.
+    incoming = manifest.identity
+    parent_clock_changed = bool(
+        same_workout_uuid
+        and incoming.start_datetime == event_record.start_datetime
+        and incoming.end_datetime != event_record.end_datetime
+        and incoming.end_datetime.replace(microsecond=0) == event_record.end_datetime
+    )
+    if parent_clock_changed:
+        repository.refine_workout_end(db_session, event_record, incoming.end_datetime)
 
     previous = repository.published(db_session, event_record.id)
     previous_hashes = published_family_hashes(db_session, repository, previous) if previous else {}
@@ -135,7 +148,7 @@ def publish(
     carried = sorted(set(previous_hashes) - set(validated.family_hashes))
 
     content_hash = root_hash(effective)
-    if previous is not None and previous.root_content_hash == content_hash:
+    if previous is not None and previous.root_content_hash == content_hash and not parent_clock_changed:
         return PublicationOutcome(
             state="noop",
             generation_number=previous.generation_number,
@@ -194,6 +207,7 @@ def publish(
         root_content_hash=content_hash,
         replaced_families=replaced,
         carried_families=carried,
+        parent_clock_changed=parent_clock_changed,
     )
 
 

@@ -9,9 +9,10 @@ from uuid import uuid4
 import pytest
 from sqlalchemy.orm import Session
 
-from app.models import SleepDetails
+from app.models import DataSource, EventRecord, SleepDetails
 from app.repositories.data_point_series_repository import WriteCounts
 from app.repositories.event_record_detail_repository import EventRecordDetailRepository
+from app.repositories.event_record_repository import EventRecordUpsertResult
 from app.repositories.user_connection_repository import UserConnectionRepository
 from app.schemas.enums.series_types import SeriesType
 from app.schemas.sync_status import SyncScope, SyncSource
@@ -797,7 +798,9 @@ class TestGarmin247Data:
         sleep2 = {**sample_sleep, "summaryId": "sleep_456"}
 
         # Make bulk_create return the actual record IDs that were passed in
-        mock_bulk_create.side_effect = lambda db_session, records: [r.id for r in records]
+        mock_bulk_create.side_effect = lambda db_session, records: EventRecordUpsertResult(
+            [r.id for r in records], [], [], {}
+        )
 
         count = garmin_247.process_items_batch(db, user.id, "sleeps", [sample_sleep, sleep2])
 
@@ -805,6 +808,54 @@ class TestGarmin247Data:
         # Should create sleep details for inserted records
         mock_bulk_details.assert_called_once()
         assert count == 2
+
+    def test_process_items_batch_sleeps_through_real_upsert(
+        self,
+        garmin_247: Garmin247Data,
+        db: Session,
+        sample_sleep: dict[str, Any],
+    ) -> None:
+        """The batch path consumes an EventRecordUpsertResult, not a bare list of ids.
+
+        Exercised against a real database on purpose: the regression this covers
+        (``set(inserted_ids)`` over the result tuple) is invisible when
+        ``bulk_create`` is mocked out.
+        """
+        user = UserFactory()
+        sleep2 = {**sample_sleep, "summaryId": "sleep_456", "startTimeInSeconds": 1705359600}
+
+        count = garmin_247.process_items_batch(db, user.id, "sleeps", [sample_sleep, sleep2])
+        db.commit()
+
+        assert count == 2
+        records = db.query(EventRecord).join(DataSource).filter(DataSource.user_id == user.id).all()
+        assert {record.external_id for record in records} == {"sleep_123", "sleep_456"}
+        detail_count = (
+            db.query(SleepDetails).filter(SleepDetails.record_id.in_([record.id for record in records])).count()
+        )
+        assert detail_count == 2
+
+        # A replay lands back on the same rows rather than minting new ones.
+        assert garmin_247.process_items_batch(db, user.id, "sleeps", [sample_sleep, sleep2]) == 0
+        db.commit()
+        assert db.query(EventRecord).join(DataSource).filter(DataSource.user_id == user.id).count() == 2
+
+    def test_process_items_batch_collapses_duplicate_summaries(
+        self,
+        garmin_247: Garmin247Data,
+        db: Session,
+        sample_sleep: dict[str, Any],
+    ) -> None:
+        """The same summary twice in one batch is one workout, not a failed statement."""
+        user = UserFactory()
+
+        count = garmin_247.process_items_batch(db, user.id, "sleeps", [sample_sleep, dict(sample_sleep)])
+        db.commit()
+
+        assert count == 1
+        records = db.query(EventRecord).join(DataSource).filter(DataSource.user_id == user.id).all()
+        assert len(records) == 1
+        assert db.query(SleepDetails).filter(SleepDetails.record_id == records[0].id).count() == 1
 
     def test_normalize_sleep_includes_naps(self, garmin_247: Garmin247Data) -> None:
         """normalize_sleep passes through the naps list and sets is_nap=False."""
@@ -873,7 +924,9 @@ class TestGarmin247Data:
                 }
             ],
         }
-        mock_bulk_create.side_effect = lambda db_session, records: [r.id for r in records]
+        mock_bulk_create.side_effect = lambda db_session, records: EventRecordUpsertResult(
+            [r.id for r in records], [], [], {}
+        )
 
         count = garmin_247.process_items_batch(db, user.id, "sleeps", [sleep_with_nap])
 

@@ -142,6 +142,36 @@ EXAMPLE_PAYLOADS: dict[str, dict] = {
             "elevation_gain_meters": 120.0,
         },
     },
+    WebhookEventType.WORKOUT_UPDATED: {
+        "type": WebhookEventType.WORKOUT_UPDATED,
+        "data": {
+            "id": _RECORD_ID,
+            "user_id": _USER_ID,
+            "type": "running",
+            "start_time": "2024-01-01T08:00:00+00:00",
+            "end_time": "2024-01-01T09:05:00+00:00",
+            "zone_offset": "+00:00",
+            "duration_seconds": 3900.0,
+            "source": _SOURCE_APPLE,
+            "calories_kcal": 470.0,
+            "distance_meters": 8700.0,
+            "avg_heart_rate_bpm": 154,
+            "max_heart_rate_bpm": 178,
+            "avg_pace_sec_per_km": 448,
+            "elevation_gain_meters": 120.0,
+        },
+    },
+    WebhookEventType.WORKOUT_DELETED: {
+        "type": WebhookEventType.WORKOUT_DELETED,
+        "data": {
+            "id": _RECORD_ID,
+            "user_id": _USER_ID,
+            "external_id": "6F1C2D3E-4A5B-4C6D-8E7F-9A0B1C2D3E4F",
+            "data_source_id": "00000000-0000-0000-0000-000000000004",
+            "source": {"provider": "apple"},
+            "deleted_at": "2024-01-02T10:00:00+00:00",
+        },
+    },
     WebhookEventType.SLEEP_CREATED: {
         "type": WebhookEventType.SLEEP_CREATED,
         "data": {

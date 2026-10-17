@@ -5,7 +5,7 @@ from collections.abc import Generator
 from datetime import datetime
 from decimal import Decimal
 from logging import Logger, getLogger
-from typing import Iterable, TypedDict
+from typing import Iterable, NamedTuple, TypedDict
 from uuid import UUID, uuid4
 
 import sentry_sdk
@@ -154,6 +154,14 @@ def _parse_sync_request(raw: dict) -> tuple[SDKSyncRequest, list[InvalidRecord]]
         }
     )
     return request, dropped
+
+
+class _WorkoutSaveResult(NamedTuple):
+    workouts_saved: int
+    records_saved: int
+    records_inserted: int
+    records_updated: int
+    types: frozenset[str]
 
 
 class ImportService:
@@ -523,6 +531,57 @@ class ImportService:
 
         return EventRecordMetrics(**stats_dict), time_series_samples, duration
 
+    def _save_workouts(self, db_session: DbSession, request: SDKSyncRequest, user_id: str) -> _WorkoutSaveResult:
+        """Upsert the batch's workouts, their details and their embedded samples."""
+        workout_bundles = list(self._build_workout_bundles(request, user_id))
+        if not workout_bundles:
+            return _WorkoutSaveResult(0, 0, 0, 0, frozenset())
+
+        records = [record for record, _, _ in workout_bundles]
+        details_by_id = {detail.record_id: detail for _, detail, _ in workout_bundles}
+        # Flatten all time series samples from all workouts into a single list
+        time_series_samples = [sample for _, _, samples in workout_bundles for sample in samples]
+
+        # Upsert records. A workout that already exists keeps its id, so the
+        # detail has to follow the persisted id rather than the one minted
+        # for this batch (which was never inserted).
+        upsert = self.event_record_service.bulk_create(db_session, records)
+        db_session.flush()
+
+        details_by_persisted_id: dict[UUID, EventRecordDetailCreate] = {}
+        for record_id in upsert.persisted_ids:
+            detail = details_by_id.get(record_id)
+            if detail is not None:
+                details_by_persisted_id[record_id] = detail
+        for minted_id, persisted_id in upsert.id_map.items():
+            detail = details_by_id.get(minted_id)
+            if detail is not None:
+                details_by_persisted_id[persisted_id] = detail.model_copy(update={"record_id": persisted_id})
+        details_to_insert = list(details_by_persisted_id.values())
+
+        existing_ids = {*upsert.updated_ids, *upsert.unchanged_ids}
+        # Bulk create details (requires event_record to exist due to FK)
+        if details_to_insert:
+            self.event_record_service.bulk_create_details(
+                db_session,
+                details_to_insert,
+                detail_type="workout",
+                existing_record_ids=existing_ids,
+                changed_record_ids=set(upsert.updated_ids),
+            )
+
+        if not time_series_samples:
+            return _WorkoutSaveResult(len(upsert.inserted_ids), 0, 0, 0, frozenset())
+
+        counts = self.timeseries_service.bulk_create_samples(db_session, time_series_samples)
+        return _WorkoutSaveResult(
+            workouts_saved=len(upsert.inserted_ids),
+            records_saved=len(time_series_samples),
+            records_inserted=counts.inserted,
+            records_updated=counts.updated,
+            types=frozenset(sample.series_type.value for sample in time_series_samples),
+        )
+
     def load_data(
         self,
         db_session: DbSession,
@@ -604,33 +663,30 @@ class ImportService:
         if meal_bundles:
             meals_saved = self.event_record_service.upsert_meals(db_session, meal_bundles)
 
-        # Process workouts in batch
-        workout_bundles = list(self._build_workout_bundles(request, user_id))
-        if workout_bundles:
-            workout_records = [record for record, _, _ in workout_bundles]
-            details_by_id = {detail.record_id: detail for _, detail, _ in workout_bundles}
-            # Flatten all time series samples from all workouts into a single list
-            time_series_samples = [sample for _, _, samples in workout_bundles for sample in samples]
-
-            # Bulk create records - returns only IDs that were actually inserted
-            inserted_ids = self.event_record_service.bulk_create(db_session, workout_records)
-            db_session.flush()
-
-            # Filter details to only those records that were actually inserted (avoid FK violation)
-            details_to_insert = [details_by_id[rid] for rid in inserted_ids if rid in details_by_id]
-
-            # Bulk create details (requires event_record to exist due to FK)
-            if details_to_insert:
-                self.event_record_service.bulk_create_details(db_session, details_to_insert, detail_type="workout")
-            workouts_saved = len(inserted_ids)
-
-            # Bulk create time series samples
-            if time_series_samples:
-                counts = self.timeseries_service.bulk_create_samples(db_session, time_series_samples)
-                records_saved += len(time_series_samples)
-                records_inserted += counts.inserted
-                records_updated += counts.updated
-                types.update(sample.series_type.value for sample in time_series_samples)
+        # A workout the store rejects must not cost the batch its samples and
+        # sleep: the SDK has already advanced its anchors, so nothing here is
+        # ever sent again. The savepoint confines the damage to the workouts.
+        try:
+            with db_session.begin_nested():
+                saved = self._save_workouts(db_session, request, user_id)
+        except Exception as exc:
+            log_structured(
+                self.log,
+                "error",
+                f"Workout upsert failed for user {user_id}; continuing with records and sleep: {exc}",
+                provider=request.provider,
+                action="apple_sdk_workouts_failed",
+                batch_id=batch_id,
+                user_id=user_id,
+                incoming_workouts=len(request.data.workouts),
+                error=str(exc),
+            )
+        else:
+            workouts_saved = saved.workouts_saved
+            records_saved += saved.records_saved
+            records_inserted += saved.records_inserted
+            records_updated += saved.records_updated
+            types.update(saved.types)
 
         # Process time series samples (records) in bounded chunks. The transaction
         # remains open until the final commit, so a later failure rolls back all

@@ -39,6 +39,7 @@ _MISSING_SCORES_QUERY = text("""
           AND hs.category     = 'sleep'
           AND hs.provider     = 'internal'
     WHERE er.category = 'sleep'
+      AND er.deleted_at IS NULL
       AND (sd.is_nap IS NULL OR sd.is_nap = false)
       AND sd.sleep_total_duration_minutes IS NOT NULL
       AND sd.sleep_total_duration_minutes > 0

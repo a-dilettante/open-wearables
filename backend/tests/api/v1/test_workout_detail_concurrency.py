@@ -30,6 +30,7 @@ import threading
 import time
 from collections.abc import Callable, Generator, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
+from datetime import timedelta
 from typing import Any
 from unittest.mock import patch
 from uuid import UUID, uuid4
@@ -47,11 +48,13 @@ from app.repositories.workout_detail_generation_repository import WorkoutDetailG
 from app.services.sdk_token_service import create_sdk_user_token
 from app.services.workout_owned_detail import service as service_module
 from tests.api.v1.workout_detail_builders import (
+    WORKOUT_END,
     StagedChunk,
     Upload,
     UploadApi,
     build_upload,
     heart_rate_chunk,
+    identity,
 )
 
 # Generous: these only ever bound a hang. A healthy run trips none of them.
@@ -406,6 +409,62 @@ class TestDifferentContentSameWorkout:
         assert _generation_count(contention, committed_user.id) == 3
         # One revision event per publication, including the seed.
         assert _outbox_count(contention, committed_user.id) == 3
+
+
+class TestConcurrentClockRefinement:
+    def test_stale_version_waiting_for_publication_cannot_refine_the_parent_end(
+        self, real_session_clients: tuple[UploadApi, UploadApi], contention: Contention, committed_user: User
+    ) -> None:
+        first_api, second_api = real_session_clients
+        first_api.publish(
+            "concurrent-clock-seed-1",
+            build_upload(
+                identity_block=identity(sync_identifier="clock-sync", sync_version=1),
+                heart_rate_chunks=_hr((100.0, 101.0)),
+            ),
+        )
+        _stage(
+            first_api,
+            "concurrent-clock-new-1",
+            build_upload(
+                identity_block=identity(sync_identifier="clock-sync", sync_version=5),
+                heart_rate_chunks=_hr((150.0, 151.0, 152.0)),
+            ),
+        )
+        _stage(
+            second_api,
+            "concurrent-clock-old-1",
+            build_upload(
+                identity_block=identity(
+                    sync_identifier="clock-sync", sync_version=3, end=WORKOUT_END + timedelta(milliseconds=422)
+                ),
+                heart_rate_chunks=_hr((160.0, 161.0)),
+            ),
+        )
+        barrier = FirstCallerBarrier()
+        original = WorkoutDetailGenerationRepository.lock_event_record
+        with (
+            patch.object(WorkoutDetailGenerationRepository, "lock_event_record", barrier.wrap(original)),
+            ThreadPoolExecutor(max_workers=2) as pool,
+        ):
+            newer = pool.submit(first_api.complete, "concurrent-clock-new-1")
+            assert barrier.entered.wait(BARRIER_TIMEOUT)
+            stale = pool.submit(second_api.complete, "concurrent-clock-old-1")
+            try:
+                assert contention.await_lock_wait()
+                assert not stale.done()
+            finally:
+                barrier.release.set()
+            assert newer.result(timeout=BARRIER_TIMEOUT).json()["state"] == "published"
+            assert stale.result(timeout=BARRIER_TIMEOUT).json()["failure_reason"] == "stale_sync_version"
+
+        end = contention.scalar(
+            "SELECT er.end_datetime FROM event_record er JOIN data_source ds ON ds.id=er.data_source_id "
+            "WHERE ds.user_id=:user_id",
+            user_id=committed_user.id,
+        )
+        assert end == WORKOUT_END
+        assert _generation_count(contention, committed_user.id) == 2
 
 
 # --- owner-scoped counters, read straight out of SQL ----------------------

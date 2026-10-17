@@ -204,6 +204,8 @@ Fired once when a complete session is saved or merged.
 | `connection.created` | A user successfully connected a wearable provider. For OAuth providers this fires when authorization completes; SDK providers have no OAuth callback, so it fires when the first data upload arrives, and again when a previously revoked SDK connection resumes uploading. |
 | `connection.revoked` | A connection became invalid or was disconnected (refresh token expired/revoked, the user deregistered on the provider side, or the user manually disconnected). OAuth connections require re-authorization to resume syncing; SDK connections resume on the next upload. See the `reason` field. |
 | `workout.created` | A new workout session was saved. |
+| `workout.updated` | An existing workout was corrected in place, or restored after having been deleted. Carries the same payload as `workout.created`, under the same `id`. |
+| `workout.deleted` | The source reported a workout as deleted. The record is tombstoned, not destroyed: a later re-upload of the same source workout restores it under the same `id`. Carries `id`, `user_id`, `external_id`, `data_source_id` and `deleted_at`. |
 | `sleep.created` | A new (or merged) sleep session was saved. |
 | `meal.created` | A new meal or nutrition-log entry was saved. |
 | `menstrual_cycle.created` | A new menstrual cycle record was saved. |
