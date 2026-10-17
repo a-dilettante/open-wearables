@@ -7,7 +7,7 @@ from decimal import Decimal
 from enum import StrEnum
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from app.constants.series_types.sdk import SDKMetricType, SleepPhase, WorkoutStatisticType
 from app.constants.workout_types import SDKWorkoutType
@@ -68,6 +68,31 @@ class SourceInfo(BaseModel):
     recording_method: RecordingMethod | str | None = Field(default=None, alias="recordingMethod")
 
 
+class MetricSeriesSample(BaseModel):
+    """Expanded readings belonging to one HealthKit quantity record."""
+
+    id: str
+    startDate: datetime
+    endDate: datetime
+    value: Decimal
+    unit: str | None
+
+    @model_validator(mode="after")
+    def validate_interval_and_value(self) -> "MetricSeriesSample":
+        if self.endDate < self.startDate:
+            raise ValueError("series sample endDate must be after startDate")
+        if not self.value.is_finite():
+            raise ValueError("series sample value must be finite")
+        return self
+
+
+class DeletedMetric(BaseModel):
+    """Identity of a deleted HealthKit quantity record."""
+
+    id: str
+    type: SDKMetricType | str
+
+
 class MetricRecord(BaseModel):
     """Health metric record from HealthKit (heart rate, steps, distance, etc.)."""
 
@@ -78,9 +103,20 @@ class MetricRecord(BaseModel):
     endDate: datetime
     zoneOffset: str | None = None
     source: SourceInfo | None = None
-    value: Decimal
+    value: Decimal | None = None
     unit: str | None
     metadata: list[dict[str, Any]] | dict[str, Any] | None = None
+    seriesSamples: list[MetricSeriesSample] | None = Field(None, max_length=100_000)
+
+    @model_validator(mode="after")
+    def validate_expanded_identity(self) -> "MetricRecord":
+        if self.seriesSamples is not None:
+            if not self.id:
+                raise ValueError("expanded metric records require id")
+            ids = [sample.id for sample in self.seriesSamples]
+            if len(ids) != len(set(ids)):
+                raise ValueError("expanded metric child ids must be unique")
+        return self
 
 
 class SleepRecord(BaseModel):
@@ -137,6 +173,7 @@ class SyncRequestData(BaseModel):
         default_factory=list,
         description="Time-series health measurements (heart rate, steps, distance, etc.)",
     )
+    deletedMetrics: list[DeletedMetric] = Field(default_factory=list, max_length=100_000)
     sleep: list[SleepRecord] = Field(
         default_factory=list,
         description="Sleep phase records (in bed, awake, light, deep, REM).",

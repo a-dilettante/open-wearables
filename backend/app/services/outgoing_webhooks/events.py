@@ -45,7 +45,7 @@ def _dispatch(
     *,
     channels: list[str] | None = None,
     idempotency_key: str | None = None,
-) -> None:
+) -> bool:
     """Schedule the Celery emit task.
 
     Silently drops the event when Svix is not configured or the broker
@@ -53,15 +53,42 @@ def _dispatch(
     webhook infrastructure.
     """
     if not svix_service.is_enabled():
-        return
+        return False
     try:
         celery_app.send_task(
             CeleryTask.EMIT_WEBHOOK_EVENT,
             args=[event_type, payload],
             kwargs={"channels": channels, "idempotency_key": idempotency_key},
         )
+        return True
     except Exception:
         logger.warning("Could not enqueue webhook event %s", event_type, exc_info=True)
+        return False
+
+
+def on_workout_detail_updated(*, outbox_id: UUID, payload: dict[str, Any]) -> bool:
+    """Deliver one durable owned-detail revision without exposing health samples."""
+    user_id = payload.get("user_id")
+    if not user_id:
+        return False
+    event_payload = {
+        "type": WebhookEventType.WORKOUT_DETAIL_UPDATED,
+        "data": {
+            "user_id": user_id,
+            "event_record_id": payload.get("event_record_id"),
+            "generation_number": payload.get("generation_number"),
+            "root_content_hash": payload.get("root_content_hash"),
+            "schema_version": payload.get("schema_version"),
+            "provider": payload.get("provider", "apple"),
+            "deleted": bool(payload.get("deleted", False)),
+        },
+    }
+    return _dispatch(
+        WebhookEventType.WORKOUT_DETAIL_UPDATED,
+        event_payload,
+        idempotency_key=f"workout.detail.updated.{outbox_id}",
+        channels=[f"user.{user_id}"],
+    )
 
 
 def on_workout_created(

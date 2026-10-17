@@ -139,6 +139,14 @@ class Settings(BaseSettings):
     # Per-provider granularity will be added via ProviderSetting in a future release.
     ingest_workout_samples: bool = False
 
+    # iOS workout-owned detail (HealthKit routes, quantity streams, workout events and
+    # activities uploaded by the OW iOS SDK and stored against the owning workout).
+    # Independent kill switches: ingest gates staging/publication, read gates the stored
+    # detail endpoints. Both off until the storage, writer and read API are proven.
+    workout_owned_detail_ingest_enabled: bool = False
+    workout_owned_detail_read_enabled: bool = False
+    workout_owned_detail_relay_enabled: bool = False
+
     # Whether to store raw FIT files in S3 when received via provider APIs.
     # Independent of ingest_workout_samples (DB samples) and raw_payload_storage (JSON payloads).
     store_fit_files: bool = False

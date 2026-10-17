@@ -178,6 +178,10 @@ def create_celery() -> Celery:
             "health_check_interval": 30,
         },
         task_serializer="json",
+        # Initial HealthKit exports contain large, repetitive JSON batches.
+        # Compress transport bodies before Redis retains them; workers decode
+        # the standard Kombu content-encoding without changing task payloads.
+        task_compression="gzip",
         accept_content=["json"],
         result_serializer="json",
         timezone="UTC",
@@ -238,6 +242,21 @@ def create_celery() -> Celery:
         "renew-oura-webhooks-monthly": {
             "task": CeleryTask.RENEW_OURA_WEBHOOKS,
             "schedule": crontab(day_of_month=1, hour=0, minute=0),  # 1st of each month at 00:00 UTC
+            "args": (),
+            "kwargs": {},
+        },
+        "sweep-expired-workout-detail-uploads": {
+            "task": CeleryTask.SWEEP_EXPIRED_WORKOUT_DETAIL_UPLOADS,
+            # Hourly at :20, off the top of the hour the other jobs share.
+            # Staged chunks hold precise location data past their TTL until this
+            # runs, so it is deliberately more frequent than daily archival.
+            "schedule": crontab(minute=20),
+            "args": (),
+            "kwargs": {},
+        },
+        "relay-workout-detail-revisions": {
+            "task": CeleryTask.RELAY_WORKOUT_DETAIL_REVISIONS,
+            "schedule": 30.0,
             "args": (),
             "kwargs": {},
         },

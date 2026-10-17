@@ -6,13 +6,16 @@ request / ingestion path is never blocked by webhook delivery.
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from logging import getLogger
 from typing import Any
 
 from celery import shared_task
+from sqlalchemy import select
 
 from app.constants.celery_tasks import CeleryTask
 from app.database import SessionLocal
+from app.models import WorkoutDetailRevisionOutbox
 from app.services import developer_service
 from app.services.outgoing_webhooks import svix as svix_service
 
@@ -83,4 +86,43 @@ def emit_webhook_event(
         )
         raise self.retry(exc=exc)
 
+    if event_type == "workout.detail.updated" and sent > 0 and idempotency_key:
+        _ack_workout_detail_outbox(idempotency_key, payload)
+
     return {"event_type": event_type, "sent": sent, "errors": errors}
+
+
+def _ack_workout_detail_outbox(idempotency_key: str, payload: dict[str, Any]) -> None:
+    """Acknowledge only the exact committed revision after successful fanout."""
+    prefix = "workout.detail.updated."
+    if not idempotency_key.startswith(prefix):
+        return
+    from uuid import UUID
+
+    try:
+        outbox_id = UUID(idempotency_key[len(prefix) :])
+    except ValueError:
+        return
+    data = payload.get("data") if isinstance(payload, dict) else None
+    if payload.get("type") != "workout.detail.updated" or not isinstance(data, dict):
+        return
+    with SessionLocal() as db:
+        row = db.scalar(
+            select(WorkoutDetailRevisionOutbox).where(WorkoutDetailRevisionOutbox.id == outbox_id).with_for_update()
+        )
+        if row is None or row.delivered_at is not None:
+            return
+        expected_keys = (
+            "user_id",
+            "event_record_id",
+            "generation_number",
+            "root_content_hash",
+            "schema_version",
+            "provider",
+        )
+        if any(key not in data or data.get(key) != row.payload.get(key) for key in expected_keys):
+            return
+        if bool(data.get("deleted", False)) != (row.event_type == "deleted"):
+            return
+        row.delivered_at = datetime.now(timezone.utc)
+        db.commit()

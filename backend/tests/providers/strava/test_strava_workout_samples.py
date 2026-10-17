@@ -9,7 +9,7 @@ from uuid import uuid4
 import pytest
 from sqlalchemy.orm import Session
 
-from app.models import EventRecord
+from app.models import DataPointSeries, DataSource, EventRecord, User
 from app.repositories.event_record_repository import EventRecordRepository
 from app.repositories.user_connection_repository import UserConnectionRepository
 from app.schemas.enums import SeriesType
@@ -264,15 +264,62 @@ class TestIngestionWiring:
             ),
             patch.object(strava_workouts, "_make_api_request", return_value=_STRAVA_STREAMS_3S),
             patch("app.services.providers.strava.workouts.timeseries_service") as mock_ts,
+            patch.object(db, "commit", wraps=db.commit) as mock_commit,
         ):
             count = strava_workouts._ingest_workout_streams(db, _SAMPLE_ACTIVITY, user_id, record_mock)
 
         mock_ts.bulk_create_samples.assert_called_once()
+        # Stream writes happen after the parent/detail repositories' commits.  The
+        # stream transaction must be committed even when this is the final webhook
+        # or sync item in the session.
+        mock_commit.assert_called_once()
         call_args = mock_ts.bulk_create_samples.call_args
         saved_samples = call_args[0][1]
         assert len(saved_samples) == 6
         assert count == 6
         assert all(s.device_model == _DEVICE_MODEL for s in saved_samples)
+
+    def test_streams_survive_session_close(
+        self,
+        strava_workouts: StravaWorkouts,
+        engine: Any,
+        session_factory: Any,
+    ) -> None:
+        """The final stream batch remains visible after its session is closed."""
+        user_id = uuid4()
+        record_mock = MagicMock()
+        record_mock.start_datetime = _START_DT
+        record_mock.zone_offset = _ZONE_OFFSET
+        db = session_factory(bind=engine)
+        try:
+            db.add(User(id=user_id, email=f"{user_id}@example.test"))
+            db.commit()
+            with (
+                patch("app.services.providers.strava.workouts.settings", ingest_workout_samples=True),
+                patch.object(strava_workouts, "_make_api_request", return_value=_STRAVA_STREAMS_3S),
+            ):
+                count = strava_workouts._ingest_workout_streams(db, _SAMPLE_ACTIVITY, user_id, record_mock)
+            assert count == 6
+        finally:
+            db.close()
+
+        verify = session_factory(bind=engine)
+        try:
+            persisted = (
+                verify.query(DataPointSeries)
+                .join(DataSource, DataPointSeries.data_source_id == DataSource.id)
+                .filter(DataSource.user_id == user_id)
+                .count()
+            )
+            assert persisted == 6
+            verify.query(DataPointSeries).filter(
+                DataPointSeries.data_source_id.in_(verify.query(DataSource.id).filter(DataSource.user_id == user_id))
+            ).delete(synchronize_session=False)
+            verify.query(DataSource).filter(DataSource.user_id == user_id).delete(synchronize_session=False)
+            verify.query(User).filter(User.id == user_id).delete(synchronize_session=False)
+            verify.commit()
+        finally:
+            verify.close()
 
     def test_save_raises_swallowed_returns_zero(
         self,

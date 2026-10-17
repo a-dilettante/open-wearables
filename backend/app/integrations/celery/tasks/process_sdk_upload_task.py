@@ -72,7 +72,10 @@ def _batch_outcomes(types: list[str], workouts_saved: int, sleep_saved: int, sco
     return outcomes
 
 
-@shared_task(name=CeleryTask.PROCESS_SDK_UPLOAD)
+# SDK clients advance anchors after the durable enqueue response. Keep the
+# broker message unacknowledged until persistence finishes, so worker loss
+# cannot turn that accepted batch into missing health history.
+@shared_task(name=CeleryTask.PROCESS_SDK_UPLOAD, acks_late=True, reject_on_worker_lost=True)
 def process_sdk_upload(
     content: str | None,
     content_type: str,

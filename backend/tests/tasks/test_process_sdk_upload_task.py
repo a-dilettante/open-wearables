@@ -251,3 +251,9 @@ class TestTransportedPayloadCleanup:
         mock_delete = _run_offloaded_batch(db, UserFactory(), archival="disabled", status_code=500)
 
         mock_delete.assert_not_called()
+
+
+def test_sdk_upload_is_acknowledged_after_processing_and_survives_worker_loss() -> None:
+    """A 202-accepted health batch must remain redeliverable until persisted."""
+    assert process_sdk_upload.acks_late is True
+    assert process_sdk_upload.reject_on_worker_lost is True

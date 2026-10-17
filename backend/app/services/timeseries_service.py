@@ -65,6 +65,11 @@ def _to_sample(
     value: Decimal,
     is_daily_total: bool | None,
     data_source: DataSource | None,
+    *,
+    end_timestamp: datetime | None = None,
+    parent_id: str | None = None,
+    sample_kind: str = "continuous",
+    unit_normalized: bool = False,
 ) -> TimeSeriesSample:
     series_type = get_series_type_from_id(series_type_definition_id)
     source = None
@@ -78,12 +83,16 @@ def _to_sample(
         )
     return TimeSeriesSample(
         timestamp=timestamp,
+        end_timestamp=end_timestamp,
+        parent_id=parent_id,
         zone_offset=zone_offset,
         type=series_type,
         value=float(value),
         unit=get_series_type_unit(series_type),
         source=source,
         is_daily_total=is_daily_total,
+        sample_kind=sample_kind,
+        unit_normalized=unit_normalized,
     )
 
 
@@ -194,6 +203,18 @@ class TimeSeriesService(
     def get_total_count(self, db_session: DbSession) -> int:
         """Get total count of all data points."""
         return self.crud.get_total_count(db_session)
+
+    def delete_samples_for_metric_identity(
+        self,
+        db_session: DbSession,
+        user_id: UUID,
+        parent_external_id: str,
+        series_type: SeriesType,
+        provider: str | None = None,
+    ) -> int:
+        return self.crud.delete_samples_for_metric_identity(
+            db_session, user_id, parent_external_id, series_type, provider
+        )
 
     def get_approximate_total_count(self, db_session: DbSession) -> int:
         """Get an approximate total count of all data points (planner statistics, no scan)."""
@@ -330,6 +351,10 @@ class TimeSeriesService(
                 sample.value,
                 sample.is_daily_total,
                 data_source,
+                end_timestamp=sample.recorded_end_at,
+                parent_id=sample.parent_external_id,
+                sample_kind=sample.sample_kind,
+                unit_normalized=sample.unit_normalized,
             )
             for sample, data_source in samples
         ]
