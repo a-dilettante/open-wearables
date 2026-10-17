@@ -2,18 +2,29 @@
 
 import time
 import uuid
-from datetime import date, datetime, timezone
-from typing import NamedTuple
+from collections.abc import Callable
+from datetime import date, datetime, timedelta, timezone
+from typing import Literal, NamedTuple, TypedDict
 from uuid import UUID
 
-from sqlalchemy import ColumnElement, Date, Subquery, case, cast, func, text
+from sqlalchemy import ColumnElement, Date, Select, Subquery, case, cast, func, or_, select, text
 from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.orm import InstrumentedAttribute
 
-from app.database import DbSession
-from app.models import DataPointSeries, DataPointSeriesArchive, DataSource
+from app.database import INCLUDE_DELETED, DbSession
+from app.models import (
+    DataPointSeries,
+    DataPointSeriesArchive,
+    DataSource,
+    EventRecord,
+    StravaActivityRefresh,
+    WorkoutDetails,
+    WorkoutRouteManifest,
+    WorkoutStreamManifest,
+)
 from app.models.archival_setting import ArchivalSetting
 from app.models.series_type_definition import SeriesTypeDefinition
-from app.repositories.repositories import timeline_key_column, utc_bucket_start
+from app.repositories.repositories import exclude_unreceipted_strava_source, timeline_key_column, utc_bucket_start
 from app.schemas.enums import (
     AGGREGATION_METHOD_BY_TYPE,
     AggregationMethod,
@@ -56,12 +67,37 @@ ARCHIVE_BATCH_SIZE = 5_000
 MAX_ROWS_PER_RUN = 500_000  # Stop after archiving this many rows per invocation
 MAX_SECONDS_PER_RUN = 120  # Stop after this many seconds per invocation
 
+StravaExpiryCountKey = Literal[
+    "detail_payloads_cleared",
+    "streams_payloads_cleared",
+    "stream_manifests_deleted",
+    "route_manifests_deleted",
+    "legacy_samples_deleted",
+    "legacy_archive_rows_deleted",
+]
+
 
 class BatchedRun(NamedTuple):
     """Rows a capped batch loop handled, and whether it got through all of them."""
 
     rows: int
     complete: bool
+
+
+class StravaExpiryCleanupCounts(TypedDict):
+    """Rows scrubbed by one bounded pass of the Strava material cleanup."""
+
+    detail_payloads_cleared: int
+    streams_payloads_cleared: int
+    stream_manifests_deleted: int
+    route_manifests_deleted: int
+    legacy_workout_details_deleted: int
+    legacy_event_scalars_cleared: int
+    legacy_samples_deleted: int
+    legacy_archive_rows_deleted: int
+    processed_rows: int
+    cap_reached: bool
+    backlog_remaining: bool
 
 
 class DataPointSeriesArchiveRepository:
@@ -175,7 +211,9 @@ class DataPointSeriesArchiveRepository:
             # Step 1: Find data_source_ids with archivable data (batch by source)
             source_ids = (
                 db.query(DataPointSeries.data_source_id)
+                .join(DataSource, DataPointSeries.data_source_id == DataSource.id)
                 .filter(cast(DataPointSeries.recorded_at, Date) < cutoff_date)
+                .filter(DataSource.provider != ProviderName.STRAVA)
                 .distinct()
                 .limit(10)
                 .all()
@@ -286,6 +324,230 @@ class DataPointSeriesArchiveRepository:
             db.commit()
 
         return BatchedRun(total_deleted, complete=False)
+
+    def cleanup_expired_strava_material(self, db: DbSession, now: datetime) -> StravaExpiryCleanupCounts:
+        """Scrub expired Strava receipts and old raw copies without touching identities.
+
+        The component deadline, not a workout-time window, expires generation
+        families and receipt JSON. Legacy rows have no refresh identity and
+        therefore fail closed at every read; their seven-day ingest-age cutoff
+        is only a safe physical-purge bound. ``DataPointSeries.parent_external_id``
+        may be absent, so this query is scoped to exact Strava data sources and
+        row creation age, never to a workout's time interval. Missing or invalid
+        component deadlines fail closed. One bounded batch per family per round
+        prevents a large receipt backlog from starving manifests or legacy rows.
+        The row budget counts explicit mutations, including both mutations for
+        a legacy event; chunk cascades are not counted. The time budget is checked
+        between batches, not a statement timeout or physical-retention deadline.
+        """
+        old_material_cutoff = now - timedelta(days=7)
+        started_at = time.monotonic()
+        processed_rows = 0
+        families: list[tuple[StravaExpiryCountKey | None, Select[tuple[UUID]], Callable[[list[UUID]], int], int]] = []
+        counts = StravaExpiryCleanupCounts(
+            detail_payloads_cleared=0,
+            streams_payloads_cleared=0,
+            stream_manifests_deleted=0,
+            route_manifests_deleted=0,
+            legacy_workout_details_deleted=0,
+            legacy_event_scalars_cleared=0,
+            legacy_samples_deleted=0,
+            legacy_archive_rows_deleted=0,
+            processed_rows=0,
+            cap_reached=False,
+            backlog_remaining=False,
+        )
+
+        def invalid_or_due(
+            fetched_at: InstrumentedAttribute[datetime | None], expires_at: InstrumentedAttribute[datetime | None]
+        ) -> ColumnElement[bool]:
+            return or_(
+                expires_at.is_(None),
+                fetched_at.is_(None),
+                expires_at <= now,
+                expires_at <= fetched_at,
+                expires_at > fetched_at + timedelta(days=7),
+            )
+
+        def add_family(
+            count_key: StravaExpiryCountKey | None,
+            id_query: Select[tuple[UUID]],
+            apply_batch: Callable[[list[UUID]], int],
+            rows_per_id: int = 1,
+        ) -> None:
+            families.append((count_key, id_query, apply_batch, rows_per_id))
+
+        add_family(
+            "detail_payloads_cleared",
+            select(StravaActivityRefresh.id)
+            .where(
+                StravaActivityRefresh.detail_payload.is_not(None),
+                invalid_or_due(StravaActivityRefresh.detail_fetched_at, StravaActivityRefresh.detail_expires_at),
+            )
+            .order_by(StravaActivityRefresh.detail_expires_at.asc().nulls_first(), StravaActivityRefresh.id),
+            lambda ids: (
+                db.query(StravaActivityRefresh)
+                .filter(StravaActivityRefresh.id.in_(ids))
+                .update({StravaActivityRefresh.detail_payload: None}, synchronize_session=False)
+            ),
+        )
+        add_family(
+            "streams_payloads_cleared",
+            select(StravaActivityRefresh.id)
+            .where(
+                StravaActivityRefresh.streams_payload.is_not(None),
+                invalid_or_due(StravaActivityRefresh.streams_fetched_at, StravaActivityRefresh.streams_expires_at),
+            )
+            .order_by(StravaActivityRefresh.streams_expires_at.asc().nulls_first(), StravaActivityRefresh.id),
+            lambda ids: (
+                db.query(StravaActivityRefresh)
+                .filter(StravaActivityRefresh.id.in_(ids))
+                .update({StravaActivityRefresh.streams_payload: None}, synchronize_session=False)
+            ),
+        )
+        add_family(
+            "stream_manifests_deleted",
+            select(WorkoutStreamManifest.id)
+            .where(
+                WorkoutStreamManifest.source_provider == ProviderName.STRAVA.value,
+                invalid_or_due(WorkoutStreamManifest.source_fetched_at, WorkoutStreamManifest.source_expires_at),
+            )
+            .order_by(WorkoutStreamManifest.source_expires_at.asc().nulls_first(), WorkoutStreamManifest.id),
+            lambda ids: (
+                db.query(WorkoutStreamManifest)
+                .filter(WorkoutStreamManifest.id.in_(ids))
+                .delete(synchronize_session=False)
+            ),
+        )
+        add_family(
+            "route_manifests_deleted",
+            select(WorkoutRouteManifest.id)
+            .where(
+                WorkoutRouteManifest.source_provider == ProviderName.STRAVA.value,
+                invalid_or_due(WorkoutRouteManifest.source_fetched_at, WorkoutRouteManifest.source_expires_at),
+            )
+            .order_by(WorkoutRouteManifest.source_expires_at.asc().nulls_first(), WorkoutRouteManifest.id),
+            lambda ids: (
+                db.query(WorkoutRouteManifest)
+                .filter(WorkoutRouteManifest.id.in_(ids))
+                .delete(synchronize_session=False)
+            ),
+        )
+
+        legacy_details_exist = (
+            select(WorkoutDetails.record_id).where(WorkoutDetails.record_id == EventRecord.id).exists()
+        )
+
+        def scrub_legacy_event_batch(ids: list[UUID]) -> int:
+            details_deleted = (
+                db.query(WorkoutDetails).filter(WorkoutDetails.record_id.in_(ids)).delete(synchronize_session=False)
+            )
+            scalars_cleared = (
+                db.query(EventRecord)
+                .filter(
+                    EventRecord.id.in_(ids),
+                    or_(
+                        EventRecord.type.is_not(None),
+                        EventRecord.duration_seconds.is_not(None),
+                        EventRecord.zone_offset.is_not(None),
+                    ),
+                )
+                .execution_options(**{INCLUDE_DELETED: True})
+                .update(
+                    {
+                        EventRecord.type: None,
+                        EventRecord.duration_seconds: None,
+                        EventRecord.zone_offset: None,
+                    },
+                    synchronize_session=False,
+                )
+            )
+            counts["legacy_workout_details_deleted"] += details_deleted
+            counts["legacy_event_scalars_cleared"] += scalars_cleared
+            return details_deleted + scalars_cleared
+
+        legacy_event_material_ids = (
+            select(EventRecord.id)
+            .join(DataSource, EventRecord.data_source_id == DataSource.id)
+            .where(
+                DataSource.provider == ProviderName.STRAVA,
+                EventRecord.created_at <= old_material_cutoff,
+                or_(
+                    EventRecord.type.is_not(None),
+                    EventRecord.duration_seconds.is_not(None),
+                    EventRecord.zone_offset.is_not(None),
+                    legacy_details_exist,
+                ),
+            )
+            .order_by(EventRecord.created_at, EventRecord.id)
+            .execution_options(**{INCLUDE_DELETED: True})
+        )
+        add_family(None, legacy_event_material_ids, scrub_legacy_event_batch, rows_per_id=2)
+
+        strava_source_ids = select(DataSource.id).where(DataSource.provider == ProviderName.STRAVA)
+        add_family(
+            "legacy_samples_deleted",
+            select(DataPointSeries.id)
+            .where(
+                DataPointSeries.data_source_id.in_(strava_source_ids),
+                DataPointSeries.created_at <= old_material_cutoff,
+            )
+            .order_by(DataPointSeries.created_at, DataPointSeries.id),
+            lambda ids: db.query(DataPointSeries).filter(DataPointSeries.id.in_(ids)).delete(synchronize_session=False),
+        )
+        add_family(
+            "legacy_archive_rows_deleted",
+            select(DataPointSeriesArchive.id)
+            .where(DataPointSeriesArchive.data_source_id.in_(strava_source_ids))
+            .order_by(DataPointSeriesArchive.bucket_start_at, DataPointSeriesArchive.id),
+            lambda ids: (
+                db.query(DataPointSeriesArchive)
+                .filter(DataPointSeriesArchive.id.in_(ids))
+                .delete(synchronize_session=False)
+            ),
+        )
+
+        # Minute rotation also spreads progress across scheduled invocations
+        # whose row/time budgets cannot complete a whole round. No new cursor
+        # store is needed; the database retains each family's remaining work.
+        first = int(now.timestamp() // 60) % len(families)
+        families = families[first:] + families[:first]
+        quota = min(ARCHIVE_BATCH_SIZE, max(1, MAX_ROWS_PER_RUN // sum(row[3] for row in families)))
+        while processed_rows < MAX_ROWS_PER_RUN:
+            progress = False
+            for count_key, id_query, apply_batch, rows_per_id in families:
+                if time.monotonic() - started_at >= MAX_SECONDS_PER_RUN:
+                    counts["cap_reached"] = True
+                    break
+                batch_size = min(quota, (MAX_ROWS_PER_RUN - processed_rows) // rows_per_id)
+                if batch_size == 0:
+                    counts["cap_reached"] = True
+                    continue
+                ids = list(db.scalars(id_query.limit(batch_size)).all())
+                if not ids:
+                    continue
+                affected = apply_batch(ids)
+                if affected:
+                    if count_key is not None:
+                        counts[count_key] += affected
+                    processed_rows += affected
+                    progress = True
+                    db.commit()
+            if not progress or time.monotonic() - started_at >= MAX_SECONDS_PER_RUN:
+                break
+        counts["processed_rows"] = processed_rows
+        counts["cap_reached"] = (
+            counts["cap_reached"]
+            or processed_rows >= MAX_ROWS_PER_RUN
+            or time.monotonic() - started_at >= MAX_SECONDS_PER_RUN
+        )
+        # Bounded ID-only existence projections; no payloads or unbounded count.
+        # LIMIT bounds returned rows, not database scan time. This is a snapshot
+        # of backlog after the pass and can change with concurrent writes.
+        counts["backlog_remaining"] = any(
+            db.scalar(query.order_by(None).limit(1)) is not None for _, query, _, _ in families
+        )
+        return counts
 
     def delete_archive_before(self, db: DbSession, cutoff_date: date) -> int:
         """Permanently delete archive rows older than *cutoff_date*.
@@ -423,7 +685,11 @@ class DataPointSeriesArchiveRepository:
                 func.max(DataPointSeriesArchive.sample_count).label("sample_count"),
             )
             .join(DataSource, DataPointSeriesArchive.data_source_id == DataSource.id)
-            .filter(DataSource.user_id == user_id, *range_filters)
+            .filter(
+                DataSource.user_id == user_id,
+                exclude_unreceipted_strava_source(),
+                *range_filters,
+            )
             .group_by(
                 DataPointSeriesArchive.data_source_id,
                 DataPointSeriesArchive.series_type_definition_id,
@@ -534,6 +800,7 @@ class DataPointSeriesArchiveRepository:
             .join(DataSource, DataPointSeriesArchive.data_source_id == DataSource.id)
             .filter(
                 DataSource.user_id == user_id,
+                exclude_unreceipted_strava_source(),
                 DataPointSeriesArchive.bucket_start_at >= start_ts,
                 DataPointSeriesArchive.bucket_start_at < end_ts,
                 DataPointSeriesArchive.series_type_definition_id.in_(series_type_ids),

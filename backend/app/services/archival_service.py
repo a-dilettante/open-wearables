@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from logging import Logger, getLogger
 
 from app.database import DbSession
@@ -10,6 +10,7 @@ from app.models.archival_setting import ArchivalSetting
 from app.repositories.archival_repository import (
     ArchivalSettingRepository,
     DataPointSeriesArchiveRepository,
+    StravaExpiryCleanupCounts,
 )
 from app.repositories.data_type_coverage_repository import data_type_coverage_repository
 from app.schemas.utils import (
@@ -54,6 +55,22 @@ class ArchivalService:
 
     # ── Daily job (called by Celery) ──────────────────────────────
 
+    def run_strava_expiry_cleanup(self, db: DbSession, *, now: datetime | None = None) -> StravaExpiryCleanupCounts:
+        """Run the maintained bounded Strava purge, independently of archive settings.
+
+        Safety budgets apply between batches; this does not promise a physical
+        deletion deadline or a maximum duration for an individual SQL statement.
+        """
+        summary = self.archive_repo.cleanup_expired_strava_material(db, now or datetime.now(timezone.utc))
+        log_structured(
+            self.logger,
+            "info",
+            "Strava expiry cleanup processed bounded old material",
+            action="strava_expiry_cleanup",
+            **summary,
+        )
+        return summary
+
     def run_daily_archival(self, db: DbSession) -> dict:
         """Execute archival + retention cleanup.
 
@@ -66,10 +83,17 @@ class ArchivalService:
 
         Returns a summary dict for logging/monitoring.
         """
+        strava_cleanup = self.run_strava_expiry_cleanup(db, now=datetime.now(timezone.utc))
         setting = self.settings_repo.get(db)
+        # Day cutoffs stay in the server's local day: retention compares ``recorded_at::date``
+        # in the session time zone (see data_type_coverage_repository._TRIM_SERIES).
         today = date.today()
-        summary: dict = {"archived_rows": 0, "deleted_rows": 0, "deleted_live_rows": 0}
-
+        summary: dict = {
+            "archived_rows": 0,
+            "deleted_rows": 0,
+            "deleted_live_rows": 0,
+            "strava_expiry_cleanup": strava_cleanup,
+        }
         archive_days = setting.archive_after_days
         delete_days = setting.delete_after_days
         # Coverage is trimmed only once nothing older than the retention cutoff is left

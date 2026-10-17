@@ -1,7 +1,7 @@
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import UniqueConstraint
+from sqlalchemy import CheckConstraint, Index, UniqueConstraint, text
 from sqlalchemy.orm import Mapped
 
 from app.database import BaseDbModel
@@ -16,6 +16,7 @@ from app.mappings import (
     str_50,
     str_64,
     str_100,
+    str_255,
 )
 
 
@@ -30,7 +31,29 @@ class WorkoutRouteManifest(BaseDbModel):
     """
 
     __tablename__ = "workout_route_manifest"
-    __table_args__ = (UniqueConstraint("generation_id", name="uq_workout_route_manifest_generation"),)
+    __table_args__ = (
+        CheckConstraint(
+            "source_expires_at IS NULL OR source_fetched_at IS NOT NULL",
+            name="ck_workout_route_manifest_expiry_evidence",
+        ),
+        CheckConstraint(
+            "source_expires_at IS NULL OR (source_expires_at > source_fetched_at "
+            "AND source_expires_at <= source_fetched_at + interval '7 days')",
+            name="ck_workout_route_manifest_retention",
+        ),
+        CheckConstraint(
+            "source_provider IS DISTINCT FROM 'strava' OR "
+            "(source_fetched_at IS NOT NULL AND source_expires_at IS NOT NULL "
+            "AND source_refresh_id IS NOT NULL AND source_connection_revision IS NOT NULL)",
+            name="ck_workout_route_manifest_strava_expiry_required",
+        ),
+        Index(
+            "ix_workout_route_manifest_source_expiry",
+            "source_expires_at",
+            postgresql_where=text("source_expires_at IS NOT NULL"),
+        ),
+        UniqueConstraint("generation_id", name="uq_workout_route_manifest_generation"),
+    )
 
     id: Mapped[PrimaryKey[UUID]]
     generation_id: Mapped[FKWorkoutDetailGeneration]
@@ -43,6 +66,14 @@ class WorkoutRouteManifest(BaseDbModel):
 
     content_hash: Mapped[str_64]
     schema_version: Mapped[int]
+
+    # Nullable for non-expiring device-owned route uploads. Provider route
+    # material carries its own fetch epoch and deadline.
+    source_provider: Mapped[str_50 | None]
+    source_fetched_at: Mapped[datetime | None]
+    source_expires_at: Mapped[datetime | None]
+    source_refresh_id: Mapped[str_255 | None]
+    source_connection_revision: Mapped[str_255 | None]
 
     observed_at: Mapped[datetime | None]
     received_at: Mapped[datetime]

@@ -34,7 +34,7 @@ from app.repositories.data_point_series_repository import WorkoutWindow
 from app.repositories.data_type_coverage_repository import data_type_coverage_repository
 from app.repositories.device_type_priority_repository import DeviceTypePriorityRepository
 from app.repositories.event_record_repository import EventRecordUpsertResult
-from app.schemas.enums import HealthScoreCategory, SeriesType, get_series_type_unit
+from app.schemas.enums import HealthScoreCategory, ProviderName, SeriesType, get_series_type_unit
 from app.schemas.model_crud.activities import (
     EventRecordCreate,
     EventRecordDetailCreate,
@@ -141,8 +141,20 @@ class EventRecordService(
         """
         result: dict[UUID, int | None] = {}
         missing = []
+        source_providers = {
+            source_id: provider
+            for source_id, provider in db_session.query(DataSource.id, DataSource.provider).filter(
+                DataSource.id.in_({record.data_source_id for record in records})
+            )
+        }
 
         for r in records:
+            if source_providers.get(r.data_source_id) == ProviderName.STRAVA:
+                # Legacy Strava DataPointSeries have no exact parent provenance
+                # and no fetch receipt. Do not use them or WorkoutDetails as a
+                # fallback; the demand-refresh detail endpoint is receipt-gated.
+                result[r.id] = None
+                continue
             details = r.workout_detail
             if details and details.heart_rate_avg is not None:
                 result[r.id] = round(details.heart_rate_avg)
@@ -167,16 +179,17 @@ class EventRecordService(
         record: EventRecord,
         data_source: DataSource,
     ) -> EventRecordResponse:
+        legacy_strava_workout = data_source.provider == ProviderName.STRAVA and record.category == "workout"
         return EventRecordResponse(
             id=record.id,
             external_id=record.external_id,
             category=record.category,
-            type=record.type,
+            type=None if legacy_strava_workout else record.type,
             source_name=record.source_name,
-            duration_seconds=record.duration_seconds,
+            duration_seconds=None if legacy_strava_workout else record.duration_seconds,
             start_datetime=record.start_datetime,
             end_datetime=record.end_datetime,
-            zone_offset=record.zone_offset,
+            zone_offset=None if legacy_strava_workout else record.zone_offset,
             data_source_id=record.data_source_id,
             user_id=data_source.user_id,
             source=data_source.source,
@@ -954,20 +967,20 @@ class EventRecordService(
 
         data = []
         for record, data_source in records:
-            details: WorkoutDetails | None = record.workout_detail
+            legacy_strava_workout = data_source.provider == ProviderName.STRAVA
+            details: WorkoutDetails | None = None if legacy_strava_workout else record.workout_detail
+            duration_seconds = None if legacy_strava_workout else record.duration_seconds
             moving_seconds = (
-                details.moving_time_seconds
-                if details and details.moving_time_seconds is not None
-                else record.duration_seconds
+                details.moving_time_seconds if details and details.moving_time_seconds is not None else duration_seconds
             )
             workout = Workout(
                 id=record.id,
-                type=record.type or "unknown",
+                type="unknown" if legacy_strava_workout else record.type or "unknown",
                 name=details.label if details else None,
                 start_time=record.start_datetime,
                 end_time=record.end_datetime,
-                zone_offset=record.zone_offset,
-                duration_seconds=record.duration_seconds,
+                zone_offset=None if legacy_strava_workout else record.zone_offset,
+                duration_seconds=duration_seconds,
                 source=self._map_source(data_source),
                 entry_source=details.entry_source if details else None,
                 intensity=details.intensity if details else None,

@@ -497,15 +497,18 @@ class TestGetActivitySummaries:
 
     def test_includes_days_with_only_a_workout(self, db: Session, service: SummariesService) -> None:
         user = UserFactory()
-        ds = DataSourceFactory(user=user, provider=ProviderName.STRAVA, source="strava")
-        EventRecordFactory(
-            data_source=ds,
-            category="workout",
-            type="running",
-            start_datetime=_dt("2026-01-01T10:00:00+00:00"),
-            end_datetime=_dt("2026-01-01T11:00:00+00:00"),
-            zone_offset="+00:00",
-        )
+        ds = DataSourceFactory(user=user, provider=ProviderName.POLAR, source="polar")
+        # Strava workouts are served masked, so they add no workout-only day of their own.
+        strava = DataSourceFactory(user=user, provider=ProviderName.STRAVA, source="strava")
+        for source in (ds, strava):
+            EventRecordFactory(
+                data_source=source,
+                category="workout",
+                type="running",
+                start_datetime=_dt("2026-01-01T10:00:00+00:00"),
+                end_datetime=_dt("2026-01-01T11:00:00+00:00"),
+                zone_offset="+00:00",
+            )
 
         result = service.get_activity_summaries(
             db,
@@ -515,7 +518,7 @@ class TestGetActivitySummaries:
             cursor=None,
             limit=10,
         )
-        assert [(d.date, d.source.provider, d.steps) for d in result.data] == [(date(2026, 1, 1), "strava", None)]
+        assert [(d.date, d.source.provider, d.steps) for d in result.data] == [(date(2026, 1, 1), "polar", None)]
 
     def test_takes_elevation_from_the_winning_provider_only(self, db: Session, service: SummariesService) -> None:
         user = UserFactory()

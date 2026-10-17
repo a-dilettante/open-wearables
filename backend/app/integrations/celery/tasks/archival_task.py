@@ -15,6 +15,7 @@ from celery import shared_task
 from app.config import settings
 from app.constants.celery_tasks import CeleryTask
 from app.database import SessionLocal
+from app.repositories.archival_repository import StravaExpiryCleanupCounts
 from app.services.archival_service import archival_service
 
 logger = getLogger(__name__)
@@ -46,3 +47,19 @@ def run_daily_archival() -> dict:
         except Exception:
             logger.exception("Daily archival task failed")
             raise
+
+
+@shared_task(
+    name=CeleryTask.CLEANUP_EXPIRED_STRAVA_MATERIAL,
+    soft_time_limit=150,
+    time_limit=180,
+    acks_late=True,
+)
+def cleanup_expired_strava_material() -> StravaExpiryCleanupCounts:
+    """Run the maintained bounded cleanup independently of daily archival.
+
+    Frequent scheduling improves availability; worker outages or a backlog can
+    still delay physical scrubbing. Read eligibility expires independently.
+    """
+    with SessionLocal() as db:
+        return archival_service.run_strava_expiry_cleanup(db)

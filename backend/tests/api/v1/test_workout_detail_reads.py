@@ -7,7 +7,7 @@ against storage the ingest path would never produce.
 """
 
 from collections.abc import Generator
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Any
 from unittest.mock import patch
 from uuid import uuid4
@@ -16,8 +16,9 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
 
+from app.api.routes.v1 import workout_detail_reads as detail_routes
 from app.config import settings
-from app.models import EventRecord, User
+from app.models import DataSource, EventRecord, User
 from app.services.sdk_token_service import create_sdk_user_token
 from app.services.workout_owned_detail.polyline import encode_polyline
 from app.services.workout_owned_detail.reads import build_etag, owned_detail_read_service
@@ -391,7 +392,7 @@ class TestStreams:
     def test_unknown_metric_is_422(self, uploads: UploadApi, reads: ReadApi, db: Session) -> None:
         assert uploads.publish("upload-streams-004", build_upload(heart_rate_chunks=_hr())).status_code == 200
 
-        response = reads.streams(_workout_id(db), metrics="heart_rate,cadence")
+        response = reads.streams(_workout_id(db), metrics="heart_rate,unknown_metric")
 
         assert response.status_code == 422
         assert response.json()["detail"] == "unknown_metric"
@@ -415,6 +416,72 @@ class TestStreams:
 
 
 class TestRoute:
+    @pytest.mark.parametrize("mutation", ["deleted", "clock_drift", "publication_drift", "owner_transfer"])
+    @pytest.mark.parametrize("conditional", [False, True])
+    def test_final_authority_fence_discards_assembled_geometry_and_cached_304(
+        self,
+        uploads: UploadApi,
+        reads: ReadApi,
+        db: Session,
+        monkeypatch: pytest.MonkeyPatch,
+        mutation: str,
+        conditional: bool,
+    ) -> None:
+        assert uploads.publish("route-final-fence-0001", build_upload(route_chunks=_route())).status_code == 200
+        workout_id = _workout_id(db)
+        initial = reads.route(workout_id)
+        assert initial.status_code == 200
+        record = db.get(EventRecord, workout_id)
+        assert record is not None
+        changed = False
+
+        def change_authority() -> None:
+            nonlocal changed
+            if changed:
+                return
+            changed = True
+            if mutation == "deleted":
+                record.deleted_at = datetime.now(timezone.utc)
+            elif mutation == "clock_drift":
+                record.start_datetime += timedelta(microseconds=1)
+                record.end_datetime += timedelta(microseconds=1)
+            elif mutation == "owner_transfer":
+                source = db.get(DataSource, record.data_source_id)
+                assert source is not None
+                source.user_id = UserFactory().id
+            else:
+                generation = owned_detail_read_service.generations.published(db, workout_id)
+                assert generation is not None
+                generation.root_content_hash = "f" * 64
+            db.flush()
+
+        if conditional:
+            original_conditional = detail_routes._not_modified
+
+            def change_before_cached_response(*args: Any, **kwargs: Any) -> Any:
+                cached = original_conditional(*args, **kwargs)
+                assert cached is not None
+                change_authority()
+                return cached
+
+            monkeypatch.setattr(detail_routes, "_not_modified", change_before_cached_response)
+        else:
+            original_decode = owned_detail_read_service._decode_route
+
+            def change_after_geometry_decoding(*args: Any, **kwargs: Any) -> Any:
+                geometry = original_decode(*args, **kwargs)
+                change_authority()
+                return geometry
+
+            monkeypatch.setattr(owned_detail_read_service, "_decode_route", change_after_geometry_decoding)
+        response = reads.route(workout_id, etag=initial.headers["ETag"] if conditional else None)
+        assert changed is True
+        assert response.status_code == 404
+        assert response.json() == {"detail": "no_owned_detail"}
+        assert "polyline" not in response.text
+        assert "relief_parts" not in response.text
+        assert "ETag" not in response.headers
+
     def test_relief_preserves_full_altitude_clock_before_map_simplification(
         self, uploads: UploadApi, reads: ReadApi, db: Session
     ) -> None:

@@ -1,8 +1,8 @@
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import Index
-from sqlalchemy.orm import Mapped
+from sqlalchemy import Index, text
+from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database import BaseDbModel
 from app.mappings import FKUser, PrimaryKey, str_64
@@ -47,3 +47,7 @@ class UserConnection(BaseDbModel):
     status: Mapped[ConnectionStatus]
     last_synced_at: Mapped[datetime | None]
     updated_at: Mapped[datetime]
+    # Authorization changes fence in-flight provider refreshes. OAuth token
+    # rotation is not a new authorization and intentionally does not increment
+    # this revision.
+    authorization_version: Mapped[int] = mapped_column(server_default=text("1"), default=1, nullable=False)

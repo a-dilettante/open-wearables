@@ -1,0 +1,886 @@
+{
+  "components": {
+    "schemas": {
+      "AnalyticsChunkPage": {
+        "additionalProperties": false,
+        "properties": {
+          "chunks": {
+            "items": {
+              "$ref": "#/components/schemas/NativeChunkResponse"
+            },
+            "maxItems": 4,
+            "title": "Chunks",
+            "type": "array"
+          },
+          "complete": {
+            "title": "Complete",
+            "type": "boolean"
+          },
+          "contract": {
+            "const": "workout-analytics-evidence-v1",
+            "default": "workout-analytics-evidence-v1",
+            "title": "Contract",
+            "type": "string"
+          },
+          "generation": {
+            "$ref": "#/components/schemas/AnalyticsGeneration"
+          },
+          "manifest_id": {
+            "format": "uuid",
+            "title": "Manifest Id",
+            "type": "string"
+          },
+          "manifest_receipt_hash": {
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Manifest Receipt Hash",
+            "type": "string"
+          },
+          "next_chunk": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Chunk"
+          },
+          "recording": {
+            "$ref": "#/components/schemas/AnalyticsRecordingIdentity"
+          },
+          "start_chunk": {
+            "minimum": 0.0,
+            "title": "Start Chunk",
+            "type": "integer"
+          },
+          "total_chunk_count": {
+            "minimum": 0.0,
+            "title": "Total Chunk Count",
+            "type": "integer"
+          },
+          "total_sample_count": {
+            "minimum": 0.0,
+            "title": "Total Sample Count",
+            "type": "integer"
+          },
+          "version": {
+            "const": "1.0.0",
+            "default": "1.0.0",
+            "title": "Version",
+            "type": "string"
+          }
+        },
+        "required": [
+          "recording",
+          "generation",
+          "manifest_id",
+          "manifest_receipt_hash",
+          "start_chunk",
+          "next_chunk",
+          "total_chunk_count",
+          "total_sample_count",
+          "complete",
+          "chunks"
+        ],
+        "title": "AnalyticsChunkPage",
+        "type": "object"
+      },
+      "AnalyticsGeneration": {
+        "additionalProperties": false,
+        "properties": {
+          "generation_id": {
+            "format": "uuid",
+            "title": "Generation Id",
+            "type": "string"
+          },
+          "generation_number": {
+            "minimum": 1.0,
+            "title": "Generation Number",
+            "type": "integer"
+          },
+          "published_at": {
+            "format": "date-time",
+            "title": "Published At",
+            "type": "string"
+          },
+          "root_content_hash": {
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Root Content Hash",
+            "type": "string"
+          },
+          "schema_version": {
+            "const": 1,
+            "title": "Schema Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "generation_id",
+          "generation_number",
+          "root_content_hash",
+          "schema_version",
+          "published_at"
+        ],
+        "title": "AnalyticsGeneration",
+        "type": "object"
+      },
+      "AnalyticsManifestEntry": {
+        "additionalProperties": false,
+        "properties": {
+          "availability": {
+            "enum": [
+              "available",
+              "partial"
+            ],
+            "title": "Availability",
+            "type": "string"
+          },
+          "axis": {
+            "enum": [
+              "point",
+              "interval"
+            ],
+            "title": "Axis",
+            "type": "string"
+          },
+          "cadence_convention": {
+            "const": "unknown",
+            "title": "Cadence Convention",
+            "type": "string"
+          },
+          "chunk_count": {
+            "maximum": 4096.0,
+            "minimum": 0.0,
+            "title": "Chunk Count",
+            "type": "integer"
+          },
+          "chunks": {
+            "items": {
+              "$ref": "#/components/schemas/NativeChunkDescriptor"
+            },
+            "maxItems": 4096,
+            "title": "Chunks",
+            "type": "array"
+          },
+          "component_generation_id": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Component Generation Id"
+          },
+          "content_hash": {
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Content Hash",
+            "type": "string"
+          },
+          "coverage": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/StreamCoverage"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "gaps": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/StreamGap"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Gaps"
+          },
+          "hash_recipe": {
+            "const": "owd1_stream_provenance",
+            "title": "Hash Recipe",
+            "type": "string"
+          },
+          "manifest_id": {
+            "format": "uuid",
+            "title": "Manifest Id",
+            "type": "string"
+          },
+          "manifest_receipt_hash": {
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Manifest Receipt Hash",
+            "type": "string"
+          },
+          "metric": {
+            "maxLength": 50,
+            "minLength": 1,
+            "title": "Metric",
+            "type": "string"
+          },
+          "observed_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Observed At"
+          },
+          "provenance": {
+            "additionalProperties": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "title": "Provenance",
+            "type": "object"
+          },
+          "received_at": {
+            "format": "date-time",
+            "title": "Received At",
+            "type": "string"
+          },
+          "sample_count": {
+            "minimum": 0.0,
+            "title": "Sample Count",
+            "type": "integer"
+          },
+          "schema_version": {
+            "const": 1,
+            "title": "Schema Version",
+            "type": "integer"
+          },
+          "source_connection_revision": {
+            "anyOf": [
+              {
+                "maxLength": 255,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Connection Revision"
+          },
+          "source_expires_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Expires At"
+          },
+          "source_fetched_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Fetched At"
+          },
+          "source_key": {
+            "maxLength": 255,
+            "minLength": 1,
+            "title": "Source Key",
+            "type": "string"
+          },
+          "source_provider": {
+            "anyOf": [
+              {
+                "maxLength": 50,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Provider"
+          },
+          "source_refresh_id": {
+            "anyOf": [
+              {
+                "maxLength": 255,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Refresh Id"
+          },
+          "source_type_identifier": {
+            "maxLength": 100,
+            "minLength": 1,
+            "title": "Source Type Identifier",
+            "type": "string"
+          },
+          "unit": {
+            "maxLength": 50,
+            "minLength": 1,
+            "title": "Unit",
+            "type": "string"
+          },
+          "value_semantics": {
+            "enum": [
+              "point_observation",
+              "unknown"
+            ],
+            "title": "Value Semantics",
+            "type": "string"
+          }
+        },
+        "required": [
+          "manifest_id",
+          "manifest_receipt_hash",
+          "metric",
+          "source_key",
+          "unit",
+          "source_type_identifier",
+          "axis",
+          "value_semantics",
+          "cadence_convention",
+          "availability",
+          "schema_version",
+          "content_hash",
+          "hash_recipe",
+          "provenance",
+          "coverage",
+          "gaps",
+          "sample_count",
+          "chunk_count",
+          "chunks",
+          "source_provider",
+          "source_refresh_id",
+          "component_generation_id",
+          "source_connection_revision",
+          "source_fetched_at",
+          "source_expires_at",
+          "observed_at",
+          "received_at"
+        ],
+        "title": "AnalyticsManifestEntry",
+        "type": "object"
+      },
+      "AnalyticsManifestExclusion": {
+        "additionalProperties": false,
+        "properties": {
+          "manifest_id": {
+            "format": "uuid",
+            "title": "Manifest Id",
+            "type": "string"
+          },
+          "metric": {
+            "maxLength": 50,
+            "minLength": 1,
+            "title": "Metric",
+            "type": "string"
+          },
+          "reason": {
+            "enum": [
+              "unsupported_hash_recipe",
+              "unsupported_schema",
+              "unsupported_metric"
+            ],
+            "title": "Reason",
+            "type": "string"
+          },
+          "source_key": {
+            "maxLength": 255,
+            "minLength": 1,
+            "title": "Source Key",
+            "type": "string"
+          }
+        },
+        "required": [
+          "manifest_id",
+          "metric",
+          "source_key",
+          "reason"
+        ],
+        "title": "AnalyticsManifestExclusion",
+        "type": "object"
+      },
+      "AnalyticsManifestResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "contract": {
+            "const": "workout-analytics-evidence-v1",
+            "default": "workout-analytics-evidence-v1",
+            "title": "Contract",
+            "type": "string"
+          },
+          "exclusions": {
+            "items": {
+              "$ref": "#/components/schemas/AnalyticsManifestExclusion"
+            },
+            "maxItems": 64,
+            "title": "Exclusions",
+            "type": "array"
+          },
+          "generation": {
+            "$ref": "#/components/schemas/AnalyticsGeneration"
+          },
+          "manifests": {
+            "items": {
+              "$ref": "#/components/schemas/AnalyticsManifestEntry"
+            },
+            "maxItems": 64,
+            "title": "Manifests",
+            "type": "array"
+          },
+          "recording": {
+            "$ref": "#/components/schemas/AnalyticsRecordingIdentity"
+          },
+          "version": {
+            "const": "1.0.0",
+            "default": "1.0.0",
+            "title": "Version",
+            "type": "string"
+          }
+        },
+        "required": [
+          "recording",
+          "generation",
+          "manifests",
+          "exclusions"
+        ],
+        "title": "AnalyticsManifestResponse",
+        "type": "object"
+      },
+      "AnalyticsRecordingIdentity": {
+        "additionalProperties": false,
+        "properties": {
+          "data_source_id": {
+            "format": "uuid",
+            "title": "Data Source Id",
+            "type": "string"
+          },
+          "event_record_id": {
+            "format": "uuid",
+            "title": "Event Record Id",
+            "type": "string"
+          },
+          "owner_id": {
+            "format": "uuid",
+            "title": "Owner Id",
+            "type": "string"
+          },
+          "provider": {
+            "maxLength": 50,
+            "minLength": 1,
+            "title": "Provider",
+            "type": "string"
+          },
+          "provider_resource_id": {
+            "anyOf": [
+              {
+                "maxLength": 100,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Provider Resource Id"
+          },
+          "source_identity_id": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Identity Id"
+          },
+          "source_identity_updated_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Identity Updated At"
+          },
+          "source_sync_version": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Sync Version"
+          },
+          "workout_end": {
+            "format": "date-time",
+            "title": "Workout End",
+            "type": "string"
+          },
+          "workout_start": {
+            "format": "date-time",
+            "title": "Workout Start",
+            "type": "string"
+          }
+        },
+        "required": [
+          "owner_id",
+          "event_record_id",
+          "data_source_id",
+          "source_identity_id",
+          "source_identity_updated_at",
+          "source_sync_version",
+          "provider",
+          "provider_resource_id",
+          "workout_start",
+          "workout_end"
+        ],
+        "title": "AnalyticsRecordingIdentity",
+        "type": "object"
+      },
+      "NativeChunkDescriptor": {
+        "additionalProperties": false,
+        "properties": {
+          "checksum": {
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Checksum",
+            "type": "string"
+          },
+          "chunk_index": {
+            "exclusiveMaximum": 4096.0,
+            "minimum": 0.0,
+            "title": "Chunk Index",
+            "type": "integer"
+          },
+          "end_elapsed_us": {
+            "title": "End Elapsed Us",
+            "type": "integer"
+          },
+          "point_count": {
+            "maximum": 16384.0,
+            "minimum": 1.0,
+            "title": "Point Count",
+            "type": "integer"
+          },
+          "start_elapsed_us": {
+            "title": "Start Elapsed Us",
+            "type": "integer"
+          },
+          "uncompressed_bytes": {
+            "maximum": 16777216.0,
+            "minimum": 1.0,
+            "title": "Uncompressed Bytes",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "chunk_index",
+          "point_count",
+          "uncompressed_bytes",
+          "checksum",
+          "start_elapsed_us",
+          "end_elapsed_us"
+        ],
+        "title": "NativeChunkDescriptor",
+        "type": "object"
+      },
+      "NativeChunkResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "descriptor": {
+            "$ref": "#/components/schemas/NativeChunkDescriptor"
+          },
+          "raw_json": {
+            "maxLength": 16777216,
+            "title": "Raw Json",
+            "type": "string"
+          }
+        },
+        "required": [
+          "descriptor",
+          "raw_json"
+        ],
+        "title": "NativeChunkResponse",
+        "type": "object"
+      },
+      "StreamCoverage": {
+        "additionalProperties": false,
+        "description": "Observed span of a metric, which is not the workout span.",
+        "properties": {
+          "observed_from_elapsed_us": {
+            "title": "Observed From Elapsed Us",
+            "type": "integer"
+          },
+          "observed_through_elapsed_us": {
+            "title": "Observed Through Elapsed Us",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "observed_from_elapsed_us",
+          "observed_through_elapsed_us"
+        ],
+        "title": "StreamCoverage",
+        "type": "object"
+      },
+      "StreamGap": {
+        "additionalProperties": false,
+        "description": "A declared hole in a metric. Missing is never zero, so gaps are stated, not filled.",
+        "properties": {
+          "end_elapsed_us": {
+            "title": "End Elapsed Us",
+            "type": "integer"
+          },
+          "start_elapsed_us": {
+            "title": "Start Elapsed Us",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "start_elapsed_us",
+          "end_elapsed_us"
+        ],
+        "title": "StreamGap",
+        "type": "object"
+      }
+    },
+    "securitySchemes": {
+      "APIKeyHeader": {
+        "in": "header",
+        "name": "X-Open-Wearables-API-Key",
+        "type": "apiKey"
+      }
+    }
+  },
+  "info": {
+    "title": "Open Wearables Internal Native Workout Evidence",
+    "version": "1.0.0"
+  },
+  "openapi": "3.1.0",
+  "paths": {
+    "/api/v1/users/{user_id}/events/workouts/{event_record_id}/analytics/manifest": {
+      "get": {
+        "description": "Inventory eligible native sources from one current published generation.\n\nNo values are returned. Null gaps mean unavailable declaration, never\nuninterrupted capture. Legacy unsupported hash recipes are excluded.",
+        "operationId": "get_workout_analytics_manifest_api_v1_users__user_id__events_workouts__event_record_id__analytics_manifest_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "user_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "User Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "event_record_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Event Record Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnalyticsManifestResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "description": "A valid X-Open-Wearables-API-Key is required; bearer tokens do not authorize this seam."
+          },
+          "404": {
+            "description": "No owned, published, currently eligible native evidence."
+          },
+          "409": {
+            "description": "evidence_generation_changed or evidence_integrity_failed; discard the partial read."
+          },
+          "422": {
+            "description": "chunk_page_out_of_range."
+          }
+        },
+        "security": [
+          {
+            "APIKeyHeader": []
+          }
+        ],
+        "summary": "Get Workout Analytics Manifest",
+        "tags": [
+          "Internal: workout-analytics-evidence"
+        ]
+      }
+    },
+    "/api/v1/users/{user_id}/events/workouts/{event_record_id}/analytics/manifests/{manifest_id}/chunks": {
+      "get": {
+        "description": "Exact stored UTF-8 JSON, bounded and pinned to an immutable inventory.\n\nHash raw_json UTF-8 bytes before parsing. complete marks the terminal page;\ncomplete-read proof requires every descriptor/page and a final manifest read.\nEvery request reapplies ownership, publication, retention and connection.",
+        "operationId": "get_workout_analytics_chunks_api_v1_users__user_id__events_workouts__event_record_id__analytics_manifests__manifest_id__chunks_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "user_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "User Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "event_record_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Event Record Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "manifest_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Manifest Id",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Pinned published generation ID from the manifest.",
+            "in": "query",
+            "name": "generation_id",
+            "required": true,
+            "schema": {
+              "description": "Pinned published generation ID from the manifest.",
+              "format": "uuid",
+              "title": "Generation Id",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Pinned publication root hash.",
+            "in": "query",
+            "name": "root_content_hash",
+            "required": true,
+            "schema": {
+              "description": "Pinned publication root hash.",
+              "pattern": "^[0-9a-f]{64}$",
+              "title": "Root Content Hash",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Pinned analytics receipt sealing all manifest metadata.",
+            "in": "query",
+            "name": "manifest_receipt_hash",
+            "required": true,
+            "schema": {
+              "description": "Pinned analytics receipt sealing all manifest metadata.",
+              "pattern": "^[0-9a-f]{64}$",
+              "title": "Manifest Receipt Hash",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Exact first chunk index; initially zero.",
+            "in": "query",
+            "name": "start_chunk",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "description": "Exact first chunk index; initially zero.",
+              "title": "Start Chunk",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Chunk page size; default 1, maximum 4.",
+            "in": "query",
+            "name": "max_chunks",
+            "required": false,
+            "schema": {
+              "default": 1,
+              "description": "Chunk page size; default 1, maximum 4.",
+              "maximum": 4,
+              "minimum": 1,
+              "title": "Max Chunks",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnalyticsChunkPage"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "description": "A valid X-Open-Wearables-API-Key is required; bearer tokens do not authorize this seam."
+          },
+          "404": {
+            "description": "No owned, published, currently eligible native evidence."
+          },
+          "409": {
+            "description": "evidence_generation_changed or evidence_integrity_failed; discard the partial read."
+          },
+          "422": {
+            "description": "chunk_page_out_of_range."
+          }
+        },
+        "security": [
+          {
+            "APIKeyHeader": []
+          }
+        ],
+        "summary": "Get Workout Analytics Chunks",
+        "tags": [
+          "Internal: workout-analytics-evidence"
+        ]
+      }
+    }
+  }
+}

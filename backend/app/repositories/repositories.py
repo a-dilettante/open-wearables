@@ -48,6 +48,16 @@ def source_filter_conditions(
     return conditions
 
 
+def exclude_unreceipted_strava_source() -> ColumnElement[bool]:
+    """Keep Strava-sourced rows out of a served read. Assumes ``DataSource`` is queried or joined.
+
+    Legacy Strava samples, summaries and workout scalars have no durable fetch receipt or exact
+    read provenance, so Strava's retention terms are honoured by serving Strava material only
+    through the expiring demand-refresh receipts and owned workout generations.
+    """
+    return DataSource.provider != ProviderName.STRAVA
+
+
 # Rank of a provider or device type missing from the priority tables
 UNRANKED_PRIORITY = 99
 
