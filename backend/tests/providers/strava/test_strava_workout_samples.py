@@ -9,7 +9,7 @@ from uuid import uuid4
 import pytest
 from sqlalchemy.orm import Session
 
-from app.models import DataPointSeries, DataSource, EventRecord, User
+from app.models import DataPointSeries, DataSource, EventRecord, ProviderPriority, User
 from app.repositories.event_record_repository import EventRecordRepository
 from app.repositories.user_connection_repository import UserConnectionRepository
 from app.schemas.enums import SeriesType
@@ -316,6 +316,10 @@ class TestIngestionWiring:
         record_mock.start_datetime = _START_DT
         record_mock.zone_offset = _ZONE_OFFSET
         db = session_factory(bind=engine)
+        # This test commits through the real engine, so it must undo every row it
+        # leaves behind - including the provider_priority row ingest seeds, which
+        # would otherwise leak into every later test that counts priorities.
+        seeded_priorities = {row.id for row in db.query(ProviderPriority.id)}
         try:
             db.add(User(id=user_id, email=f"{user_id}@example.test"))
             db.commit()
@@ -342,6 +346,9 @@ class TestIngestionWiring:
             ).delete(synchronize_session=False)
             verify.query(DataSource).filter(DataSource.user_id == user_id).delete(synchronize_session=False)
             verify.query(User).filter(User.id == user_id).delete(synchronize_session=False)
+            verify.query(ProviderPriority).filter(ProviderPriority.id.notin_(seeded_priorities)).delete(
+                synchronize_session=False
+            )
             verify.commit()
         finally:
             verify.close()
