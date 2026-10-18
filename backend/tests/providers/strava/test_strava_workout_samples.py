@@ -1,49 +1,40 @@
-"""Tests for Strava per-sample workout stream ingestion (#1050)."""
+"""Strava workout ingest never writes per-sample streams (fork guard).
 
-from datetime import datetime, timedelta, timezone
-from decimal import Decimal
-from typing import Any
+Every ``data_point_series`` read masks Strava sources and the Strava expiry cleanup
+deletes what remains, so Strava streams are served through demand refresh and
+owned generations instead. Ingest must stay a pure workout + detail write even when
+``ingest_workout_samples`` is enabled for the other providers.
+"""
+
 from unittest.mock import MagicMock, patch
-from uuid import uuid4
 
 import pytest
 from sqlalchemy.orm import Session
 
-from app.models import DataPointSeries, DataSource, EventRecord, ProviderPriority, User
+from app.models import DataPointSeries, DataSource, EventRecord
 from app.repositories.event_record_repository import EventRecordRepository
 from app.repositories.user_connection_repository import UserConnectionRepository
-from app.schemas.enums import SeriesType
-from app.schemas.model_crud.activities import TimeSeriesSampleCreate
 from app.schemas.providers.strava import ActivityJSON as StravaActivityJSON
 from app.services.providers.strava.oauth import StravaOAuth
 from app.services.providers.strava.workouts import StravaWorkouts
+from tests.factories import UserFactory
 
-_START_DT = datetime(2024, 1, 15, 8, 0, 0, tzinfo=timezone.utc)
-_ZONE_OFFSET = "+01:00"
-_DEVICE_MODEL = "Forerunner 965"
-
-_STRAVA_STREAMS_3S: dict[str, Any] = {
-    "time": {"data": [0, 1, 2]},
-    "heartrate": {"data": [120, 121, 122]},
-    "velocity_smooth": {"data": [3.0, 3.1, 3.2]},
+_ACTIVITY_ID = 98765
+_ACTIVITY_PAYLOAD = {
+    "id": _ACTIVITY_ID,
+    "name": "Morning Run",
+    "type": "Run",
+    "sport_type": "Run",
+    "start_date": "2024-01-15T08:00:00Z",
+    "elapsed_time": 3600,
+    "utc_offset": 3600.0,
+    "device_name": "Forerunner 965",
+    "average_heartrate": 150.0,
 }
-
-_SAMPLE_ACTIVITY = StravaActivityJSON(
-    id=98765,
-    name="Morning Run",
-    type="Run",
-    sport_type="Run",
-    start_date="2024-01-15T08:00:00Z",
-    elapsed_time=3600,
-    utc_offset=3600.0,
-    device_name=_DEVICE_MODEL,
-)
 
 
 @pytest.fixture
 def strava_workouts() -> StravaWorkouts:
-    """Minimal StravaWorkouts instance with mocked repos/oauth."""
-    workout_repo = EventRecordRepository(EventRecord)
     connection_repo = UserConnectionRepository()
     oauth = StravaOAuth(
         user_repo=MagicMock(),
@@ -52,7 +43,7 @@ def strava_workouts() -> StravaWorkouts:
         api_base_url="https://www.strava.com",
     )
     return StravaWorkouts(
-        workout_repo=workout_repo,
+        workout_repo=EventRecordRepository(EventRecord),
         connection_repo=connection_repo,
         provider_name="strava",
         api_base_url="https://www.strava.com",
@@ -60,376 +51,47 @@ def strava_workouts() -> StravaWorkouts:
     )
 
 
-class TestBuildWorkoutSamples:
-    """Unit tests for StravaWorkouts._build_workout_samples."""
-
-    def test_happy_path_returns_correct_samples(
-        self,
-        strava_workouts: StravaWorkouts,
-        db: Session,
-    ) -> None:
-        """Happy path: streams with time+heartrate+velocity_smooth → correct samples."""
-        user_id = uuid4()
-        with patch.object(strava_workouts, "_make_api_request", return_value=_STRAVA_STREAMS_3S):
-            samples = strava_workouts._build_workout_samples(db, user_id, 98765, _START_DT, _ZONE_OFFSET, _DEVICE_MODEL)
-
-        assert len(samples) == 6
-
-        hr_samples = [s for s in samples if s.series_type == SeriesType.heart_rate]
-        speed_samples = [s for s in samples if s.series_type == SeriesType.speed]
-        assert len(hr_samples) == 3
-        assert len(speed_samples) == 3
-
-    def test_happy_path_recorded_at_offsets(
-        self,
-        strava_workouts: StravaWorkouts,
-        db: Session,
-    ) -> None:
-        """recorded_at = start_dt + time[i] seconds for each sample."""
-        user_id = uuid4()
-        with patch.object(strava_workouts, "_make_api_request", return_value=_STRAVA_STREAMS_3S):
-            samples = strava_workouts._build_workout_samples(db, user_id, 98765, _START_DT, _ZONE_OFFSET, _DEVICE_MODEL)
-
-        hr_samples = sorted(
-            [s for s in samples if s.series_type == SeriesType.heart_rate],
-            key=lambda s: s.recorded_at,
-        )
-        for i, sample in enumerate(hr_samples):
-            assert sample.recorded_at == _START_DT + timedelta(seconds=i)
-
-    def test_happy_path_series_type_and_value(
-        self,
-        strava_workouts: StravaWorkouts,
-        db: Session,
-    ) -> None:
-        """Correct series_type, value, source, zone_offset on each sample."""
-        user_id = uuid4()
-        with patch.object(strava_workouts, "_make_api_request", return_value=_STRAVA_STREAMS_3S):
-            samples = strava_workouts._build_workout_samples(db, user_id, 98765, _START_DT, _ZONE_OFFSET, _DEVICE_MODEL)
-
-        hr_samples = sorted(
-            [s for s in samples if s.series_type == SeriesType.heart_rate],
-            key=lambda s: s.recorded_at,
-        )
-        assert hr_samples[0].value == Decimal("120")
-        assert hr_samples[1].value == Decimal("121")
-        assert hr_samples[2].value == Decimal("122")
-
-        speed_samples = sorted(
-            [s for s in samples if s.series_type == SeriesType.speed],
-            key=lambda s: s.recorded_at,
-        )
-        assert speed_samples[0].value == Decimal("3.0")
-
-        for s in samples:
-            assert s.source == "strava"
-            assert s.device_model == _DEVICE_MODEL
-            assert s.zone_offset == _ZONE_OFFSET
-            assert s.user_id == user_id
-            assert isinstance(s, TimeSeriesSampleCreate)
-
-    def test_no_time_stream_returns_empty(
-        self,
-        strava_workouts: StravaWorkouts,
-        db: Session,
-    ) -> None:
-        """Streams dict without 'time' key → empty list."""
-        user_id = uuid4()
-        streams_no_time = {"heartrate": {"data": [120, 130]}}
-        with patch.object(strava_workouts, "_make_api_request", return_value=streams_no_time):
-            samples = strava_workouts._build_workout_samples(db, user_id, 98765, _START_DT, _ZONE_OFFSET, _DEVICE_MODEL)
-
-        assert samples == []
-
-    def test_empty_time_stream_returns_empty(
-        self,
-        strava_workouts: StravaWorkouts,
-        db: Session,
-    ) -> None:
-        """Empty 'time' data array → empty list."""
-        user_id = uuid4()
-        streams_empty_time: dict[str, Any] = {"time": {"data": []}, "heartrate": {"data": []}}
-        with patch.object(strava_workouts, "_make_api_request", return_value=streams_empty_time):
-            samples = strava_workouts._build_workout_samples(db, user_id, 98765, _START_DT, _ZONE_OFFSET, _DEVICE_MODEL)
-
-        assert samples == []
-
-    def test_non_dict_response_returns_empty(
-        self,
-        strava_workouts: StravaWorkouts,
-        db: Session,
-    ) -> None:
-        """Non-dict API response (e.g. list, None) → empty list, no crash."""
-        user_id = uuid4()
-        with patch.object(strava_workouts, "_make_api_request", return_value=[]):
-            samples = strava_workouts._build_workout_samples(db, user_id, 98765, _START_DT, _ZONE_OFFSET, _DEVICE_MODEL)
-        assert samples == []
-
-    def test_metric_stream_shorter_than_time_guarded(
-        self,
-        strava_workouts: StravaWorkouts,
-        db: Session,
-    ) -> None:
-        """metric data shorter than time → only valid indices emitted."""
-        user_id = uuid4()
-        streams: dict[str, Any] = {
-            "time": {"data": [0, 1, 2]},
-            "heartrate": {"data": [120]},
-        }
-        with patch.object(strava_workouts, "_make_api_request", return_value=streams):
-            samples = strava_workouts._build_workout_samples(db, user_id, 98765, _START_DT, _ZONE_OFFSET, _DEVICE_MODEL)
-
-        assert len(samples) == 1
-        assert samples[0].value == Decimal("120")
-
-    def test_distance_stream_is_ingested(
-        self,
-        strava_workouts: StravaWorkouts,
-        db: Session,
-    ) -> None:
-        """distance is ingested as SeriesType.distance (cumulative metres)."""
-        user_id = uuid4()
-        streams: dict[str, Any] = {
-            "time": {"data": [0, 1]},
-            "distance": {"data": [0.0, 10.0]},
-            "heartrate": {"data": [120, 130]},
-        }
-        with patch.object(strava_workouts, "_make_api_request", return_value=streams):
-            samples = strava_workouts._build_workout_samples(db, user_id, 98765, _START_DT, _ZONE_OFFSET, _DEVICE_MODEL)
-
-        distances = [s.value for s in samples if s.series_type == SeriesType.distance]
-        assert distances == [Decimal("0.0"), Decimal("10.0")]
-        assert {s.series_type for s in samples} == {SeriesType.distance, SeriesType.heart_rate}
-
-    def test_latlng_keeps_full_coordinate_precision(
-        self,
-        strava_workouts: StravaWorkouts,
-        db: Session,
-    ) -> None:
-        """Coordinates reach the sample unrounded.
-
-        Strava serves 6-7 decimals of degrees. Three would be ~100 m of error,
-        enough to flatten a route into a staircase and zero out GPS-derived pace,
-        so the builder must not quantize on the way in.
-        """
-        user_id = uuid4()
-        streams: dict[str, Any] = {
-            "time": {"data": [0, 1]},
-            "latlng": {"data": [[51.5074123, -0.1277654], [51.5074987, -0.1276321]]},
-        }
-        with patch.object(strava_workouts, "_make_api_request", return_value=streams):
-            samples = strava_workouts._build_workout_samples(db, user_id, 98765, _START_DT, _ZONE_OFFSET, _DEVICE_MODEL)
-
-        latitudes = [s.value for s in samples if s.series_type == SeriesType.latitude]
-        longitudes = [s.value for s in samples if s.series_type == SeriesType.longitude]
-        assert latitudes == [Decimal("51.5074123"), Decimal("51.5074987")]
-        assert longitudes == [Decimal("-0.1277654"), Decimal("-0.1276321")]
+def _strava_sample_count(db: Session, user_id: object) -> int:
+    return (
+        db.query(DataPointSeries)
+        .join(DataSource, DataPointSeries.data_source_id == DataSource.id)
+        .filter(DataSource.user_id == user_id, DataSource.source == "strava")
+        .count()
+    )
 
 
-class TestFlagGuard:
-    """Ensure flag OFF prevents any Strava streams API call."""
+class TestIngestWritesNoSamples:
+    def test_webhook_push_stores_the_workout_but_no_samples(self, strava_workouts: StravaWorkouts, db: Session) -> None:
+        # Arrange
+        user = UserFactory()
+        activity = StravaActivityJSON(**_ACTIVITY_PAYLOAD)
 
-    def test_flag_off_makes_no_api_call(
-        self,
-        strava_workouts: StravaWorkouts,
-        db: Session,
-    ) -> None:
-        """When ingest_workout_samples is False, _make_api_request must NOT be called."""
-        user_id = uuid4()
+        # Act
         with (
-            patch(
-                "app.services.providers.strava.workouts.settings",
-                ingest_workout_samples=False,
-            ),
+            patch("app.config.settings.ingest_workout_samples", True),
             patch.object(strava_workouts, "_make_api_request") as mock_api,
         ):
-            count = strava_workouts._ingest_workout_streams(db, _SAMPLE_ACTIVITY, user_id, MagicMock())
+            created_ids = strava_workouts.process_push_activity(db, activity, user.id)
 
+        # Assert — the workout lands, the streams endpoint is never called, no samples exist.
+        assert len(created_ids) == 1
+        assert db.get(EventRecord, created_ids[0]) is not None
         mock_api.assert_not_called()
-        assert count == 0
+        assert _strava_sample_count(db, user.id) == 0
 
-    def test_flag_off_makes_no_save(
-        self,
-        strava_workouts: StravaWorkouts,
-        db: Session,
-    ) -> None:
-        """When ingest_workout_samples is False, bulk_create_samples must NOT be called."""
-        user_id = uuid4()
+    def test_historical_load_stores_workouts_but_no_samples(self, strava_workouts: StravaWorkouts, db: Session) -> None:
+        # Arrange
+        user = UserFactory()
+
+        # Act
         with (
-            patch(
-                "app.services.providers.strava.workouts.settings",
-                ingest_workout_samples=False,
-            ),
-            patch("app.services.providers.strava.workouts.timeseries_service") as mock_ts,
+            patch("app.config.settings.ingest_workout_samples", True),
+            patch.object(strava_workouts, "get_workouts", return_value=[_ACTIVITY_PAYLOAD]),
+            patch.object(strava_workouts, "_make_api_request") as mock_api,
         ):
-            count = strava_workouts._ingest_workout_streams(db, _SAMPLE_ACTIVITY, user_id, MagicMock())
+            count = strava_workouts.load_data(db, user.id)
 
-        mock_ts.bulk_create_samples.assert_not_called()
-        assert count == 0
-
-
-class TestIngestionWiring:
-    """Integration-level tests for the wiring in _ingest_workout_streams."""
-
-    def test_flag_on_calls_bulk_create_samples(
-        self,
-        strava_workouts: StravaWorkouts,
-        db: Session,
-    ) -> None:
-        """Flag ON: bulk_create_samples called with the built samples."""
-        user_id = uuid4()
-        record_mock = MagicMock()
-        record_mock.start_datetime = _START_DT
-        record_mock.zone_offset = _ZONE_OFFSET
-
-        with (
-            patch(
-                "app.services.providers.strava.workouts.settings",
-                ingest_workout_samples=True,
-            ),
-            patch.object(strava_workouts, "_make_api_request", return_value=_STRAVA_STREAMS_3S),
-            patch("app.services.providers.strava.workouts.timeseries_service") as mock_ts,
-            patch.object(db, "commit", wraps=db.commit) as mock_commit,
-        ):
-            count = strava_workouts._ingest_workout_streams(db, _SAMPLE_ACTIVITY, user_id, record_mock)
-
-        mock_ts.bulk_create_samples.assert_called_once()
-        # Stream writes happen after the parent/detail repositories' commits.  The
-        # stream transaction must be committed even when this is the final webhook
-        # or sync item in the session.
-        mock_commit.assert_called_once()
-        call_args = mock_ts.bulk_create_samples.call_args
-        saved_samples = call_args[0][1]
-        assert len(saved_samples) == 6
-        assert count == 6
-        assert all(s.device_model == _DEVICE_MODEL for s in saved_samples)
-
-    def test_streams_survive_session_close(
-        self,
-        strava_workouts: StravaWorkouts,
-        engine: Any,
-        session_factory: Any,
-    ) -> None:
-        """The final stream batch remains visible after its session is closed."""
-        user_id = uuid4()
-        record_mock = MagicMock()
-        record_mock.start_datetime = _START_DT
-        record_mock.zone_offset = _ZONE_OFFSET
-        db = session_factory(bind=engine)
-        # This test commits through the real engine, so it must undo every row it
-        # leaves behind - including the provider_priority row ingest seeds, which
-        # would otherwise leak into every later test that counts priorities.
-        seeded_priorities = {row.id for row in db.query(ProviderPriority.id)}
-        try:
-            db.add(User(id=user_id, email=f"{user_id}@example.test"))
-            db.commit()
-            with (
-                patch("app.services.providers.strava.workouts.settings", ingest_workout_samples=True),
-                patch.object(strava_workouts, "_make_api_request", return_value=_STRAVA_STREAMS_3S),
-            ):
-                count = strava_workouts._ingest_workout_streams(db, _SAMPLE_ACTIVITY, user_id, record_mock)
-            assert count == 6
-        finally:
-            db.close()
-
-        verify = session_factory(bind=engine)
-        try:
-            persisted = (
-                verify.query(DataPointSeries)
-                .join(DataSource, DataPointSeries.data_source_id == DataSource.id)
-                .filter(DataSource.user_id == user_id)
-                .count()
-            )
-            assert persisted == 6
-            verify.query(DataPointSeries).filter(
-                DataPointSeries.data_source_id.in_(verify.query(DataSource.id).filter(DataSource.user_id == user_id))
-            ).delete(synchronize_session=False)
-            verify.query(DataSource).filter(DataSource.user_id == user_id).delete(synchronize_session=False)
-            verify.query(User).filter(User.id == user_id).delete(synchronize_session=False)
-            verify.query(ProviderPriority).filter(ProviderPriority.id.notin_(seeded_priorities)).delete(
-                synchronize_session=False
-            )
-            verify.commit()
-        finally:
-            verify.close()
-
-    def test_save_raises_swallowed_returns_zero(
-        self,
-        strava_workouts: StravaWorkouts,
-        db: Session,
-    ) -> None:
-        """Persistence raising is swallowed; workout ingestion continues, 0 saved."""
-        user_id = uuid4()
-        record_mock = MagicMock()
-        record_mock.start_datetime = _START_DT
-        record_mock.zone_offset = _ZONE_OFFSET
-
-        with (
-            patch(
-                "app.services.providers.strava.workouts.settings",
-                ingest_workout_samples=True,
-            ),
-            patch.object(strava_workouts, "_make_api_request", return_value=_STRAVA_STREAMS_3S),
-            patch("app.services.providers.strava.workouts.timeseries_service") as mock_ts,
-        ):
-            mock_ts.bulk_create_samples.side_effect = RuntimeError("db write failure")
-            count = strava_workouts._ingest_workout_streams(db, _SAMPLE_ACTIVITY, user_id, record_mock)
-
-        assert count == 0
-
-    def test_fetch_raises_swallowed_returns_zero(
-        self,
-        strava_workouts: StravaWorkouts,
-        db: Session,
-    ) -> None:
-        """Fetch raising an exception is swallowed; workout ingestion continues, 0 saved."""
-        user_id = uuid4()
-        record_mock = MagicMock()
-        record_mock.start_datetime = _START_DT
-        record_mock.zone_offset = _ZONE_OFFSET
-
-        with (
-            patch(
-                "app.services.providers.strava.workouts.settings",
-                ingest_workout_samples=True,
-            ),
-            patch.object(
-                strava_workouts,
-                "_make_api_request",
-                side_effect=RuntimeError("network failure"),
-            ),
-            patch("app.services.providers.strava.workouts.timeseries_service") as mock_ts,
-        ):
-            count = strava_workouts._ingest_workout_streams(db, _SAMPLE_ACTIVITY, user_id, record_mock)
-
-        mock_ts.bulk_create_samples.assert_not_called()
-        assert count == 0
-
-    def test_empty_samples_no_save(
-        self,
-        strava_workouts: StravaWorkouts,
-        db: Session,
-    ) -> None:
-        """Empty sample list (no time stream) → bulk_create_samples never called."""
-        user_id = uuid4()
-        record_mock = MagicMock()
-        record_mock.start_datetime = _START_DT
-        record_mock.zone_offset = _ZONE_OFFSET
-
-        streams_no_time: dict[str, Any] = {"heartrate": {"data": [120]}}
-        with (
-            patch(
-                "app.services.providers.strava.workouts.settings",
-                ingest_workout_samples=True,
-                strava_stream_retry_delays_seconds=(60, 300, 1800),
-            ),
-            patch.object(strava_workouts, "_make_api_request", return_value=streams_no_time),
-            patch("app.services.providers.strava.workouts.timeseries_service") as mock_ts,
-            patch("app.services.providers.strava.workouts.celery_app") as mock_celery,
-        ):
-            count = strava_workouts._ingest_workout_streams(db, _SAMPLE_ACTIVITY, user_id, record_mock)
-
-        mock_ts.bulk_create_samples.assert_not_called()
-        assert count == 0
-        # A missing time axis means Strava is still processing: a retry is scheduled.
-        mock_celery.send_task.assert_called_once()
+        # Assert
+        assert count == 1
+        mock_api.assert_not_called()
+        assert _strava_sample_count(db, user.id) == 0

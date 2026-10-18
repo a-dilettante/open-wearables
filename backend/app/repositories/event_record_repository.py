@@ -20,9 +20,7 @@ from sqlalchemy import (
     desc,
     func,
     lateral,
-    literal,
     literal_column,
-    or_,
     select,
     text,
     true,
@@ -1539,86 +1537,6 @@ class EventRecordRepository(
                 }
             )
         return sessions_by_key
-
-    def _source_samples_exist_clause(self, user_id: UUID, source: str, series_type_id: int | None) -> Any:
-        """Correlated EXISTS: this workout's window holds a ``source`` sample for the user.
-
-        ``series_type_id`` narrows the check to one series; ``None`` matches any series.
-
-        Scoped to the workout's **own** data source, not merely to any source of
-        the same name for the user: a reconnected provider mints a fresh
-        ``DataSource``, and matching across them would let a newer connection's
-        samples mask a workout that never received its streams.
-        """
-        sample_source = DataSource.__table__.alias(f"sample_source_{series_type_id if series_type_id else 'any'}")
-        conditions = [
-            sample_source.c.id == self.model.data_source_id,
-            sample_source.c.user_id == user_id,
-            sample_source.c.source == source,
-            DataPointSeries.recorded_at >= self.model.start_datetime,
-            DataPointSeries.recorded_at <= self.model.end_datetime,
-        ]
-        if series_type_id is not None:
-            conditions.append(DataPointSeries.series_type_definition_id == series_type_id)
-        return (
-            select(literal(1))
-            .select_from(DataPointSeries)
-            .join(sample_source, DataPointSeries.data_source_id == sample_source.c.id)
-            .where(*conditions)
-            .exists()
-        )
-
-    def get_workouts_missing_source_samples(
-        self,
-        db_session: DbSession,
-        user_id: UUID,
-        source: str,
-        since: datetime,
-        series_type_ids: Sequence[int] | None = None,
-    ) -> list[EventRecord]:
-        """Workouts from ``source`` starting at/after ``since`` that are missing its samples.
-
-        By default a workout counts as "missing samples" when the user has no
-        ``DataPointSeries`` row written by the same ``source`` inside the workout
-        window. Pass ``series_type_ids`` to instead select workouts missing **any**
-        of those specific series — how a back-fill finds workouts ingested before a
-        provider started requesting a stream. Ordered oldest first so a bounded
-        caller back-fills in arrival order.
-        """
-        if series_type_ids:
-            missing = or_(*(~self._source_samples_exist_clause(user_id, source, sid) for sid in series_type_ids))
-        else:
-            missing = ~self._source_samples_exist_clause(user_id, source, None)
-        return self._source_workouts_query(db_session, user_id, source, since).filter(missing).all()
-
-    def get_workouts_from_source(
-        self,
-        db_session: DbSession,
-        user_id: UUID,
-        source: str,
-        since: datetime,
-    ) -> list[EventRecord]:
-        """Every workout from ``source`` starting at/after ``since``, oldest first.
-
-        The unfiltered counterpart of ``get_workouts_missing_source_samples``: a
-        forced re-ingest revisits workouts whose samples exist but were stored
-        wrongly, which the "missing" predicate by definition never selects.
-        """
-        return self._source_workouts_query(db_session, user_id, source, since).all()
-
-    def _source_workouts_query(self, db_session: DbSession, user_id: UUID, source: str, since: datetime) -> Query:
-        """Base query both back-fill selections share: one user's ``source`` workouts since a cut-off."""
-        return (
-            db_session.query(self.model)
-            .join(DataSource, self.model.data_source_id == DataSource.id)
-            .filter(
-                DataSource.user_id == user_id,
-                DataSource.source == source,
-                self.model.category == "workout",
-                self.model.start_datetime >= since,
-            )
-            .order_by(asc(self.model.start_datetime))
-        )
 
     def get_daily_workout_aggregates(
         self,

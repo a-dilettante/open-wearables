@@ -1,4 +1,4 @@
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import LiteralString, NamedTuple, overload
@@ -844,44 +844,6 @@ class DataPointSeriesRepository(
             .scalar()
             or 0
         )
-
-    def count_samples_for_source_window(
-        self,
-        db_session: DbSession,
-        user_id: UUID,
-        source: str,
-        start_datetime: datetime,
-        end_datetime: datetime,
-        series_types: Sequence[SeriesType] | None = None,
-        data_source_id: UUID | None = None,
-    ) -> int:
-        """Count one user's samples written by ``source`` inside [start, end].
-
-        Used to decide whether a workout already has per-sample streams
-        (e.g. Strava streams that were not ready when the workout arrived).
-        ``series_types`` narrows the count to those series, which is how a
-        back-fill tells "has streams" from "has the streams we now request".
-        ``data_source_id`` narrows it to one connection: a reconnected account
-        mints a second data source under the same ``(user, source)``, and its
-        samples must not make a bare workout on the old connection look complete.
-        """
-        query = (
-            db_session.query(func.count(self.model.id))
-            .join(DataSource, self.model.data_source_id == DataSource.id)
-            .filter(
-                DataSource.user_id == user_id,
-                DataSource.source == source,
-                self.model.recorded_at >= start_datetime,
-                self.model.recorded_at <= end_datetime,
-            )
-        )
-        if data_source_id is not None:
-            query = query.filter(self.model.data_source_id == data_source_id)
-        if series_types:
-            query = query.filter(
-                self.model.series_type_definition_id.in_([get_series_type_id(st) for st in series_types])
-            )
-        return query.scalar() or 0
 
     def get_daily_histogram(self, db_session: DbSession, start_datetime: datetime, end_datetime: datetime) -> list[int]:
         """Get daily histogram of data points for the given date range.

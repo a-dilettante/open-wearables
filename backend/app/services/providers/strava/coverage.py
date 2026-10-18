@@ -24,7 +24,8 @@ STREAM_KEY_SERIES_TYPE_PAIR: dict[str, tuple[SeriesType, SeriesType]] = {
 # Strava returns only the keys an activity actually has; a missing key is not an error.
 STREAM_KEYS_PARAM: str = ",".join(["time", *STREAM_KEY_SERIES_TYPE, *STREAM_KEY_SERIES_TYPE_PAIR])
 
-# Workout-context only, gated by settings.ingest_workout_samples.
+# Workout-context only: fetched through the demand refresh (STREAM_KEYS_PARAM) and served as
+# workout-owned detail. Strava never writes these to data_point_series at ingest.
 TIMESERIES: frozenset[SeriesType] = frozenset(
     # /api/v3/activities/{id}/streams
     [

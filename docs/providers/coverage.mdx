@@ -878,7 +878,7 @@ Key differences and limitations to be aware of when working with each provider:
   - Real-time webhook notifications for new and updated activities
   - 50+ sport type mappings to unified taxonomy (SportType) plus legacy ActivityType support
   - Workout metrics include: avg/max heart rate, distance, avg/max speed, avg/max watts, elevation (gain/high/low), calories, moving time, device name
-  - Per-sample workout streams (heart rate, speed, cadence, power) ingested as `/timeseries` data when `ingest_workout_samples` is enabled — scoped to workouts only, not continuous 24/7
+  - Per-sample workout streams (heart rate, speed, cadence, power, altitude, GPS, distance, grade) are fetched on demand through the Strava demand refresh and served as workout-owned detail — scoped to workouts only, never written as `/timeseries` samples (`ingest_workout_samples` has no effect for Strava)
   - Calories fall back to kilojoules when calorie data is not available from the API
   - Only one webhook subscription allowed per application
   - Webhook must respond with HTTP 200 within 2 seconds; retries up to 3 times on failure
