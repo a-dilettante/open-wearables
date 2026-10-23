@@ -55,7 +55,7 @@ from app.services.event_record_service import event_record_service
 from app.services.fit_parser import FitParseResult
 from app.services.workout_owned_detail.hashing import root_hash, route_family_hash, route_part_hash, stream_family_hash
 
-PUBLISHER_VERSION = "2"
+PUBLISHER_VERSION = "3"
 MAX_FIT_SAMPLES = 10_000_000
 MAX_RECORDER_ENTRIES = 20_000
 MAX_RECORDER_BYTES = 16 * 1024 * 1024
@@ -363,8 +363,8 @@ def _aggregate_snapshot(db: DbSession, record: EventRecord, entries: Sequence[Re
         moving_time_seconds=round(value)
         if (value := number("moving_seconds", detail.moving_time_seconds if detail else None)) is not None
         else None,
-        hr_zones=detail.hr_zones if detail else None,
-        power_zones=detail.power_zones if detail else None,
+        hr_zones=session.get("hr_zones") if session else detail.hr_zones if detail else None,
+        power_zones=session.get("power_zones") if session else detail.power_zones if detail else None,
     )
 
 

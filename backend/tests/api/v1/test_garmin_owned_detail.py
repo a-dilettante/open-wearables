@@ -17,18 +17,28 @@ from app.models import (
     DataSource,
     GarminPersonalRecord,
     WorkoutDetailGeneration,
+    WorkoutRecorderEntry,
     WorkoutRecorderSnapshot,
+    WorkoutRouteManifest,
     WorkoutStreamManifest,
 )
 from app.schemas.enums import ProviderName, SeriesType
 from app.schemas.model_crud.activities.data_point_series import TimeSeriesSampleCreate
 from app.schemas.workout_owned_detail.recorder import RecorderEntry
 from app.services.fit_parser import parse_fit_file
+from app.services.providers.garmin.personal_errors import UnsupportedPersonalOriginalError
 from app.services.providers.garmin.personal_normalizer import normalize_personal_fit
 from app.services.workout_owned_detail import garmin_publication as publication
 from app.services.workout_owned_detail.garmin_publication import GarminFitSpool, publish_garmin_generation
 from tests.factories import ApiKeyFactory, DataSourceFactory, EventRecordFactory, UserConnectionFactory, UserFactory
-from tests.fixtures.fit_builder import _data_msg, _definition_msg, _Field, _fit_file, make_running_fit
+from tests.fixtures.fit_builder import (
+    _data_msg,
+    _definition_msg,
+    _Field,
+    _fit_file,
+    make_multisport_fit,
+    make_running_fit,
+)
 from tests.utils import api_key_headers
 
 START = datetime(2026, 10, 1, tzinfo=timezone.utc)
@@ -350,3 +360,91 @@ def test_array_valued_session_zones_preserve_evidence_within_recorder_limit(spor
     assert entry.data["power_zones"] == original[0]["power_zones"]
     assert parsed.sessions == original
     assert parsed.sample_count == 2
+
+
+@pytest.mark.parametrize(
+    ("native_index", "sport", "offset", "elapsed"),
+    [(0, "open_water_swimming", 0, 10), (2, "cycling", 12, 20), (4, "running", 34, 10)],
+    ids=["swim-first-session", "cycle-middle-session", "run-last-session"],
+)
+def test_direct_child_multisport_original_publishes_only_its_native_leg(
+    db: Session, recording: tuple, native_index: int, sport: str, offset: int, elapsed: int
+) -> None:
+    owner, _, record, archive = recording
+    start = datetime(2025, 6, 1, 8, tzinfo=timezone.utc) + timedelta(seconds=offset)
+    record.type = sport
+    record.start_datetime = start
+    record.duration_seconds = elapsed - 2
+    record.end_datetime = start + timedelta(seconds=elapsed - 2)
+    content = make_multisport_fit()
+    archive.binary_payload = content
+    archive.content_hash = hashlib.sha256(content).hexdigest()
+    db.flush()
+    collector = []
+
+    normalize_personal_fit(db, owner.id, "9001", content, projected_activity_ids=collector)
+
+    assert collector == ["9001"]
+    generation = db.scalar(select(WorkoutDetailGeneration).where(WorkoutDetailGeneration.event_record_id == record.id))
+    assert generation is not None
+    assert generation.is_published
+    entries = list(
+        db.scalars(
+            select(WorkoutRecorderEntry)
+            .where(WorkoutRecorderEntry.generation_id == generation.id)
+            .order_by(WorkoutRecorderEntry.position)
+        )
+    )
+    sessions = [entry.data for entry in entries if entry.section == "session"]
+    assert len(sessions) == 1
+    assert sessions[0]["message_index"] == native_index
+    laps = [entry.data for entry in entries if entry.section == "lap"]
+    assert [lap["message_index"] for lap in laps] == [native_index]
+    assert all(lap["session_index"] == native_index for lap in laps)
+    events = [entry.data for entry in entries if entry.section == "timer_event"]
+    assert len(events) == 4
+    assert [event["event_type"] for event in events] == ["start", "stop", "start", "stop"]
+    assert all(event["event_group"] == native_index for event in events)
+    assert [datetime.fromisoformat(event["timestamp"]) - start for event in events] == [
+        timedelta(seconds=value) for value in (0, 4, 5, elapsed)
+    ]
+    heart_rate = db.scalar(
+        select(WorkoutStreamManifest).where(
+            WorkoutStreamManifest.generation_id == generation.id, WorkoutStreamManifest.metric == "heart_rate"
+        )
+    )
+    assert heart_rate.sample_count == elapsed
+    assert heart_rate.min_elapsed_us == 0
+    assert heart_rate.max_elapsed_us == (elapsed - 1) * 1_000_000
+    assert heart_rate.gaps == [{"start_elapsed_us": 4_000_000, "end_elapsed_us": 5_000_000}]
+    route = db.scalar(select(WorkoutRouteManifest).where(WorkoutRouteManifest.generation_id == generation.id))
+    assert route.point_count == elapsed
+    assert record.end_datetime == start + timedelta(seconds=elapsed)
+    assert record.duration_seconds == elapsed - 2
+    assert len(list(db.scalars(select(DataSource).where(DataSource.user_id == owner.id)))) == 1
+
+
+@pytest.mark.parametrize("ambiguous", [False, True], ids=["no-compatible-session", "ambiguous-native-session"])
+def test_direct_child_multisport_original_rejects_unproven_session(
+    db: Session, recording: tuple, ambiguous: bool
+) -> None:
+    owner, _, record, archive = recording
+    record.type = "cycling"
+    # A run at the same start is insufficient; duplicate cycling sessions are
+    # also insufficient even though the owned child identity itself is exact.
+    offset = 12 if ambiguous else 34
+    record.start_datetime = datetime(2025, 6, 1, 8, tzinfo=timezone.utc) + timedelta(seconds=offset)
+    record.end_datetime = record.start_datetime + timedelta(seconds=20)
+    content = make_multisport_fit(duplicate_cycling_session=ambiguous)
+    archive.binary_payload = content
+    archive.content_hash = hashlib.sha256(content).hexdigest()
+    db.flush()
+    collector = []
+
+    with pytest.raises(UnsupportedPersonalOriginalError, match="no unique native session"):
+        normalize_personal_fit(db, owner.id, "9001", content, projected_activity_ids=collector)
+
+    assert collector == []
+    assert (
+        db.scalar(select(WorkoutDetailGeneration).where(WorkoutDetailGeneration.event_record_id == record.id)) is None
+    )
