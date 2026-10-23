@@ -365,6 +365,7 @@ class UserConnectionRepository(CrudRepository[UserConnection, UserConnectionCrea
         # routine access-token refresh. Bump even when the provider returns the
         # same athlete and scopes: a reconnect is a new authorization epoch.
         connection.authorization_version = UserConnection.authorization_version + 1
+        connection.auth_mode = "oauth"
         connection.access_token = access_token
         if refresh_token:
             connection.refresh_token = refresh_token

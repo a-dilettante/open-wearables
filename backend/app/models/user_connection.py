@@ -33,6 +33,8 @@ class UserConnection(BaseDbModel):
     user_id: Mapped[FKUser]
     provider: Mapped[str_64]  # 'suunto', 'garmin', 'polar', 'coros'
 
+    auth_mode: Mapped[str] = mapped_column(server_default=text("'oauth'"), default="oauth", nullable=False)
+
     # Provider user data
     provider_user_id: Mapped[str | None]
     provider_username: Mapped[str | None]

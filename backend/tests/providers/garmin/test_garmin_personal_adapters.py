@@ -1,0 +1,320 @@
+"""Offline transport and projection invariants for Garmin Personal API."""
+
+import base64
+import io
+import json
+from datetime import date, datetime, timedelta, timezone
+from uuid import uuid4
+from zipfile import ZipFile
+
+import httpx
+import pytest
+
+from app.schemas.enums import SeriesType
+from app.services.providers.garmin.personal_client import (
+    PAGE_SIZE,
+    PERSONAL_ENDPOINT_BY_KEY,
+    PERSONAL_ENDPOINTS,
+    GarminPersonalClient,
+    GarminPersonalError,
+)
+from app.services.providers.garmin.personal_normalizer import (
+    build_personal_projection,
+    extract_personal_fit_files,
+)
+
+
+def test_catalogue_covers_every_published_get_once() -> None:
+    assert len(PERSONAL_ENDPOINTS) == len({item.path for item in PERSONAL_ENDPOINTS}) == 26
+    assert PERSONAL_ENDPOINT_BY_KEY["daily_summary"].window_days == 1
+    assert PERSONAL_ENDPOINT_BY_KEY["weight_all"].domain == "weight"
+
+
+def test_plain_text_token_uses_exp_claim_without_exposing_key() -> None:
+    expiry = datetime.now(timezone.utc) + timedelta(days=1)
+    payload = base64.urlsafe_b64encode(json.dumps({"exp": int(expiry.timestamp())}).encode()).decode().rstrip("=")
+    token = f"header.{payload}.signature"
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        assert request.method == "POST"
+        assert request.headers["Accept"] == "*/*"
+        assert request.headers["Authorization"] == "ApiKey test-secret"
+        return httpx.Response(200, text=token)
+
+    result = GarminPersonalClient("test-secret", transport=httpx.MockTransport(respond)).obtain_token()
+    assert result.access_token == token
+    assert result.expires_at.tzinfo == timezone.utc
+    assert token not in repr(result)
+
+
+def test_activity_pagination_includes_children_and_only_stops_after_short_page() -> None:
+    requests: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json=[{"activityId": n} for n in range(PAGE_SIZE)])
+
+    client = GarminPersonalClient("test", transport=httpx.MockTransport(respond))
+    page = client.fetch_page(PERSONAL_ENDPOINT_BY_KEY["activities"], None, None, "99", "bearer")
+    assert page.next_cursor == str(99 + PAGE_SIZE)
+    assert requests[0].url.params["excludeChildren"] == "false"
+    assert requests[0].url.params["start"] == "99"
+    assert "startDate" not in requests[0].url.params
+
+
+def test_date_query_and_envelope_preserve_unmatched_fields() -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        assert request.url.params["startDate"] == "2025-01-01"
+        assert request.url.params["endDate"] == "2025-01-30"
+        return httpx.Response(200, json={"data": [{"calendarDate": "2025-01-01"}], "newField": 42})
+
+    client = GarminPersonalClient("test", transport=httpx.MockTransport(respond))
+    page = client.fetch_page(
+        PERSONAL_ENDPOINT_BY_KEY["daily_summaries"], date(2025, 1, 1), date(2025, 1, 30), None, "bearer"
+    )
+    assert page.records == [{"data": [{"calendarDate": "2025-01-01"}], "newField": 42}]
+    with pytest.raises(ValueError, match="range exceeds"):
+        client.fetch_page(
+            PERSONAL_ENDPOINT_BY_KEY["daily_summaries"], date(2025, 1, 1), date(2026, 1, 1), None, "bearer"
+        )
+
+
+def test_provider_error_keeps_status_retry_after_but_excludes_body_and_credentials() -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(429, headers={"Retry-After": "120"}, text="secret provider body")
+
+    client = GarminPersonalClient("private-key", transport=httpx.MockTransport(respond))
+    with pytest.raises(GarminPersonalError) as error:
+        client.fetch_page(PERSONAL_ENDPOINT_BY_KEY["profile"], None, None, None, "private-token")
+    assert error.value.status_code == 429
+    assert error.value.retry_after == "120"
+    assert "secret" not in str(error.value)
+    assert "private" not in str(error.value)
+
+
+def test_activity_detail_preserves_metric_values_and_utc_without_double_counting_parent() -> None:
+    payload = {
+        "activityId": 123,
+        "activityName": "Morning run",
+        "activityTypeDTO": {"typeKey": "running"},
+        "summaryDTO": {
+            "startTimeGMT": "2025-01-02T08:00:00",
+            "distance": 12345.67,
+            "duration": 3600,
+            "averageHR": 145,
+            "averagePower": 220,
+        },
+    }
+    projection = build_personal_projection(uuid4(), "activity", [payload])
+    assert projection.records[0].external_id == "123"
+    assert projection.records[0].start_datetime == datetime(2025, 1, 2, 8, tzinfo=timezone.utc)
+    assert float(projection.workout_details[0].distance) == 12345.67
+    assert projection.workout_details[0].average_watts == 220
+    payload["isMultiSportParent"] = True
+    assert not build_personal_projection(uuid4(), "activity", [payload]).records
+
+
+def test_weight_kg_and_negative_missing_sensor_values() -> None:
+    projection = build_personal_projection(
+        uuid4(), "weight_all", [{"weight": 72.5, "bodyFat": 0, "timestampGMT": "2025-01-02T08:00:00Z"}]
+    )
+    by_type = {sample.series_type: sample.value for sample in projection.samples}
+    assert float(by_type[SeriesType.weight]) == 72.5
+    assert by_type[SeriesType.body_fat_percentage] == 0
+    heart = build_personal_projection(
+        uuid4(), "heart_rate", [{"heartRateValues": [[1735804800000, -1], [1735804860000, 70]]}]
+    )
+    assert len(heart.samples) == 1
+    assert heart.samples[0].value == 70
+
+
+def test_v2_nested_daily_fields_and_reading_descriptor_order() -> None:
+    projection = build_personal_projection(
+        uuid4(),
+        "daily_summaries",
+        [
+            {
+                "data": [
+                    {
+                        "calendarDate": "2025-01-02",
+                        "movement": {"steps": {"value": 10000, "distanceInMeters": 8000}},
+                        "heartRate": {"restingValue": 44},
+                        "calories": {"burnedActive": 500},
+                        "bodyBattery": {"maxValue": 95},
+                    }
+                ]
+            }
+        ],
+    )
+    assert {s.series_type: s.value for s in projection.samples}[SeriesType.resting_heart_rate] == 44
+    assert all(s.recorded_at.tzinfo == timezone.utc for s in projection.samples)
+    assert projection.scores[0].value == 95
+    heart = build_personal_projection(
+        uuid4(),
+        "heart_rate",
+        [
+            {
+                "heartRateValueDescriptors": [{"index": 1, "key": "timestamp"}, {"index": 0, "key": "heartrate"}],
+                "heartRateValues": [[70, 1735804860000]],
+            }
+        ],
+    )
+    assert heart.samples[0].value == 70
+    assert heart.samples[0].recorded_at.year == 2025
+
+
+def test_sleep_utc_milliseconds_and_naps() -> None:
+    projection = build_personal_projection(
+        uuid4(),
+        "sleep",
+        [
+            {
+                "id": 123,
+                "calendarDate": "2025-01-02",
+                "sleepStartTimestampGMT": 1735776000000,
+                "sleepEndTimestampGMT": 1735804800000,
+                "sleepTimeSeconds": 27000,
+                "deepSleepSeconds": 3600,
+                "sleepScores": {"overall": {"value": 91}},
+                "dailyNapDTOS": [
+                    {
+                        "napStartTimestampGMT": "2025-01-02T13:00:00Z",
+                        "napEndTimestampGMT": "2025-01-02T13:30:00Z",
+                        "napTimeSec": 1800,
+                    }
+                ],
+            }
+        ],
+    )
+    assert len(projection.records) == 2
+    assert projection.sleep_details[0].sleep_total_duration_minutes == 450
+    assert projection.sleep_details[1].is_nap
+    assert projection.scores[0].value == 91
+
+
+def test_zip_extraction_filters_non_fit_and_rejects_traversal() -> None:
+    stream = io.BytesIO()
+    with ZipFile(stream, "w") as archive:
+        archive.writestr("activity.fit", b"fit bytes")
+        archive.writestr("notes.txt", b"ignored")
+    assert extract_personal_fit_files(stream.getvalue()) == [b"fit bytes"]
+    stream = io.BytesIO()
+    with ZipFile(stream, "w") as archive:
+        archive.writestr("../activity.fit", b"unsafe")
+    with pytest.raises(ValueError, match="unsafe"):
+        extract_personal_fit_files(stream.getvalue())
+
+
+def test_nutrition_meal_totals_and_signed_food_events_preserve_metric_nutrients() -> None:
+    projection = build_personal_projection(
+        uuid4(),
+        "nutrition",
+        [
+            {
+                "mealDate": "2025-01-02",
+                "mealDetails": [
+                    {
+                        "meal": {"mealId": 2, "mealName": "Breakfast", "defaultMealName": "BREAKFAST"},
+                        "mealNutritionContent": {"calories": 450, "carbs": 55, "protein": 25, "fat": 12},
+                        "loggedFoods": [
+                            {"servingQty": 2, "nutritionContent": {"calories": 200, "sodium": 100, "vitaminD": 2}},
+                            {"servingQty": -1, "nutritionContent": {"calories": 200, "sodium": 100, "vitaminD": 2}},
+                        ],
+                    }
+                ],
+            }
+        ],
+    )
+    assert len(projection.meals) == 1
+    record, detail = projection.meals[0]
+    assert record.external_id == "nutrition:2025-01-02:2"
+    assert detail.nutrients[SeriesType.dietary_energy_consumed] == 450
+    assert detail.nutrients[SeriesType.dietary_sodium] == 100  # mg stays mg
+    assert detail.nutrients[SeriesType.dietary_vitamin_d] == 2  # mcg stays mcg
+    assert not projection.samples  # No duplicate dietary time series beside the meal.
+
+
+def test_hydration_fitness_age_and_reproductive_records_are_distinct() -> None:
+    owner = uuid4()
+    hydration = build_personal_projection(owner, "hydration", [{"calendarDate": "2025-01-02", "valueInML": 2250}])
+    assert hydration.samples[0].series_type == SeriesType.hydration
+    assert hydration.samples[0].value == 2250
+    age = build_personal_projection(owner, "fitness_age", [{"fitnessAge": 28.5, "lastUpdated": "2025-01-02T12:00:00Z"}])
+    assert age.samples[0].series_type == SeriesType.garmin_fitness_age
+    assert float(age.samples[0].value) == 28.5
+    cycle = build_personal_projection(
+        owner,
+        "menstrual_cycle_day",
+        [
+            {
+                "daySummary": {
+                    "startDate": {"date": "2025-01-01T00:00:00Z"},
+                    "predictedCycleLength": 28,
+                    "currentPhase": 2,
+                    "dayInCycle": 5,
+                    "cycleType": "REGULAR",
+                    "pregnancyCycle": False,
+                }
+            }
+        ],
+    )
+    assert cycle.records[0].category == "menstrual_cycle"
+    assert cycle.cycle_details[0].day_in_cycle == 5
+    assert cycle.cycle_details[0].current_phase == 2
+    assert cycle.cycle_details[0].pregnancy_snapshot is None
+
+
+def test_activity_records_and_configured_zones_do_not_invent_historical_zone_bounds() -> None:
+    projection = build_personal_projection(
+        uuid4(),
+        "activities",
+        [
+            {
+                "activityId": 123,
+                "activityType": {"typeKey": "running"},
+                "startTimeGMT": "2025-01-02T08:00:00",
+                "duration": 3600,
+                "vO2MaxValue": 55,
+                "hrTimeInZone_1": 600,
+                "hrTimeInZone_2": 1200,
+                "powerTimeInZone_1": 300,
+            }
+        ],
+    )
+    assert projection.samples[0].series_type == SeriesType.vo2_max
+    assert projection.workout_details[0].hr_zones.zones[0].seconds == 600
+    assert projection.workout_details[0].hr_zones.zones[0].max_bpm is None
+    assert projection.workout_details[0].power_zones.zones[0].seconds == 300
+    configured = build_personal_projection(uuid4(), "heart_rate_zones", [{"zone1Floor": 100, "maxHeartRateUsed": 190}])
+    assert not configured.records
+    assert not configured.samples
+
+
+def test_activity_download_accepts_provider_binary_content_type() -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        assert request.headers["Accept"] == "*/*"
+        assert request.url.path == "/download-service/files/activity/123"
+        return httpx.Response(200, content=b"archive", headers={"Content-Type": "application/octet-stream"})
+
+    client = GarminPersonalClient("test", transport=httpx.MockTransport(respond))
+    assert client.download_activity("123", "bearer") == b"archive"
+
+
+def test_spo2_uses_hourly_averages_when_individual_readings_are_null() -> None:
+    result = build_personal_projection(
+        uuid4(),
+        "spo2",
+        [
+            {
+                "spO2SingleValues": None,
+                "spO2HourlyAveragesDescriptorList": [
+                    {"spo2ValueDescIndex": 0, "spo2ValueDescKey": "timestamp"},
+                    {"spo2ValueDescIndex": 1, "spo2ValueDescKey": "spo2Level"},
+                ],
+                "spO2HourlyAverages": [[1735804860000, 97], [1735808460000, -1]],
+            }
+        ],
+    )
+    assert len(result.samples) == 1
+    assert result.samples[0].series_type == SeriesType.oxygen_saturation
+    assert result.samples[0].value == 97

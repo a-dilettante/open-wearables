@@ -129,6 +129,10 @@ def parse_fit_file(
                     result.segments.append(seg)
                 _seg_counters[frame.name] = idx + 1
 
+    # One session repeats the whole activity. Multiple sessions identify the
+    # recorded sport legs and transitions of a multisport file.
+    if _seg_counters["session"] < 2:
+        result.segments = [segment for segment in result.segments if segment["kind"] != "session"]
     result.developer_fields_found = sorted(dev_fields_seen)
     logger.debug(
         "FIT parsed: %d samples, %d segments, dev_fields=%s",
@@ -184,11 +188,22 @@ _LENGTH_ENUMS: tuple[tuple[str, str], ...] = (
     ("length_type", "length_type"),
 )
 
+_SET_NUMERIC: tuple[tuple[str, str, float], ...] = (
+    ("repetitions", "repetitions", 1.0),
+    # fitdecode applies the FIT scale=16, so this is already kilograms.
+    ("weight", "weight_kg", 1.0),
+    ("wkt_step_index", "workout_step_index", 1.0),
+)
+_SET_ENUMS: tuple[tuple[str, str], ...] = (("set_type", "set_type"),)
+_SESSION_ENUMS: tuple[tuple[str, str], ...] = (("sport", "sport"), ("sub_sport", "sub_sport"))
+
 # Dispatch map: frame.name → (numeric_fields, enum_fields)
 _SEGMENT_KINDS: dict[str, tuple] = {
     "lap": (_LAP_NUMERIC, ()),
     "split": (_SPLIT_NUMERIC, _SPLIT_ENUMS),
     "length": (_LENGTH_NUMERIC, _LENGTH_ENUMS),
+    "set": (_SET_NUMERIC, _SET_ENUMS),
+    "session": (_LAP_NUMERIC, _SESSION_ENUMS),
 }
 
 
@@ -226,7 +241,7 @@ def _extract_segment(
         "kind": kind,
         "index": index,
         "start_time": _iso(_field_val(frame, "start_time")),
-        "elapsed_seconds": _r2(_field_val(frame, "total_elapsed_time")),
+        "elapsed_seconds": _r2(_field_val(frame, "duration" if kind == "set" else "total_elapsed_time")),
     }
     for fit_name, out_name, scale in numeric:
         v = _field_val(frame, fit_name)
@@ -236,6 +251,11 @@ def _extract_segment(
         v = _field_val(frame, fit_name)
         if v is not None:
             seg[out_name] = str(v)
+    if kind == "set":
+        for fit_name, out_name in (("category", "exercise_categories"), ("category_subtype", "exercise_subtypes")):
+            value = _field_val(frame, fit_name)
+            if value is not None:
+                seg[out_name] = [str(entry) for entry in value] if isinstance(value, (tuple, list)) else [str(value)]
     return {k: v for k, v in seg.items() if v is not None}
 
 

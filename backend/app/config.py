@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import os
 import warnings
-from datetime import timedelta
+from datetime import date, timedelta
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import quote
+from uuid import UUID
 
 from pydantic import AnyHttpUrl, Field, SecretStr, ValidationInfo, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -194,6 +195,11 @@ class Settings(BaseSettings):
     # Derived from secret_key if not set — configure the same value in Suunto developer portal.
 
     # GARMIN OAUTH SETTINGS
+    garmin_personal_api_key: SecretStr | None = None
+    garmin_personal_owner_id: UUID | None = None
+    garmin_personal_history_start: date = date(2025, 1, 1)
+    garmin_personal_sync_enabled: bool = False
+
     garmin_client_id: str | None = None
     garmin_client_secret: SecretStr | None = None
     garmin_redirect_uri: str | None = None  # Deprecated: use API_BASE_URL

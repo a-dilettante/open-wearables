@@ -14,6 +14,7 @@ from app.config import settings
 from app.database import DbSession
 from app.integrations.redis_client import get_redis_client
 from app.repositories import UserConnectionRepository
+from app.services.providers.garmin.personal_auth import personal_access_token
 from app.services.providers.templates.base_oauth import BaseOAuthTemplate
 from app.utils.structured_logging import log_structured
 
@@ -108,6 +109,9 @@ def get_valid_token(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail=f"User not connected to {provider_name}",
         )
+
+    if provider_name == "garmin" and connection.auth_mode == "personal_api":
+        return personal_access_token(db, user_id)
 
     # SDK-based providers don't have access tokens
     if not connection.access_token:

@@ -171,6 +171,8 @@ def sync_vendor_data(
     with SessionLocal() as db:
         try:
             connections = user_connection_repo.get_all_active_by_user(db, user_uuid)
+            # Personal Garmin has its own durable polling/history task, never business backfill.
+            connections = [c for c in connections if c.auth_mode != "personal_api"]
 
             if providers:
                 connections = [c for c in connections if c.provider in providers]

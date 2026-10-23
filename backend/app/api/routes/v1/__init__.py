@@ -11,6 +11,7 @@ from .data_sources import router as data_sources_router
 from .deprecated_webhooks import router as deprecated_webhooks_router
 from .developers import router as developers_router
 from .events import router as events_router
+from .garmin_personal import router as garmin_personal_router
 from .health_scores import router as health_scores_router
 from .import_xml import router as import_xml_router
 from .invitations import router as invitations_router
@@ -42,6 +43,7 @@ from .workout_detail_uploads import router as workout_detail_uploads_router
 v1_router = APIRouter()
 
 # --- External: 3rd party integration endpoints ---
+v1_router.include_router(garmin_personal_router, tags=["System: Garmin Personal"])
 v1_router.include_router(meta_router, tags=["External: Meta"])
 v1_router.include_router(users_router, tags=["External: Users"])
 v1_router.include_router(personal_record_router, tags=["External: Users"])

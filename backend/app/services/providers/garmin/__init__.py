@@ -1,3 +1,1 @@
-from app.services.providers.garmin.strategy import GarminStrategy
-
-__all__ = ["GarminStrategy"]
+"""Garmin business and Personal providers; strategies are imported from their modules."""

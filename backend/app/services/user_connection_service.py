@@ -2,9 +2,14 @@ from datetime import datetime
 from logging import Logger, getLogger
 from uuid import UUID
 
+from fastapi import HTTPException
+from redis.exceptions import LockError
+
 from app.database import DbSession
+from app.integrations.redis_client import get_redis_client
 from app.models import UserConnection
 from app.repositories.data_source_repository import DataSourceRepository
+from app.repositories.garmin_personal_repository import personal_repository
 from app.repositories.user_connection_repository import UserConnectionRepository
 from app.schemas.enums import ProviderName, SdkConnectionOutcome
 from app.schemas.model_crud.user_management import UserConnectionCreate, UserConnectionUpdate
@@ -108,6 +113,27 @@ class UserConnectionService(
         oauth: BaseOAuthTemplate | None = None,
         reason: str = "user_disconnected",
     ) -> None:
+        connection = self.crud.get_by_user_and_provider(db_session, user_id, provider)
+        if connection and connection.auth_mode == "personal_api":
+            redis = get_redis_client()
+            try:
+                with (
+                    redis.lock(f"garmin_personal_sync:{user_id}", timeout=900, blocking_timeout=10),
+                    redis.lock(f"token_refresh_lock:garmin:{user_id}", timeout=90, blocking_timeout=10),
+                ):
+                    return self._disconnect_locked(db_session, user_id, provider, oauth, reason)
+            except LockError:
+                raise HTTPException(409, "Garmin sync is busy; retry disconnecting shortly") from None
+        return self._disconnect_locked(db_session, user_id, provider, oauth, reason)
+
+    def _disconnect_locked(
+        self,
+        db_session: DbSession,
+        user_id: UUID,
+        provider: str,
+        oauth: BaseOAuthTemplate | None = None,
+        reason: str = "user_disconnected",
+    ) -> None:
         """Disconnect a user from a provider. Raises 404 if connection not found.
 
         If oauth is provided, calls the provider's deregistration API before clearing tokens.
@@ -121,6 +147,11 @@ class UserConnectionService(
         updated = self.crud.disconnect(db_session, user_id, provider)
         if updated:
             connection = self.crud.get_by_user_and_provider(db_session, user_id, provider)
+            if connection and connection.auth_mode == "personal_api":
+                personal_repository.stop(db_session, user_id)
+                get_redis_client().delete(
+                    f"garmin_personal_queued:{user_id}:live", f"garmin_personal_queued:{user_id}:historical"
+                )
             log_structured(
                 self.logger,
                 "info",
@@ -158,6 +189,8 @@ class UserConnectionService(
         data_source rows deleted. Safe to call on an already-revoked connection.
         """
         self.disconnect(db_session, user_id, provider, oauth=oauth)
+        if provider == "garmin":
+            personal_repository.purge(db_session, user_id)
         deleted = self.data_source_crud.delete_user_provider_data(db_session, user_id, ProviderName(provider))
         self.logger.info("Purged %s data sources for user %s from provider %s", deleted, user_id, provider)
         return deleted
@@ -184,7 +217,7 @@ class UserConnectionService(
         by the time the user disconnects.
         """
         connection = self.crud.get_by_user_and_provider(db_session, user_id, provider)
-        if not connection or not connection.access_token:
+        if not connection or not connection.access_token or connection.auth_mode == "personal_api":
             return
 
         try:

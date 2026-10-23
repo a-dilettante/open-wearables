@@ -29,6 +29,7 @@ from .garmin.backfill_timeout import (
 from .garmin.backfill_trigger import (
     trigger_backfill_for_type as trigger_garmin_backfill_for_type,
 )
+from .garmin_personal_task import poll_garmin_personal, sync_garmin_personal
 from .periodic_sync_task import sync_all_users
 from .process_aws_upload_task import complete_and_process_aws_upload, process_aws_upload
 from .process_sdk_upload_task import process_sdk_upload
@@ -72,6 +73,8 @@ __all__ = [
     "process_aws_upload",
     "process_xml_upload",
     "sync_vendor_data",
+    "poll_garmin_personal",
+    "sync_garmin_personal",
     "sync_all_users",
     "refresh_dashboard_total_data_points",
     "generate_seed_data",

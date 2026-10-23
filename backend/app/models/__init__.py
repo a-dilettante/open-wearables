@@ -10,6 +10,7 @@ from .developer import Developer
 from .device_type_priority import DeviceTypePriority
 from .event_record import EventRecord
 from .event_record_detail import DetailType, EventRecordDetail
+from .garmin_personal import GarminPersonalCheckpoint, GarminPersonalOutcome, GarminPersonalRecord
 from .health_score import HealthScore
 from .invitation import Invitation
 from .meal_details import MealDetails
@@ -20,9 +21,9 @@ from .provider_setting import ProviderSetting
 from .refresh_token import RefreshToken
 from .series_type_definition import SeriesTypeDefinition
 from .sleep_details import SleepDetails
+from .strava_activity_refresh import StravaActivityRefresh
 from .sync_run import SyncRun
 from .sync_run_data_type import SyncRunDataType
-from .strava_activity_refresh import StravaActivityRefresh
 from .telemetry_state import TelemetryState
 from .user import User
 from .user_connection import UserConnection
@@ -86,6 +87,9 @@ __all__ = [
     "SyncRunDataType",
     "StravaActivityRefresh",
     "HealthScore",
+    "GarminPersonalCheckpoint",
+    "GarminPersonalRecord",
+    "GarminPersonalOutcome",
     "DetailType",
     "DETAIL_MODELS",
     "TelemetryState",
