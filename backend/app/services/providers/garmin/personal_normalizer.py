@@ -36,6 +36,8 @@ from app.services.fit_parser import FitParseResult, parse_fit_file
 from app.services.health_score_service import health_score_service
 from app.utils.dates import offset_to_iso
 
+NORMALIZER_VERSION = "3"
+
 MAX_EXTRACTED_BYTES = 128 * 1024 * 1024
 MAX_ARCHIVE_MEMBERS = 64
 
@@ -765,7 +767,14 @@ def _save_personal_fit_leg(
     return counts
 
 
-def normalize_personal_fit(db: DbSession, user_id: UUID, activity_id: str, content: bytes) -> WriteCounts:
+def normalize_personal_fit(
+    db: DbSession,
+    user_id: UUID,
+    activity_id: str,
+    content: bytes,
+    *,
+    projected_activity_ids: list[str] | None = None,
+) -> WriteCounts:
     counts = WriteCounts(0, 0)
     repository = EventRecordRepository(EventRecord)
     record = repository.get_by_external_id(db, user_id, activity_id, provider="garmin")
@@ -774,6 +783,8 @@ def normalize_personal_fit(db: DbSession, user_id: UUID, activity_id: str, conte
         parsed = parse_fit_file(fit, user_id, source="garmin")
         if record is not None:
             counts += _save_personal_fit_leg(db, record, activity_id, parsed.samples, parsed.segments, parsed)
+            if projected_activity_ids is not None and activity_id not in projected_activity_ids:
+                projected_activity_ids.append(activity_id)
             continue
         # Parent totals remain archival-only. Publish bounded evidence solely
         # onto existing explicitly linked child records, avoiding double load.
@@ -781,4 +792,6 @@ def normalize_personal_fit(db: DbSession, user_id: UUID, activity_id: str, conte
             child = repository.get_by_external_id(db, user_id, leg.activity_id, provider="garmin")
             if child is not None:
                 counts += _save_personal_fit_leg(db, child, leg.activity_id, leg.samples, leg.segments)
+                if projected_activity_ids is not None and leg.activity_id not in projected_activity_ids:
+                    projected_activity_ids.append(leg.activity_id)
     return counts

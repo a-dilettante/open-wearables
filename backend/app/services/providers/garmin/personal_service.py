@@ -1,6 +1,7 @@
 """Bounded, resumable owner-only Garmin Personal ingestion."""
 
 from datetime import date, datetime, timedelta, timezone
+from time import monotonic
 from uuid import UUID, uuid4
 
 from celery import current_app as celery_app
@@ -20,6 +21,8 @@ from app.schemas.providers.garmin.personal import (
     PersonalEndpointCoverage,
     PersonalRecordRead,
     PersonalRecordsRead,
+    PersonalReplayFailure,
+    PersonalReplayResult,
     PersonalStatus,
     PersonalSyncQueued,
 )
@@ -30,7 +33,11 @@ from app.services.providers.garmin.personal_client import (
     PERSONAL_ENDPOINTS,
     GarminPersonalError,
 )
-from app.services.providers.garmin.personal_normalizer import normalize_personal_fit, normalize_personal_page
+from app.services.providers.garmin.personal_normalizer import (
+    NORMALIZER_VERSION,
+    normalize_personal_fit,
+    normalize_personal_page,
+)
 
 
 class GarminPersonalService:
@@ -148,6 +155,9 @@ class GarminPersonalService:
 
     @staticmethod
     def _record(row: GarminPersonalRecord) -> PersonalRecordRead:
+        receipt = personal_repository.projection_receipt(row) if row.endpoint == "activity_files" else None
+        if receipt and receipt.normalizer_version != NORMALIZER_VERSION:
+            receipt = None
         return PersonalRecordRead(
             id=row.id,
             endpoint=row.endpoint,
@@ -156,6 +166,11 @@ class GarminPersonalService:
             fetched_at=row.fetched_at,
             has_binary=row.binary_payload is not None,
             payload=row.payload.get("data"),
+            source_revision=f"garmin-personal:{receipt.normalizer_version}:{receipt.normalized_hash}"
+            if receipt
+            else None,
+            source_revision_at=receipt.normalized_at if receipt else None,
+            source_activity_ids=receipt.source_activity_ids if receipt else [],
         )
 
     def records(
@@ -291,6 +306,69 @@ class GarminPersonalService:
         if connection.authorization_version != authorization_version:
             raise HTTPException(409, "Garmin authorization changed during sync")
 
+    def _project_rows(self, db: Session, user_id: UUID, endpoint: str, rows: list[GarminPersonalRecord]) -> int:
+        pending = [row for row in rows if personal_repository.needs_projection(row, NORMALIZER_VERSION)]
+        if not pending:
+            return 0
+        if endpoint == "activity_files":
+            for row in pending:
+                if row.activity_id is None or row.binary_payload is None:
+                    raise ValueError("Archived Garmin original lacks its activity identity or bytes")
+                targets: list[str] = []
+                normalize_personal_fit(
+                    db,
+                    user_id,
+                    str(row.activity_id),
+                    row.binary_payload,
+                    projected_activity_ids=targets,
+                )
+                personal_repository.mark_projected(db, [row], NORMALIZER_VERSION, source_activity_ids=targets)
+        else:
+            normalize_personal_page(
+                db,
+                user_id,
+                endpoint,
+                [row.payload.get("data") for row in pending],
+            )
+            personal_repository.mark_projected(db, pending, NORMALIZER_VERSION)
+        return len(pending)
+
+    def replay_saved_files(
+        self,
+        db: Session,
+        user_id: UUID,
+        limit: int = 100,
+        after_id: UUID | None = None,
+    ) -> PersonalReplayResult:
+        """Operator-only bounded replay of private originals, without a Garmin fetch."""
+        self._connected(db, user_id)
+        if not 1 <= limit <= 100:
+            raise HTTPException(422, "Replay limit must be between 1 and 100")
+        redis = get_redis_client()
+        try:
+            with redis.lock(f"garmin_personal_sync:{user_id}", timeout=900, blocking_timeout=10):
+                self._connected(db, user_id)
+                rows = personal_repository.saved_files(db, user_id, limit + 1, after_id)
+                result = PersonalReplayResult(next_cursor=after_id)
+                deadline = monotonic() + 45
+                for row in rows[:limit]:
+                    if monotonic() >= deadline:
+                        break
+                    try:
+                        projected = self._project_rows(db, user_id, "activity_files", [row])
+                        result.processed += projected
+                        result.skipped += int(projected == 0)
+                    except Exception as error:
+                        db.rollback()
+                        result.failed += 1
+                        result.failures.append(PersonalReplayFailure(record_id=row.id, error_code=type(error).__name__))
+                    result.next_cursor = row.id
+                handled = result.processed + result.skipped + result.failed
+                result.has_more = len(rows) > handled
+                return result
+        except LockError:
+            raise HTTPException(409, "Garmin sync is busy; retry replay shortly") from None
+
     def _step(self, db: Session, user_id: UUID, row: GarminPersonalCheckpoint) -> None:
         endpoint = PERSONAL_ENDPOINT_BY_KEY[row.endpoint]
         start, end, cursor = row.next_date, row.end_date, row.cursor
@@ -332,7 +410,7 @@ class GarminPersonalService:
             if endpoint.key == "activity_files":
                 binary = client.download_activity(cursor, token)
                 self._fence(db, user_id, authorization_version)
-                personal_repository.archive(
+                archived = personal_repository.archive(
                     db,
                     user_id,
                     endpoint.key,
@@ -341,14 +419,16 @@ class GarminPersonalService:
                     start or row.end_date,
                     binary,
                 )
-                normalize_personal_fit(db, user_id, cursor, binary)
+                self._project_rows(db, user_id, endpoint.key, archived)
                 next_cursor = None
                 record_count = 1
             else:
                 page = client.fetch_page(endpoint, start, end, cursor, token)
                 self._fence(db, user_id, authorization_version)
-                personal_repository.archive(db, user_id, endpoint.key, request_key, page.records, start or row.end_date)
-                normalize_personal_page(db, user_id, endpoint.key, page.records)
+                archived = personal_repository.archive(
+                    db, user_id, endpoint.key, request_key, page.records, start or row.end_date
+                )
+                self._project_rows(db, user_id, endpoint.key, archived)
                 next_cursor = page.next_cursor
                 record_count = len(page.records)
         except GarminPersonalError as error:

@@ -1,9 +1,12 @@
 """Archive resource identity must survive pagination and overlapping sync windows."""
 
-from datetime import date
+from datetime import date, datetime, timezone
+from hashlib import sha256
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 from uuid import uuid4
+
+import pytest
 
 from app.repositories.garmin_personal_repository import GarminPersonalRepository
 from app.schemas.auth import ConnectionStatus
@@ -102,3 +105,48 @@ def test_explicit_nested_activity_date_takes_precedence_over_parent_fallback() -
     result = repo.activity_observed_date(db, uuid4(), 123, payload, date(2026, 10, 23))
     assert result == date(2025, 4, 5)
     db.query.assert_not_called()
+
+
+def projection_metadata(raw_hash: str, version: str = "3") -> dict[str, str | list[str]]:
+    return {
+        "normalized_hash": raw_hash,
+        "normalizer_version": version,
+        "normalized_at": datetime.now(timezone.utc).isoformat(),
+        "source_activity_ids": ["42"],
+    }
+
+
+def test_matching_hash_and_version_required_for_projection_skip() -> None:
+    repo = GarminPersonalRepository()
+    row = SimpleNamespace(content_hash="a" * 64, payload={"data": {}})
+    assert repo.needs_projection(row, "3")
+    row.payload["projection"] = projection_metadata(row.content_hash, "2")
+    assert repo.needs_projection(row, "3")
+    row.payload["projection"] = projection_metadata("b" * 64)
+    assert repo.needs_projection(row, "3")
+    row.payload["projection"] = projection_metadata(row.content_hash)
+    assert not repo.needs_projection(row, "3")
+
+
+def test_unchanged_original_retains_receipt_but_changed_bytes_clear_it() -> None:
+    repo = GarminPersonalRepository()
+    raw_hash = sha256(b"first-original").hexdigest()
+    payload = {"activityId": 42, "calendarDate": "2025-01-01"}
+    row = SimpleNamespace(content_hash=raw_hash, payload={"data": payload, "projection": projection_metadata(raw_hash)})
+    db = MagicMock()
+    db.query.return_value.filter_by.return_value.one_or_none.return_value = row
+    repo.archive(db, uuid4(), "activity_files", "42", [payload], date(2025, 1, 1), b"first-original")
+    assert not repo.needs_projection(row, "3")
+    repo.archive(db, uuid4(), "activity_files", "42", [payload], date(2025, 1, 1), b"changed-original")
+    assert "projection" not in row.payload
+    assert repo.needs_projection(row, "3")
+
+
+def test_failed_canonical_commit_cannot_create_projection_receipt() -> None:
+    repo = GarminPersonalRepository()
+    row = SimpleNamespace(content_hash="a" * 64, payload={"data": {}})
+    db = MagicMock()
+    db.commit.side_effect = RuntimeError("canonical commit failed")
+    with pytest.raises(RuntimeError):
+        repo.mark_projected(db, [row], "3")
+    assert "projection" not in row.payload

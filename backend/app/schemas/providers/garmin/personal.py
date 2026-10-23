@@ -4,7 +4,7 @@ from datetime import date, datetime
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, Field, JsonValue
+from pydantic import AwareDatetime, BaseModel, Field, JsonValue
 
 
 class PersonalStatus(BaseModel):
@@ -39,6 +39,27 @@ class PersonalCoverage(BaseModel):
     active: bool
 
 
+class PersonalProjectionReceipt(BaseModel):
+    normalized_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
+    normalizer_version: str
+    normalized_at: AwareDatetime
+    source_activity_ids: list[str] = Field(default_factory=list)
+
+
+class PersonalReplayFailure(BaseModel):
+    record_id: UUID
+    error_code: str
+
+
+class PersonalReplayResult(BaseModel):
+    processed: int = 0
+    skipped: int = 0
+    failed: int = 0
+    next_cursor: UUID | None = None
+    has_more: bool = False
+    failures: list[PersonalReplayFailure] = Field(default_factory=list)
+
+
 class PersonalRecordRead(BaseModel):
     id: UUID
     endpoint: str
@@ -47,6 +68,9 @@ class PersonalRecordRead(BaseModel):
     fetched_at: datetime
     has_binary: bool
     payload: JsonValue
+    source_revision: str | None = None
+    source_revision_at: datetime | None = None
+    source_activity_ids: list[str] = Field(default_factory=list)
 
 
 class PersonalRecordsRead(BaseModel):

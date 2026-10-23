@@ -60,6 +60,27 @@ Dated history starts at `GARMIN_PERSONAL_HISTORY_START` (default 1 January 2025)
 
 Every returned JSON resource is retained privately with stable upstream identity. Original activity ZIP bytes are retained privately in the database before FIT projection. Supported measurements, sleep, activities and health scores also populate existing normalized OW APIs. FIT projection includes streams, running dynamics, segments and HR/power zones. Fields without an exact canonical mapping remain available in the private archive; ingestion does not automatically opt those fields into coaching.
 
+### Private projection receipts and local replay
+
+Archived responses keep a private projection receipt containing the successfully normalized raw hash, normalizer version and UTC completion time. Identical responses with a current successful receipt skip canonical normalization; failed or older-version projections remain eligible for replay. A raw revision clears its old receipt. These receipts do not publish data to subscribers.
+
+For `activity_files`, authenticated record reads additionally expose `source_revision`, `source_revision_at` and `source_activity_ids`. The revision uses `garmin-personal:3:<raw-sha256>`. Target IDs include only the direct activity or child legs that were actually projected, so ambiguous multisport matches cannot claim fresh child detail.
+
+Operators can reprocess privately stored originals after a parser update without downloading Garmin files again:
+
+```python
+from uuid import UUID
+from app.database import SessionLocal
+from app.services.providers.garmin.personal_service import personal_service
+
+owner_id = UUID("00000000-0000-0000-0000-000000000001")
+with SessionLocal() as db:
+    result = personal_service.replay_saved_files(db, owner_id, limit=100, after_id=None)
+    print(result.model_dump_json())  # Counts, safe failure codes and the next cursor only.
+```
+
+Replay holds the same owner mutex as ingestion and connection changes. Continue with `after_id=result.next_cursor` while `has_more` is true; each call processes at most 100 archived files and yields between files after a bounded time budget. Current successful receipts are skipped, failed projections receive no successful receipt, and no Garmin token or download request is issued. A busy worker returns 409 so the operator can retry after the current batch.
+
 ### Dedicated sync and status
 
 The Personal connector uses dedicated Celery jobs. Each bounded batch holds the owner's sync mutex, and one queued chain per owner/lane prevents duplicate scheduling. The five-minute live schedule scans a three-day overlap and fetches activity children only for that recent window. Historical activity pagination and children are separate from this live overlap. Personal connections never use the business webhook/backfill path.

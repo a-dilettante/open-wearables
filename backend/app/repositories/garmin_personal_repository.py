@@ -6,12 +6,13 @@ from datetime import date, datetime, timezone
 from typing import TypedDict
 from uuid import UUID, uuid4
 
-from pydantic import JsonValue
+from pydantic import JsonValue, ValidationError
 from sqlalchemy import String, cast, func
 from sqlalchemy.orm import Session
 
 from app.models import GarminPersonalCheckpoint, GarminPersonalOutcome, GarminPersonalRecord, User, UserConnection
 from app.schemas.auth import ConnectionStatus
+from app.schemas.providers.garmin.personal import PersonalProjectionReceipt
 
 
 class OutcomeCounts(TypedDict):
@@ -151,7 +152,8 @@ class GarminPersonalRepository:
         records: list[JsonValue],
         observed_date: date,
         binary: bytes | None = None,
-    ) -> None:
+    ) -> list[GarminPersonalRecord]:
+        archived: list[GarminPersonalRecord] = []
         # Request/window outcomes represent empty reads. Data records identify
         # resources, never their mutable position in a paginated response.
         values = self.archive_items(endpoint, records)
@@ -189,10 +191,65 @@ class GarminPersonalRepository:
                 db.add(row)
             else:
                 row.request_key, row.item_index, row.activity_id = request_key, index, activity_id
+                previous_projection = row.payload.get("projection") if row.content_hash == digest else None
                 row.payload, row.binary_payload = {"data": payload}, binary
+                if isinstance(previous_projection, dict):
+                    row.payload = {**row.payload, "projection": previous_projection}
                 row.content_hash, row.observed_date = digest, observed
                 row.fetched_at = datetime.now(timezone.utc)
+            archived.append(row)
         db.commit()  # Archive survives a normalization failure for replay.
+        return archived
+
+    @staticmethod
+    def projection_receipt(row: GarminPersonalRecord) -> PersonalProjectionReceipt | None:
+        value = row.payload.get("projection")
+        if not isinstance(value, dict):
+            return None
+        try:
+            receipt = PersonalProjectionReceipt.model_validate(value)
+        except ValidationError:
+            return None
+        return receipt if receipt.normalized_hash == row.content_hash else None
+
+    @classmethod
+    def needs_projection(cls, row: GarminPersonalRecord, version: str) -> bool:
+        receipt = cls.projection_receipt(row)
+        return receipt is None or receipt.normalizer_version != version
+
+    def mark_projected(
+        self,
+        db: Session,
+        rows: list[GarminPersonalRecord],
+        version: str,
+        source_activity_ids: list[str] | None = None,
+    ) -> None:
+        # Canonical writers may commit internally. Commit any remaining canonical
+        # work before attaching a successful private projection receipt.
+        db.commit()
+        now = datetime.now(timezone.utc)
+        for row in rows:
+            receipt = PersonalProjectionReceipt(
+                normalized_hash=row.content_hash,
+                normalizer_version=version,
+                normalized_at=now,
+                source_activity_ids=sorted(set(source_activity_ids or [])),
+            )
+            row.payload = {**row.payload, "projection": receipt.model_dump(mode="json")}
+            db.add(row)
+        db.commit()
+
+    def saved_files(
+        self, db: Session, user_id: UUID, limit: int, after_id: UUID | None = None
+    ) -> list[GarminPersonalRecord]:
+        query = db.query(GarminPersonalRecord).filter(
+            GarminPersonalRecord.user_id == user_id,
+            GarminPersonalRecord.endpoint == "activity_files",
+            GarminPersonalRecord.binary_payload.is_not(None),
+        )
+        if after_id is not None:
+            query = query.filter(GarminPersonalRecord.id > after_id)
+        return query.order_by(GarminPersonalRecord.id).limit(limit).all()
 
     @staticmethod
     def archive_items(endpoint: str, records: list[JsonValue]) -> list[JsonValue]:

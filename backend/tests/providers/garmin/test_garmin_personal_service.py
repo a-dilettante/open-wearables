@@ -1,6 +1,7 @@
 """Personal authorization, complete-history progression and durable failure semantics."""
 
 from datetime import date, datetime, timedelta, timezone
+from hashlib import sha256
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock
@@ -13,6 +14,7 @@ from pydantic import SecretStr
 from app.config import settings
 from app.integrations.celery.tasks import garmin_personal_task as task_module
 from app.schemas.auth import ConnectionStatus
+from app.schemas.providers.garmin.personal import PersonalProjectionReceipt
 from app.services.providers.garmin import personal_auth
 from app.services.providers.garmin import personal_service as service_module
 from app.services.providers.garmin.personal_client import GarminPersonalError, PersonalPage, PersonalToken
@@ -30,7 +32,25 @@ def owner(monkeypatch: pytest.MonkeyPatch) -> UUID:
 def service(monkeypatch: pytest.MonkeyPatch) -> service_module.GarminPersonalService:
     service = service_module.GarminPersonalService()
     monkeypatch.setattr(service_module, "get_redis_client", MagicMock())
-    monkeypatch.setattr(service_module, "personal_repository", MagicMock())
+    repository = MagicMock()
+
+    def archived(*args: Any, **kwargs: Any) -> list[SimpleNamespace]:
+        del kwargs
+        return [
+            SimpleNamespace(
+                id=uuid4(),
+                endpoint=args[2],
+                payload={"data": item},
+                activity_id=int(item["activityId"]) if isinstance(item, dict) and item.get("activityId") else None,
+                content_hash=sha256(repr(item).encode()).hexdigest(),
+                binary_payload=args[6] if len(args) > 6 else None,
+            )
+            for item in args[4]
+        ]
+
+    repository.archive.side_effect = archived
+    repository.needs_projection.return_value = True
+    monkeypatch.setattr(service_module, "personal_repository", repository)
     monkeypatch.setattr(service, "_connected", MagicMock())
     monkeypatch.setattr(service, "_fence", MagicMock())
     monkeypatch.setattr(service_module, "personal_access_token", MagicMock(return_value="test-bearer"))
@@ -313,3 +333,106 @@ def test_periodic_poll_does_not_restart_terminal_failed_history(
     monkeypatch.setattr(task_module, "personal_repository", repo)
     task_module.poll_garmin_personal.run()
     assert [call.kwargs["historical"] for call in client.enqueue.call_args_list] == [False]
+
+
+def archived_file(**changes: Any) -> SimpleNamespace:
+    values = dict(
+        id=uuid4(),
+        endpoint="activity_files",
+        activity_id=123,
+        content_hash="a" * 64,
+        binary_payload=b"private-original",
+        payload={"data": {"activityId": "123"}},
+    )
+    values.update(changes)
+    return SimpleNamespace(**values)
+
+
+def test_current_projection_receipt_skips_unchanged_normalization(
+    service: service_module.GarminPersonalService,
+    owner: UUID,
+) -> None:
+    service_module.personal_repository.needs_projection.return_value = False
+    assert service._project_rows(MagicMock(), owner, "activity_files", [archived_file()]) == 0
+    service_module.normalize_personal_fit.assert_not_called()
+    service_module.personal_repository.mark_projected.assert_not_called()
+
+
+def test_projection_failure_does_not_record_success_receipt(
+    service: service_module.GarminPersonalService,
+    owner: UUID,
+) -> None:
+    service_module.normalize_personal_fit.side_effect = ValueError("unsupported private file")
+    with pytest.raises(ValueError, match="unsupported private file"):
+        service._project_rows(MagicMock(), owner, "activity_files", [archived_file()])
+    service_module.personal_repository.mark_projected.assert_not_called()
+
+
+def test_json_projection_only_receives_changed_unreceipted_resources(
+    service: service_module.GarminPersonalService,
+    owner: UUID,
+) -> None:
+    unchanged = archived_file(endpoint="hrv", payload={"data": {"calendarDate": "2025-01-01"}})
+    changed = archived_file(endpoint="hrv", payload={"data": {"calendarDate": "2025-01-02"}})
+    service_module.personal_repository.needs_projection.side_effect = [False, True]
+    db = MagicMock()
+    service._project_rows(db, owner, "hrv", [unchanged, changed])
+    assert service_module.normalize_personal_page.call_args.args[3] == [{"calendarDate": "2025-01-02"}]
+    service_module.personal_repository.mark_projected.assert_called_once_with(
+        db, [changed], service_module.NORMALIZER_VERSION
+    )
+
+
+def test_saved_file_replay_uses_private_bytes_and_only_actual_projected_child_ids(
+    service: service_module.GarminPersonalService,
+    owner: UUID,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    row = archived_file()
+    service_module.personal_repository.saved_files.return_value = [row]
+    client = MagicMock()
+    monkeypatch.setattr(service_module, "personal_client", client)
+
+    def normalize(*args: Any, **kwargs: Any) -> None:
+        assert args[3] == b"private-original"
+        kwargs["projected_activity_ids"].append("456")
+
+    service_module.normalize_personal_fit.side_effect = normalize
+    result = service.replay_saved_files(MagicMock(), owner)
+    assert result.processed == 1
+    assert not result.has_more
+    assert result.next_cursor == row.id
+    assert service_module.personal_repository.mark_projected.call_args.kwargs["source_activity_ids"] == ["456"]
+    client.assert_not_called()
+
+
+def test_saved_file_replay_is_bounded_and_resumable(
+    service: service_module.GarminPersonalService,
+    owner: UUID,
+) -> None:
+    first, second = archived_file(), archived_file()
+    service_module.personal_repository.saved_files.return_value = [first, second]
+    service_module.personal_repository.needs_projection.return_value = False
+    result = service.replay_saved_files(MagicMock(), owner, limit=1)
+    assert result.skipped == 1
+    assert result.has_more
+    assert result.next_cursor == first.id
+
+
+def test_successful_private_file_receipt_exposes_pull_revision_and_exact_targets(
+    service: service_module.GarminPersonalService,
+    owner: UUID,
+) -> None:
+    del owner
+    now = datetime.now(timezone.utc)
+    row = archived_file(request_key="123", observed_date=date(2025, 1, 1), fetched_at=now)
+    service_module.personal_repository.projection_receipt.return_value = PersonalProjectionReceipt(
+        normalized_hash=row.content_hash,
+        normalizer_version=service_module.NORMALIZER_VERSION,
+        normalized_at=now,
+        source_activity_ids=["456"],
+    )
+    result = service._record(row)
+    assert result.source_revision == f"garmin-personal:{service_module.NORMALIZER_VERSION}:{'a' * 64}"
+    assert result.source_revision_at == now
+    assert result.source_activity_ids == ["456"]

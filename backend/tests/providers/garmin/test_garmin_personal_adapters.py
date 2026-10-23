@@ -4,15 +4,18 @@ import base64
 import io
 import json
 from datetime import date, datetime, timedelta, timezone
+from unittest.mock import MagicMock
 from uuid import uuid4
 from zipfile import ZipFile
 
 import httpx
 import pytest
 
+from app.repositories.data_point_series_repository import WriteCounts
 from app.schemas.enums import SeriesType
 from app.schemas.model_crud.activities import TimeSeriesSampleCreate
 from app.services.fit_parser import FitParseResult
+from app.services.providers.garmin import personal_normalizer
 from app.services.providers.garmin.personal_client import (
     PAGE_SIZE,
     PERSONAL_ENDPOINT_BY_KEY,
@@ -398,3 +401,42 @@ def test_published_date_window_limits_reject_oversized_requests(endpoint: str, w
     with pytest.raises(ValueError, match="range exceeds"):
         client.fetch_page(spec, start, start + timedelta(days=window), None, "bearer")
     assert len(requests) == 1
+
+
+def test_fit_receipt_collects_successful_writes_and_excludes_failure_or_missing_children(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repository = MagicMock()
+    record = MagicMock()
+    repository.get_by_external_id.return_value = record
+    monkeypatch.setattr(personal_normalizer, "EventRecordRepository", MagicMock(return_value=repository))
+    monkeypatch.setattr(personal_normalizer, "extract_personal_fit_files", MagicMock(return_value=[b"fit", b"fit"]))
+    monkeypatch.setattr(personal_normalizer, "parse_fit_file", MagicMock(return_value=FitParseResult()))
+    save = MagicMock(return_value=WriteCounts(0, 0))
+    monkeypatch.setattr(personal_normalizer, "_save_personal_fit_leg", save)
+    collector = []
+    personal_normalizer.normalize_personal_fit(MagicMock(), uuid4(), "10", b"archive", projected_activity_ids=collector)
+    assert collector == ["10"]
+    save.side_effect = ValueError("projection failed")
+    collector.clear()
+    with pytest.raises(ValueError, match="projection failed"):
+        personal_normalizer.normalize_personal_fit(
+            MagicMock(), uuid4(), "10", b"archive", projected_activity_ids=collector
+        )
+    assert collector == []
+    save.side_effect = None
+    repository.get_by_external_id.side_effect = [None, record, None]
+    monkeypatch.setattr(personal_normalizer, "extract_personal_fit_files", MagicMock(return_value=[b"fit"]))
+    monkeypatch.setattr(personal_normalizer.personal_repository, "activity_children", MagicMock(return_value=[]))
+    monkeypatch.setattr(
+        personal_normalizer,
+        "personal_fit_legs",
+        MagicMock(
+            return_value=[
+                personal_normalizer.PersonalFitLeg("11", [], []),
+                personal_normalizer.PersonalFitLeg("12", [], []),
+            ]
+        ),
+    )
+    personal_normalizer.normalize_personal_fit(MagicMock(), uuid4(), "10", b"archive", projected_activity_ids=collector)
+    assert collector == ["11"]
