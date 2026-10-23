@@ -7,7 +7,7 @@ from typing import TypedDict
 from uuid import UUID, uuid4
 
 from pydantic import JsonValue
-from sqlalchemy import func
+from sqlalchemy import String, cast, func
 from sqlalchemy.orm import Session
 
 from app.models import GarminPersonalCheckpoint, GarminPersonalOutcome, GarminPersonalRecord, User, UserConnection
@@ -78,7 +78,15 @@ class GarminPersonalRepository:
         return query.order_by(GarminPersonalCheckpoint.endpoint).all()
 
     def ensure_checkpoint(
-        self, db: Session, user_id: UUID, endpoint: str, lane: str, start: date, end: date, reset: bool = False
+        self,
+        db: Session,
+        user_id: UUID,
+        endpoint: str,
+        lane: str,
+        start: date,
+        end: date,
+        reset: bool = False,
+        retry_failed: bool = False,
     ) -> GarminPersonalCheckpoint:
         row = db.get(GarminPersonalCheckpoint, (user_id, endpoint, lane))
         if row is None:
@@ -94,13 +102,40 @@ class GarminPersonalRepository:
                 updated_at=datetime.now(timezone.utc),
             )
             db.add(row)
-        elif row.status == "failed":
+        elif retry_failed and row.status == "failed":
             row.status, row.error_code = "pending", None
         elif reset and row.status in {"complete", "unavailable"}:
             row.status, row.next_date, row.end_date, row.cursor = "pending", start, end, None
             row.error_code = None
         db.commit()
         return row
+
+    def retry_failed(self, db: Session, user_id: UUID, lane: str, endpoints: list[str]) -> int:
+        rows = (
+            db.query(GarminPersonalCheckpoint)
+            .filter(
+                GarminPersonalCheckpoint.user_id == user_id,
+                GarminPersonalCheckpoint.lane == lane,
+                GarminPersonalCheckpoint.endpoint.in_(endpoints),
+                GarminPersonalCheckpoint.status == "failed",
+            )
+            .all()
+        )
+        selected = [row.endpoint for row in rows]
+        for row in rows:
+            row.status, row.error_code = "pending", None
+            row.updated_at = datetime.now(timezone.utc)
+        # Retain historical errors as superseded attempts when an explicit operator
+        # retries with the corrected request plan; new failures remain current.
+        if selected:
+            db.query(GarminPersonalOutcome).filter(
+                GarminPersonalOutcome.user_id == user_id,
+                GarminPersonalOutcome.lane == lane,
+                GarminPersonalOutcome.endpoint.in_(selected),
+                GarminPersonalOutcome.status == "failed",
+            ).update({"status": "superseded"}, synchronize_session=False)
+        db.commit()
+        return len(rows)
 
     def save_checkpoint(self, db: Session, row: GarminPersonalCheckpoint) -> None:
         row.updated_at = datetime.now(timezone.utc)
@@ -125,13 +160,17 @@ class GarminPersonalRepository:
             digest = hashlib.sha256(binary if binary is not None else encoded).hexdigest()
             resource_key = self.resource_key(endpoint, payload, observed_date)
             native_id = payload.get("activityId") if isinstance(payload, dict) else None
+            if native_id is None and endpoint in {"activity", "activity_workouts", "activity_files"}:
+                native_id = request_key if request_key.isdecimal() else None
+            if endpoint == "activity_workouts" and native_id is not None:
+                resource_key = f"activity:{native_id}:{resource_key}"
             activity_id = int(native_id) if isinstance(native_id, (int, str)) and str(native_id).isdecimal() else None
             row = (
                 db.query(GarminPersonalRecord)
                 .filter_by(user_id=user_id, endpoint=endpoint, resource_key=resource_key)
                 .one_or_none()
             )
-            observed = self.observed_date(payload, observed_date)
+            observed = self.activity_observed_date(db, user_id, activity_id, payload, observed_date)
             if row is None:
                 row = GarminPersonalRecord(
                     id=uuid4(),
@@ -259,6 +298,19 @@ class GarminPersonalRepository:
                 result[key][status] = count
         return result
 
+    def activity_children(self, db: Session, user_id: UUID, parent_id: str) -> list[JsonValue]:
+        """Owner-scoped recorded parent links; do not infer children from time alone."""
+        rows = (
+            db.query(GarminPersonalRecord.payload)
+            .filter(
+                GarminPersonalRecord.user_id == user_id,
+                GarminPersonalRecord.endpoint == "activities",
+                cast(GarminPersonalRecord.payload["data"]["parentId"].as_string(), String) == parent_id,
+            )
+            .all()
+        )
+        return [row.payload["data"] for row in rows]
+
     def next_activity_id(
         self,
         db: Session,
@@ -292,8 +344,13 @@ class GarminPersonalRepository:
         self.stop(db, user_id, error_code="credential_expired")
 
     @staticmethod
-    def observed_date(payload: JsonValue, fallback: date) -> date:
+    def source_observed_date(payload: JsonValue) -> date | None:
         if isinstance(payload, dict):
+            summary = payload.get("summaryDTO")
+            if isinstance(summary, dict):
+                explicit = GarminPersonalRepository.source_observed_date(summary)
+                if explicit is not None:
+                    return explicit
             for envelope in ("data", "hrvSummaries", "dailyWeightSummaries"):
                 children = payload.get(envelope)
                 if isinstance(children, list) and len(children) == 1 and isinstance(children[0], dict):
@@ -316,6 +373,26 @@ class GarminPersonalRepository:
                         return date.fromisoformat(value[:10])
                     except ValueError:
                         continue
+        return None
+
+    @staticmethod
+    def observed_date(payload: JsonValue, fallback: date) -> date:
+        return GarminPersonalRepository.source_observed_date(payload) or fallback
+
+    def activity_observed_date(
+        self, db: Session, user_id: UUID, activity_id: int | None, payload: JsonValue, fallback: date
+    ) -> date:
+        explicit = self.source_observed_date(payload)
+        if explicit is not None:
+            return explicit
+        if activity_id is not None:
+            parent = (
+                db.query(GarminPersonalRecord.observed_date)
+                .filter_by(user_id=user_id, endpoint="activities", activity_id=activity_id)
+                .first()
+            )
+            if parent:
+                return parent[0]
         return fallback
 
     def records(

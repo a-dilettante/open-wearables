@@ -11,6 +11,7 @@ from fastapi import HTTPException
 from pydantic import SecretStr
 
 from app.config import settings
+from app.integrations.celery.tasks import garmin_personal_task as task_module
 from app.schemas.auth import ConnectionStatus
 from app.services.providers.garmin import personal_auth
 from app.services.providers.garmin import personal_service as service_module
@@ -255,3 +256,60 @@ def test_live_activity_details_are_date_bounded_in_indexed_lookup(
         date(2026, 10, 23),
     )
     assert row.status == "complete"
+
+
+def test_selected_failed_retry_preserves_other_endpoint_failures(
+    service: service_module.GarminPersonalService,
+    owner: UUID,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    enqueue = MagicMock(return_value=SimpleNamespace(task_id="resumed"))
+    monkeypatch.setattr(service, "enqueue", enqueue)
+    db = MagicMock()
+    result = service.retry_failed(db, owner, True, ["steps", "stress"])
+    service_module.personal_repository.retry_failed.assert_called_once_with(
+        db, owner, "historical", ["steps", "stress"]
+    )
+    assert result.task_id == "resumed"
+    assert "weight_all" not in service_module.personal_repository.retry_failed.call_args.args[-1]
+
+
+def test_resume_rejects_unknown_endpoint_keys(
+    service: service_module.GarminPersonalService,
+    owner: UUID,
+) -> None:
+    with pytest.raises(HTTPException) as error:
+        service.retry_failed(MagicMock(), owner, True, ["typo_endpoint"])
+    assert error.value.status_code == 422
+
+
+def test_periodic_poll_recovers_pending_historical_chain_without_retrying_failed_endpoints(
+    owner: UUID,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "garmin_personal_sync_enabled", True)
+    client = MagicMock()
+    client.status.return_value = SimpleNamespace(connected=True)
+    monkeypatch.setattr(task_module, "personal_service", client)
+    monkeypatch.setattr(task_module, "SessionLocal", MagicMock())
+    repo = MagicMock()
+    repo.checkpoints.return_value = [SimpleNamespace(status="pending"), SimpleNamespace(status="failed")]
+    monkeypatch.setattr(task_module, "personal_repository", repo)
+    task_module.poll_garmin_personal.run()
+    assert [call.kwargs["historical"] for call in client.enqueue.call_args_list] == [False, True]
+
+
+def test_periodic_poll_does_not_restart_terminal_failed_history(
+    owner: UUID,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "garmin_personal_sync_enabled", True)
+    client = MagicMock()
+    client.status.return_value = SimpleNamespace(connected=True)
+    monkeypatch.setattr(task_module, "personal_service", client)
+    monkeypatch.setattr(task_module, "SessionLocal", MagicMock())
+    repo = MagicMock()
+    repo.checkpoints.return_value = [SimpleNamespace(status="complete"), SimpleNamespace(status="failed")]
+    monkeypatch.setattr(task_module, "personal_repository", repo)
+    task_module.poll_garmin_personal.run()
+    assert [call.kwargs["historical"] for call in client.enqueue.call_args_list] == [False]

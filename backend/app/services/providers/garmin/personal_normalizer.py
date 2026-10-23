@@ -20,6 +20,7 @@ from app.models import DataPointSeries, EventRecord, EventRecordDetail
 from app.repositories.data_point_series_repository import DataPointSeriesRepository, WriteCounts
 from app.repositories.event_record_detail_repository import EventRecordDetailRepository
 from app.repositories.event_record_repository import EventRecordRepository
+from app.repositories.garmin_personal_repository import personal_repository
 from app.schemas.enums import HealthScoreCategory, ProviderName, SeriesType, daily_total_flag
 from app.schemas.model_crud.activities import (
     EventRecordCreate,
@@ -31,7 +32,7 @@ from app.schemas.model_crud.activities import (
 )
 from app.schemas.model_crud.activities.zones import HRZone, HRZones, PowerZone, PowerZones
 from app.services.event_record_service import event_record_service
-from app.services.fit_parser import parse_fit_file
+from app.services.fit_parser import FitParseResult, parse_fit_file
 from app.services.health_score_service import health_score_service
 from app.utils.dates import offset_to_iso
 
@@ -667,22 +668,117 @@ def extract_personal_fit_files(content: bytes) -> list[bytes]:
         return fits
 
 
+@dataclass
+class PersonalFitLeg:
+    activity_id: str
+    samples: list[TimeSeriesSampleCreate]
+    segments: list[dict[str, JsonValue]]
+
+
+def _sport_family(value: JsonValue) -> str:
+    sport = str(value or "").lower()
+    if "swim" in sport:
+        return "swimming"
+    if "cycl" in sport or "bik" in sport or sport == "virtual_ride":
+        return "cycling"
+    if "run" in sport:
+        return "running"
+    return sport
+
+
+def personal_fit_legs(parsed: FitParseResult, parent_id: str, children: list[JsonValue]) -> list[PersonalFitLeg]:
+    """Attach exact recorded sport sessions to explicitly linked child activities.
+
+    A time-only match is insufficient: enforce parent identity and sport, and
+    decline ambiguous matches. Session-wide zones are not per-child evidence.
+    """
+    result: list[PersonalFitLeg] = []
+    claimed: set[str] = set()
+    for session in parsed.sessions or [item for item in parsed.segments if item.get("kind") == "session"]:
+        start = _timestamp(session.get("start_time"))
+        elapsed = _number(session.get("elapsed_seconds"))
+        if start is None or elapsed is None:
+            continue
+        end = start + timedelta(seconds=float(elapsed))
+        matches = []
+        for raw in children:
+            child = _object(raw)
+            if str(child.get("parentId")) != parent_id:
+                continue
+            child_start = _timestamp(child.get("startTimeGMT")) or _timestamp(child.get("beginTimestamp"))
+            sport = _object(child.get("activityType")).get("typeKey")
+            if (
+                child_start is not None
+                and abs((child_start - start).total_seconds()) <= 1
+                and _sport_family(sport) == _sport_family(session.get("sport"))
+            ):
+                matches.append(child)
+        if len(matches) != 1 or not matches[0].get("activityId"):
+            continue
+        child_id = str(matches[0]["activityId"])
+        if child_id in claimed:
+            continue
+        claimed.add(child_id)
+        segments = [{**session, "parent_activity_id": parent_id, "child_activity_id": child_id}]
+        for segment in parsed.segments:
+            if segment.get("kind") == "session":
+                continue
+            segment_start = _timestamp(segment.get("start_time"))
+            segment_duration = _number(segment.get("elapsed_seconds"))
+            if (
+                segment_start is not None
+                and segment_duration is not None
+                and start <= segment_start < end
+                and segment_start + timedelta(seconds=float(segment_duration)) <= end
+            ):
+                segments.append(segment.copy())
+        samples = [
+            sample.model_copy(update={"parent_external_id": child_id})
+            for sample in parsed.samples
+            if start <= sample.recorded_at < end
+        ]
+        result.append(PersonalFitLeg(child_id, samples, segments))
+    return result
+
+
+def _save_personal_fit_leg(
+    db: DbSession,
+    record: EventRecord,
+    activity_id: str,
+    samples: list[TimeSeriesSampleCreate],
+    segments: list[dict[str, JsonValue]],
+    parsed: FitParseResult | None = None,
+) -> WriteCounts:
+    counts = WriteCounts(0, 0)
+    for sample in samples:
+        sample.data_source_id = record.data_source_id
+        sample.parent_external_id = activity_id
+        sample.external_id = f"personal:fit:{sample.series_type.value}:{sample.recorded_at.isoformat()}"
+    if samples:
+        counts += DataPointSeriesRepository(DataPointSeries).bulk_create(db, samples)
+    fields: dict[str, JsonValue] = {"segments": segments}
+    if parsed and parsed.hr_zones:
+        fields["hr_zones"] = parsed.hr_zones.model_dump(mode="json")
+    if parsed and parsed.power_zones:
+        fields["power_zones"] = parsed.power_zones.model_dump(mode="json")
+    EventRecordDetailRepository(EventRecordDetail).update_workout_fields(db, record.id, fields)
+    return counts
+
+
 def normalize_personal_fit(db: DbSession, user_id: UUID, activity_id: str, content: bytes) -> WriteCounts:
     counts = WriteCounts(0, 0)
-    record = EventRecordRepository(EventRecord).get_by_external_id(db, user_id, activity_id, provider="garmin")
-    if record is None:
-        return counts  # A multisport parent is deliberately archival-only.
+    repository = EventRecordRepository(EventRecord)
+    record = repository.get_by_external_id(db, user_id, activity_id, provider="garmin")
+    children = personal_repository.activity_children(db, user_id, activity_id) if record is None else []
     for fit in extract_personal_fit_files(content):
         parsed = parse_fit_file(fit, user_id, source="garmin")
-        for sample in parsed.samples:
-            sample.parent_external_id = activity_id
-            sample.external_id = f"personal:fit:{sample.series_type.value}:{sample.recorded_at.isoformat()}"
-        if parsed.samples:
-            counts += DataPointSeriesRepository(DataPointSeries).bulk_create(db, parsed.samples)
-        fields: dict[str, JsonValue] = {"segments": parsed.segments}
-        if parsed.hr_zones:
-            fields["hr_zones"] = parsed.hr_zones.model_dump(mode="json")
-        if parsed.power_zones:
-            fields["power_zones"] = parsed.power_zones.model_dump(mode="json")
-        EventRecordDetailRepository(EventRecordDetail).update_workout_fields(db, record.id, fields)
+        if record is not None:
+            counts += _save_personal_fit_leg(db, record, activity_id, parsed.samples, parsed.segments, parsed)
+            continue
+        # Parent totals remain archival-only. Publish bounded evidence solely
+        # onto existing explicitly linked child records, avoiding double load.
+        for leg in personal_fit_legs(parsed, activity_id, children):
+            child = repository.get_by_external_id(db, user_id, leg.activity_id, provider="garmin")
+            if child is not None:
+                counts += _save_personal_fit_leg(db, child, leg.activity_id, leg.samples, leg.segments)
     return counts

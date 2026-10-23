@@ -56,6 +56,7 @@ class PersonalRecordsRead(BaseModel):
 
 class PersonalSyncRequest(BaseModel):
     historical: bool = True
+    retry_endpoints: list[str] | None = Field(default=None, min_length=1, max_length=26)
 
 
 class PersonalSyncQueued(BaseModel):

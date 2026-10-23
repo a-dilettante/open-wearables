@@ -93,18 +93,18 @@ PERSONAL_ENDPOINTS: tuple[PersonalEndpoint, ...] = (
         "sleep",
         "/sleep-service/sleep/dailySleepSummariesByDate",
         "date",
-        30,
+        31,
         ("startDate", "endDate"),
     ),
     PersonalEndpoint("profile", "profile", "/userprofile-service/userprofile/settings", "snapshot", 0, ()),
     PersonalEndpoint(
-        "hydration", "hydration", "/usersummary-service/stats/hydration/daily/{startDate}/{endDate}", "date", 30, ()
+        "hydration", "hydration", "/usersummary-service/stats/hydration/daily/{startDate}/{endDate}", "date", 31, ()
     ),
     PersonalEndpoint(
-        "steps", "movement", "/usersummary-service/stats/steps/daily/{startDate}/{endDate}", "date", 30, ()
+        "steps", "movement", "/usersummary-service/stats/steps/daily/{startDate}/{endDate}", "date", 28, ()
     ),
     PersonalEndpoint(
-        "stress", "stress", "/usersummary-service/stats/stress/daily/{startDate}/{endDate}", "date", 30, ()
+        "stress", "stress", "/usersummary-service/stats/stress/daily/{startDate}/{endDate}", "date", 28, ()
     ),
     PersonalEndpoint(
         "daily_summary", "daily_summary", "/usersummary-service/usersummary/daily", "date", 1, ("calendarDate",)
@@ -114,7 +114,7 @@ PERSONAL_ENDPOINTS: tuple[PersonalEndpoint, ...] = (
         "daily_summary",
         "/usersummary-service/v2/dailysummaries",
         "date",
-        30,
+        365,
         ("startDate", "endDate"),
     ),
     PersonalEndpoint("weight_all", "weight", "/weight-service/weight/all/{startDate}/{endDate}", "date", 30, ()),
@@ -124,7 +124,7 @@ PERSONAL_ENDPOINTS: tuple[PersonalEndpoint, ...] = (
         "body_battery",
         "/wellness-service/wellness/bodyBattery/reports/daily",
         "date",
-        30,
+        31,
         ("startDate", "endDate"),
     ),
     PersonalEndpoint("spo2", "spo2", "/wellness-service/wellness/daily/spo2acclimation/{calendarDate}", "date", 1, ()),

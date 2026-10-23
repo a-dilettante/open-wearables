@@ -4,7 +4,7 @@ import io
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any
 from uuid import UUID, uuid4
@@ -70,6 +70,7 @@ _RECORD_FIELD_MAP: tuple[_FieldMapping, ...] = (
 class FitParseResult:
     samples: list[TimeSeriesSampleCreate] = field(default_factory=list)
     segments: list[dict] = field(default_factory=list)
+    sessions: list[dict] = field(default_factory=list)
     developer_fields_found: list[str] = field(default_factory=list)
     hr_zones: HRZones | None = None
     power_zones: PowerZones | None = None
@@ -129,6 +130,31 @@ def parse_fit_file(
                     result.segments.append(seg)
                 _seg_counters[frame.name] = idx + 1
 
+    # Pool length is stored in meters by FIT regardless of the display-unit
+    # preference (fitdecode has already applied the scale). Only associate a
+    # length with the recorded session whose time window contains it.
+    sessions = [segment for segment in result.segments if segment["kind"] == "session"]
+    result.sessions = sessions
+    for segment in result.segments:
+        if segment["kind"] != "length":
+            continue
+        if segment.get("length_type") == "idle":
+            segment["distance_meters"] = 0.0
+            continue
+        if segment.get("length_type") != "active" or not segment.get("start_time"):
+            continue
+        length_start = datetime.fromisoformat(segment["start_time"])
+        matching = [
+            session
+            for session in sessions
+            if session.get("start_time")
+            and (session_start := datetime.fromisoformat(session["start_time"]))
+            <= length_start
+            < session_start + timedelta(seconds=session["elapsed_seconds"])
+            and session.get("pool_length_meters", 0) > 0
+        ]
+        if len(matching) == 1:
+            segment["distance_meters"] = matching[0]["pool_length_meters"]
     # One session repeats the whole activity. Multiple sessions identify the
     # recorded sport legs and transitions of a multisport file.
     if _seg_counters["session"] < 2:
@@ -203,7 +229,7 @@ _SEGMENT_KINDS: dict[str, tuple] = {
     "split": (_SPLIT_NUMERIC, _SPLIT_ENUMS),
     "length": (_LENGTH_NUMERIC, _LENGTH_ENUMS),
     "set": (_SET_NUMERIC, _SET_ENUMS),
-    "session": (_LAP_NUMERIC, _SESSION_ENUMS),
+    "session": (_LAP_NUMERIC + (("pool_length", "pool_length_meters", 1.0),), _SESSION_ENUMS),
 }
 
 

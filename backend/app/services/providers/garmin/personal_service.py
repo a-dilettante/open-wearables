@@ -83,6 +83,8 @@ class GarminPersonalService:
             )
         redis = get_redis_client()
         redis.delete(f"garmin_personal_queued:{user_id}:live", f"garmin_personal_queued:{user_id}:historical")
+        self.prepare(db, user_id, historical=False, retry_failed=True)
+        self.prepare(db, user_id, historical=True, retry_failed=True)
         self.enqueue(db, user_id, historical=False)
         self.enqueue(db, user_id, historical=True)
         return self.status(db, user_id)
@@ -110,6 +112,23 @@ class GarminPersonalService:
             raise
         return PersonalSyncQueued(task_id=task.id)
 
+    def retry_failed(self, db: Session, user_id: UUID, historical: bool, endpoints: list[str]) -> PersonalSyncQueued:
+        self._connected(db, user_id)
+        if not endpoints or set(endpoints) - set(PERSONAL_ENDPOINT_BY_KEY):
+            raise HTTPException(422, "Select documented Garmin endpoint keys to retry")
+        redis = get_redis_client()
+        lane = "historical" if historical else "live"
+        try:
+            with redis.lock(f"garmin_personal_sync:{user_id}", timeout=900, blocking_timeout=10):
+                self._connected(db, user_id)
+                personal_repository.retry_failed(db, user_id, lane, endpoints)
+                # Supersede the prior chain so a finishing worker cannot orphan
+                # newly pending checkpoints by clearing its own queue gate.
+                redis.delete(f"garmin_personal_queued:{user_id}:{lane}")
+                return self.enqueue(db, user_id, historical)
+        except LockError:
+            raise HTTPException(409, "Garmin sync is busy; retry resuming shortly") from None
+
     def _connected(self, db: Session, user_id: UUID) -> None:
         require_personal_owner(user_id)
         connection = personal_repository.connection(db, user_id)
@@ -118,12 +137,14 @@ class GarminPersonalService:
         if connection is None or connection.auth_mode != "personal_api" or connection.status != ConnectionStatus.ACTIVE:
             raise HTTPException(409, "Connect Garmin Personal API first")
 
-    def prepare(self, db: Session, user_id: UUID, historical: bool) -> None:
+    def prepare(self, db: Session, user_id: UUID, historical: bool, retry_failed: bool = False) -> None:
         today = datetime.now(timezone.utc).date()
         start = settings.garmin_personal_history_start if historical else today - timedelta(days=3)
         lane = "historical" if historical else "live"
         for endpoint in PERSONAL_ENDPOINTS:
-            personal_repository.ensure_checkpoint(db, user_id, endpoint.key, lane, start, today, reset=not historical)
+            personal_repository.ensure_checkpoint(
+                db, user_id, endpoint.key, lane, start, today, reset=not historical, retry_failed=retry_failed
+            )
 
     @staticmethod
     def _record(row: GarminPersonalRecord) -> PersonalRecordRead:

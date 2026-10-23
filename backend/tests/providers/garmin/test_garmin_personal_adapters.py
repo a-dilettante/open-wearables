@@ -11,6 +11,8 @@ import httpx
 import pytest
 
 from app.schemas.enums import SeriesType
+from app.schemas.model_crud.activities import TimeSeriesSampleCreate
+from app.services.fit_parser import FitParseResult
 from app.services.providers.garmin.personal_client import (
     PAGE_SIZE,
     PERSONAL_ENDPOINT_BY_KEY,
@@ -21,6 +23,7 @@ from app.services.providers.garmin.personal_client import (
 from app.services.providers.garmin.personal_normalizer import (
     build_personal_projection,
     extract_personal_fit_files,
+    personal_fit_legs,
 )
 
 
@@ -318,3 +321,80 @@ def test_spo2_uses_hourly_averages_when_individual_readings_are_null() -> None:
     assert len(result.samples) == 1
     assert result.samples[0].series_type == SeriesType.oxygen_saturation
     assert result.samples[0].value == 97
+
+
+def test_parent_fit_associates_explicit_child_sport_and_time_without_sample_duplication() -> None:
+    owner = uuid4()
+    start = datetime(2025, 1, 2, 8, tzinfo=timezone.utc)
+    boundary = start + timedelta(minutes=10)
+    parsed = FitParseResult(
+        samples=[
+            TimeSeriesSampleCreate(
+                id=uuid4(), user_id=owner, source="garmin", recorded_at=at, series_type=SeriesType.heart_rate, value=120
+            )
+            for at in (start, boundary, boundary + timedelta(minutes=1))
+        ],
+        segments=[
+            {"kind": "session", "start_time": start.isoformat(), "elapsed_seconds": 600, "sport": "cycling"},
+            {"kind": "session", "start_time": boundary.isoformat(), "elapsed_seconds": 300, "sport": "running"},
+            {"kind": "lap", "start_time": start.isoformat(), "elapsed_seconds": 600, "distance_meters": 5000},
+            {"kind": "lap", "start_time": boundary.isoformat(), "elapsed_seconds": 300, "distance_meters": 1000},
+        ],
+    )
+    children = [
+        {
+            "activityId": 101,
+            "parentId": 99,
+            "startTimeGMT": start.isoformat(),
+            "activityType": {"typeKey": "road_biking"},
+        },
+        {
+            "activityId": 102,
+            "parentId": 99,
+            "startTimeGMT": boundary.isoformat(),
+            "activityType": {"typeKey": "running"},
+        },
+        {
+            "activityId": 103,
+            "parentId": 98,
+            "startTimeGMT": boundary.isoformat(),
+            "activityType": {"typeKey": "running"},
+        },
+    ]
+    legs = personal_fit_legs(parsed, "99", children)
+    assert [leg.activity_id for leg in legs] == ["101", "102"]
+    assert [len(leg.samples) for leg in legs] == [1, 2]
+    assert all(sample.parent_external_id == "102" for sample in legs[1].samples)
+    assert legs[1].segments[0]["parent_activity_id"] == "99"
+    assert legs[1].segments[1]["distance_meters"] == 1000
+    ambiguous = children + [{**children[1], "activityId": 104}]
+    assert [leg.activity_id for leg in personal_fit_legs(parsed, "99", ambiguous)] == ["101"]
+    assert personal_fit_legs(parsed, "99", [{**children[0], "activityType": {"typeKey": "swimming"}}]) == []
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "window"),
+    [
+        ("steps", 28),
+        ("stress", 28),
+        ("sleep_summaries", 31),
+        ("hydration", 31),
+        ("body_battery", 31),
+        ("daily_summaries", 365),
+    ],
+)
+def test_published_date_window_limits_reject_oversized_requests(endpoint: str, window: int) -> None:
+    requests: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json=[])
+
+    client = GarminPersonalClient("test", transport=httpx.MockTransport(respond))
+    start = date(2025, 1, 1)
+    spec = PERSONAL_ENDPOINT_BY_KEY[endpoint]
+    assert spec.window_days == window
+    client.fetch_page(spec, start, start + timedelta(days=window - 1), None, "bearer")
+    with pytest.raises(ValueError, match="range exceeds"):
+        client.fetch_page(spec, start, start + timedelta(days=window), None, "bearer")
+    assert len(requests) == 1

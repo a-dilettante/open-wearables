@@ -56,7 +56,7 @@ The adapter covers all 26 GET endpoints in Garmin's published Personal API speci
 | Weight and body composition | `weight`, `weight_all` | Range detail and summaries |
 | Heart rate and oxygen saturation | `heart_rate`, `spo2` | Daily detail |
 
-Dated history starts at `GARMIN_PERSONAL_HISTORY_START` (default 1 January 2025). Requests are split into each endpoint's supported one-day or bounded range windows. A durable endpoint checkpoint retains the next date or pagination cursor, and durable window outcomes distinguish successful, empty, unavailable and failed reads. Empty periods and missing dates do not terminate the remaining historical scan.
+Dated history starts at `GARMIN_PERSONAL_HISTORY_START` (default 1 January 2025). Requests follow the published endpoint limits: steps/stress use at most 28 days; sleep summaries/hydration/Body Battery use at most 31 days; daily summaries use at most 365 days. Other range endpoints use conservative 30-day batches, and daily endpoints use one day. A durable endpoint checkpoint retains the next date or pagination cursor, and durable window outcomes distinguish successful, empty, unavailable and failed reads. Empty periods and missing dates do not terminate the remaining historical scan.
 
 Every returned JSON resource is retained privately with stable upstream identity. Original activity ZIP bytes are retained privately in the database before FIT projection. Supported measurements, sleep, activities and health scores also populate existing normalized OW APIs. FIT projection includes streams, running dynamics, segments and HR/power zones. Fields without an exact canonical mapping remain available in the private archive; ingestion does not automatically opt those fields into coaching.
 
@@ -76,6 +76,8 @@ All routes below require `X-Open-Wearables-API-Key`, are restricted to the confi
 | GET | `/coverage` | Per-endpoint/lane checkpoints, record counts/date bounds and window outcome counts |
 | GET | `/records` | Paginated private records; optional `endpoint`, `domain`, `start_date`, `end_date`, `limit` and `offset` |
 | GET | `/records/{record_id}` | One private archived JSON resource and original-binary availability flag |
+
+To retry selected failed endpoints after correcting an integration issue, POST `/sync` with `{"historical": true, "retry_endpoints": ["steps", "stress"]}`. This preserves completed work and other endpoint failures; regular scheduled sync does not retry known failed requests indefinitely. Earlier failed window attempts remain in the audit as superseded when explicitly retried.
 
 `/coverage` exposes checkpoint statuses `pending`, `running`, `complete`, `unavailable` and `failed`. Window counts (`successful_windows`, `empty_windows`, `unavailable_windows`, `failed_windows`) preserve gaps even after the scan advances. Treat `complete` as scan completion and inspect those counts when assessing actual availability. `active` means pending/running checkpoints remain. Missing credentials/owner binding return 404, a disconnected sync returns 409, and invalid connect credentials return 400.
 

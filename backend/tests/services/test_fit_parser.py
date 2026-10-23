@@ -199,3 +199,31 @@ class TestStrengthAndMultisport:
         assert [segment["sport"] for segment in multisport.segments] == ["cycling", "running"]
         assert [segment["kind"] for segment in multisport.segments] == ["session", "session"]
         assert multisport.segments[0]["distance_meters"] == 5000
+
+
+def test_pool_lengths_use_recorded_metric_pool_length_even_with_yard_display_units() -> None:
+    session_fields = [
+        _Field(2, 0x86, 4),
+        _Field(5, 0x00, 1),
+        _Field(7, 0x86, 4),
+        _Field(44, 0x84, 2),
+        _Field(46, 0x00, 1),
+    ]
+    length_fields = [_Field(2, 0x86, 4), _Field(3, 0x86, 4), _Field(12, 0x00, 1)]
+    messages = _definition_msg(session_fields, global_num=18)
+    messages += _data_msg(session_fields, [1100000000, 5, 120000, 2286, 1])
+    messages += _definition_msg(length_fields, local_type=1, global_num=101)
+    messages += _data_msg(length_fields, [1100000000, 30000, 1], local_type=1)
+    messages += _data_msg(length_fields, [1100000030, 30000, 0], local_type=1)
+    messages += _data_msg(length_fields, [1100000060, 30000, 1], local_type=1)
+    result = parse_fit_file(_fit_file(messages), USER_ID, source="garmin")
+    assert [segment["distance_meters"] for segment in result.segments] == [22.86, 0, 22.86]
+    assert all(segment["kind"] == "length" for segment in result.segments)
+
+
+def test_active_pool_length_without_recorded_session_size_remains_unknown() -> None:
+    fields = [_Field(2, 0x86, 4), _Field(3, 0x86, 4), _Field(12, 0x00, 1)]
+    messages = _definition_msg(fields, global_num=101)
+    messages += _data_msg(fields, [1100000000, 30000, 1])
+    result = parse_fit_file(_fit_file(messages), USER_ID, source="garmin")
+    assert "distance_meters" not in result.segments[0]

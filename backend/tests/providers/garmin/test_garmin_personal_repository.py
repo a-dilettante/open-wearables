@@ -1,6 +1,7 @@
 """Archive resource identity must survive pagination and overlapping sync windows."""
 
 from datetime import date
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 from uuid import uuid4
 
@@ -70,3 +71,34 @@ def test_expiry_clears_tokens_and_stops_queued_work() -> None:
     assert connection.token_expires_at is None
     assert connection.authorization_version == 4
     repo.stop.assert_called_once_with(db, owner, error_code="credential_expired")
+
+
+def test_periodic_prepare_does_not_retry_known_failed_endpoint() -> None:
+    repo = GarminPersonalRepository()
+    row = SimpleNamespace(status="failed", error_code="http_400")
+    db = MagicMock()
+    db.get.return_value = row
+    result = repo.ensure_checkpoint(
+        db, uuid4(), "weight_all", "live", date(2026, 10, 20), date(2026, 10, 23), reset=True
+    )
+    assert result.status == "failed"
+    assert result.error_code == "http_400"
+
+
+def test_activity_original_inherits_source_activity_date_instead_of_download_date() -> None:
+    repo = GarminPersonalRepository()
+    db = MagicMock()
+    db.query.return_value.filter_by.return_value.first.return_value = (date(2025, 2, 3),)
+    result = repo.activity_observed_date(
+        db, uuid4(), 123, {"activityId": "123", "format": "original_zip"}, date(2026, 10, 23)
+    )
+    assert result == date(2025, 2, 3)
+
+
+def test_explicit_nested_activity_date_takes_precedence_over_parent_fallback() -> None:
+    repo = GarminPersonalRepository()
+    db = MagicMock()
+    payload = {"summaryDTO": {"startTimeGMT": "2025-04-05T10:00:00Z"}}
+    result = repo.activity_observed_date(db, uuid4(), 123, payload, date(2026, 10, 23))
+    assert result == date(2025, 4, 5)
+    db.query.assert_not_called()

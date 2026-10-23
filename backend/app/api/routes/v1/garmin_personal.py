@@ -43,6 +43,8 @@ def sync(
     user_id: UUID, payload: PersonalSyncRequest, response: Response, db: DbSession, _api_key: ApiKeyDep
 ) -> PersonalSyncQueued:
     private_response(response)
+    if payload.retry_endpoints is not None:
+        return personal_service.retry_failed(db, user_id, payload.historical, payload.retry_endpoints)
     return personal_service.enqueue(db, user_id, payload.historical)
 
 

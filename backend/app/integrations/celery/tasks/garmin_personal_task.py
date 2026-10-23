@@ -10,6 +10,7 @@ from app.config import settings
 from app.constants.celery_tasks import CeleryQueue, CeleryTask
 from app.database import SessionLocal
 from app.integrations.redis_client import get_redis_client
+from app.repositories.garmin_personal_repository import personal_repository
 from app.services.providers.garmin.personal_service import personal_service
 
 _RELEASE = "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) end return 0"
@@ -57,4 +58,9 @@ def poll_garmin_personal() -> dict[str, bool]:
         if not status.connected:
             return {"connected": False}
         personal_service.enqueue(db, settings.garmin_personal_owner_id, historical=False)
+        historical = personal_repository.checkpoints(db, settings.garmin_personal_owner_id, "historical")
+        if any(row.status in {"pending", "running"} for row in historical):
+            # The queue gate reuses a healthy chain; once its lease expires,
+            # durable pending rows recover a lost worker/ETA continuation.
+            personal_service.enqueue(db, settings.garmin_personal_owner_id, historical=True)
     return {"queued": True}
