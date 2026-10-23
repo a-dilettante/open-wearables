@@ -116,6 +116,28 @@ class TestWorkoutsEndpoints:
         assert any(w["id"] == str(workout1.id) for w in data)
         assert any(w["id"] == str(workout2.id) for w in data)
 
+    @pytest.mark.parametrize(
+        ("provider", "expected_native_id"),
+        [(ProviderName.GARMIN, "123456789"), (ProviderName.STRAVA, None)],
+    )
+    def test_workout_native_identity_respects_provider_masking(
+        self, client: TestClient, db: Session, provider: ProviderName, expected_native_id: str | None
+    ) -> None:
+        """Exact native IDs survive Garmin replay while legacy Strava IDs stay masked."""
+        user = UserFactory()
+        mapping = DataSourceFactory(user=user, provider=provider)
+        workout = EventRecordFactory(
+            mapping=mapping, category="workout", type_="running", external_id="123456789"
+        )
+
+        response = _fetch_one(client, user.id)
+
+        assert response["id"] == str(workout.id)
+        assert response["external_id"] == expected_native_id
+        if provider == ProviderName.STRAVA:
+            assert response["type"] == "unknown"
+            assert response["duration_seconds"] is None
+
     def test_get_workouts_empty_list(self, client: TestClient, db: Session) -> None:
         """Test retrieving workouts for a user with no workouts."""
         # Arrange

@@ -300,7 +300,7 @@ def _timestamp(frame: fitdecode.FitDataMessage) -> datetime | None:
     return ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
 
 
-def _build_zone_entries(seconds_tuple: tuple, boundaries: tuple | None) -> list[tuple[float, int | None]]:
+def _build_zone_entries(seconds_tuple: tuple, boundaries: tuple | None) -> list[tuple[float | None, int | None]]:
     """Pair time-in-zone seconds with upper boundaries.
 
     Boundaries define how many zones exist: N boundaries → N+1 zones (zone 0 through N),
@@ -309,11 +309,14 @@ def _build_zone_entries(seconds_tuple: tuple, boundaries: tuple | None) -> list[
     bl: list[int] = [b for b in (boundaries or []) if b is not None]
     entries = []
     for i in range(len(bl) + 1):
-        secs = round(float(seconds_tuple[i]), 1) if i < len(seconds_tuple) else 0.0
+        raw_seconds = seconds_tuple[i] if i < len(seconds_tuple) else None
+        # FIT invalid sentinels decode to None. Missing time is unavailable,
+        # not a measured zero, and must not prevent the rest of the file loading.
+        secs = round(float(raw_seconds), 1) if raw_seconds is not None else None
         entries.append((secs, bl[i] if i < len(bl) else None))
-    while entries and entries[-1] == (0.0, None):
+    while entries and entries[-1] in {(0.0, None), (None, None)}:
         entries.pop()
-    return entries
+    return entries if any(seconds is not None for seconds, _ in entries) else []
 
 
 def _parse_hr_zones(frame: fitdecode.FitDataMessage) -> HRZones | None:
@@ -326,7 +329,7 @@ def _parse_hr_zones(frame: fitdecode.FitDataMessage) -> HRZones | None:
     raw_max_hr = _field_val(frame, "max_heart_rate")
     raw_threshold = _field_val(frame, "threshold_heart_rate")
     return HRZones(
-        zones=[HRZone(zone=i, seconds=s, max_bpm=b) for i, (s, b) in enumerate(entries)],
+        zones=[HRZone(zone=i, seconds=s, max_bpm=b) for i, (s, b) in enumerate(entries) if s is not None],
         max_hr=int(raw_max_hr) if raw_max_hr else None,
         threshold_hr=int(raw_threshold) if raw_threshold else None,
     )
@@ -341,7 +344,7 @@ def _parse_power_zones(frame: fitdecode.FitDataMessage) -> PowerZones | None:
         return None
     raw_ftp = _field_val(frame, "functional_threshold_power")
     return PowerZones(
-        zones=[PowerZone(zone=i, seconds=s, max_watts=b) for i, (s, b) in enumerate(entries)],
+        zones=[PowerZone(zone=i, seconds=s, max_watts=b) for i, (s, b) in enumerate(entries) if s is not None],
         ftp_watts=int(raw_ftp) if raw_ftp else None,
     )
 

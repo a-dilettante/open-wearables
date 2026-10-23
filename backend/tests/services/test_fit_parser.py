@@ -1,3 +1,4 @@
+import struct
 from decimal import Decimal
 from uuid import uuid4
 
@@ -227,3 +228,35 @@ def test_active_pool_length_without_recorded_session_size_remains_unknown() -> N
     messages += _data_msg(fields, [1100000000, 30000, 1])
     result = parse_fit_file(_fit_file(messages), USER_ID, source="garmin")
     assert "distance_meters" not in result.segments[0]
+
+
+class TestInvalidZoneSentinels:
+    """FIT's missing zone values must not reject otherwise valid activity data."""
+
+    @staticmethod
+    def file_with_zones(first_hr_seconds: int = 10_000) -> bytes:
+        fields = [
+            _Field(0, 0x84, 2),  # reference_mesg: session
+            _Field(2, 0x86, 8),  # time_in_hr_zone: two uint32, scale=1000
+            _Field(5, 0x86, 8),  # time_in_power_zone: two invalid uint32
+            _Field(6, 0x02, 2),  # hr_zone_high_boundary: two uint8
+            _Field(9, 0x84, 4),  # power_zone_high_boundary: two invalid uint16
+        ]
+        body = bytes([0]) + struct.pack(
+            "<HIIIIBBHH", 18, first_hr_seconds, 20_000, 0xFFFFFFFF, 0xFFFFFFFF, 150, 180, 0xFFFF, 0xFFFF
+        )
+        return _fit_file(_definition_msg(fields, global_num=216) + body)
+
+    def test_missing_power_zone_array_keeps_valid_heart_rate_zones(self) -> None:
+        parsed = parse_fit_file(self.file_with_zones(), USER_ID, source="garmin")
+        assert parsed.power_zones is None
+        assert parsed.hr_zones is not None
+        assert [(zone.zone, zone.seconds, zone.max_bpm) for zone in parsed.hr_zones.zones] == [
+            (0, 10.0, 150),
+            (1, 20.0, 180),
+        ]
+
+    def test_missing_zone_duration_preserves_other_zone_number(self) -> None:
+        parsed = parse_fit_file(self.file_with_zones(first_hr_seconds=0xFFFFFFFF), USER_ID, source="garmin")
+        assert parsed.hr_zones is not None
+        assert [(zone.zone, zone.seconds, zone.max_bpm) for zone in parsed.hr_zones.zones] == [(1, 20.0, 180)]
