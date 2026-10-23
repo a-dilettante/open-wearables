@@ -24,12 +24,15 @@ from app.models import (
 )
 from app.schemas.enums import ProviderName, SeriesType
 from app.schemas.model_crud.activities.data_point_series import TimeSeriesSampleCreate
+from app.schemas.workout_owned_detail import manifest as recorder_schema_limits
 from app.schemas.workout_owned_detail.recorder import RecorderEntry
+from app.schemas.workout_owned_detail.recorder_hash import recorder_digest
 from app.services.fit_parser import parse_fit_file
 from app.services.providers.garmin.personal_errors import UnsupportedPersonalOriginalError
 from app.services.providers.garmin.personal_normalizer import normalize_personal_fit
 from app.services.workout_owned_detail import garmin_publication as publication
 from app.services.workout_owned_detail.garmin_publication import GarminFitSpool, publish_garmin_generation
+from scripts import repair_garmin_recorder_hashes as repair_command
 from tests.factories import ApiKeyFactory, DataSourceFactory, EventRecordFactory, UserConnectionFactory, UserFactory
 from tests.fixtures.fit_builder import (
     _data_msg,
@@ -456,8 +459,6 @@ def test_direct_child_multisport_original_rejects_unproven_session(
 def test_numeric_recorder_hash_survives_real_jsonb_and_corrects_immutable_generation(
     db: Session, recording: tuple, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from app.schemas.workout_owned_detail.recorder_hash import recorder_digest
-
     extra = (
         RecorderEntry(
             section="split",
@@ -505,8 +506,6 @@ def test_numeric_recorder_hash_survives_real_jsonb_and_corrects_immutable_genera
     next(row for row in corrupt if row.section == "split").data["fields"][1]["value"] += 0.001
     with pytest.raises(ValueError, match="numeric canonicalization"):
         publication.validate_numeric_recorder_repair(db, old_id, recording[2], corrupt)
-    from scripts import repair_garmin_recorder_hashes as repair_command
-
     monkeypatch.setattr(repair_command.personal_service, "_connected", lambda *_: None)
     preview = repair_command.repair(db, recording[0].id, old_id, dry_run=True)
     assert preview.mismatched_sections == ["split"]
@@ -558,3 +557,25 @@ def test_numeric_recorder_hash_survives_real_jsonb_and_corrects_immutable_genera
     assert db.get(WorkoutDetailGeneration, old_id).root_content_hash == old_root
     assert db.get(WorkoutRecorderSnapshot, snapshot.id).manifest == old_manifest
     assert _publish(db, recording, extra_entries=extra).id == current.id
+
+
+def test_canonical_recorder_expansion_keeps_count_and_total_byte_guards(monkeypatch: pytest.MonkeyPatch) -> None:
+    entry = RecorderEntry(section="split", index=0, data={"native": 9.999999562023526e24})
+    normalized = publication.canonical_recorder_entries([entry])
+    assert normalized[0].data["native"] == 9999999562023526000000000
+    assert len(normalized[0].model_dump_json().encode()) > len(entry.model_dump_json().encode())
+    monkeypatch.setattr(publication, "MAX_RECORDER_BYTES", len(entry.model_dump_json().encode()))
+    with pytest.raises(ValueError, match="entry limit"):
+        publication.canonical_recorder_entries([entry])
+    monkeypatch.setattr(publication, "MAX_RECORDER_ENTRIES", 1)
+    with pytest.raises(ValueError, match="entry limit"):
+        publication.canonical_recorder_entries([entry, entry])
+
+
+def test_canonical_recorder_expansion_revalidates_individual_metadata_guard(monkeypatch: pytest.MonkeyPatch) -> None:
+    entry = RecorderEntry(section="split", index=0, data={"native": 9.999999562023526e24})
+    raw_size = len(json.dumps(entry.data, separators=(",", ":")).encode())
+    monkeypatch.setattr(recorder_schema_limits, "MAX_METADATA_BYTES", raw_size)
+    assert RecorderEntry.model_validate(entry.model_dump()).data == entry.data
+    with pytest.raises(ValueError, match="exceeds"):
+        publication.canonical_recorder_entries([entry])

@@ -618,6 +618,21 @@ def _write_route(
     return manifest
 
 
+def canonical_recorder_entries(entries: list[RecorderEntry]) -> list[RecorderEntry]:
+    """Revalidate all metadata and byte limits after JSONB numeric expansion."""
+    if len(entries) > MAX_RECORDER_ENTRIES:
+        raise ValueError("Garmin recorder entry limit exceeded")
+    canonical: list[RecorderEntry] = []
+    total_bytes = 0
+    for entry in entries:
+        normalized = RecorderEntry(section=entry.section, index=entry.index, data=canonical_recorder_value(entry.data))
+        total_bytes += len(normalized.model_dump_json().encode())
+        if total_bytes > MAX_RECORDER_BYTES:
+            raise ValueError("Garmin recorder entry limit exceeded")
+        canonical.append(normalized)
+    return canonical
+
+
 def validate_numeric_recorder_repair(
     db: DbSession, generation_id: UUID, record: EventRecord, entries: list[RecorderEntry]
 ) -> None:
@@ -699,7 +714,7 @@ def publish_garmin_generation(
         old = db.scalar(select(WorkoutRecorderSnapshot).where(WorkoutRecorderSnapshot.generation_id == previous.id))
         if old is not None and old.source_revision == revision and old.source_connection_revision == conn_revision:
             return previous
-    entries = [entry.model_copy(update={"data": canonical_recorder_value(entry.data)}) for entry in entries]
+    entries = canonical_recorder_entries(entries)
     now = datetime.now(timezone.utc)
     generation = repository.add(
         db,
