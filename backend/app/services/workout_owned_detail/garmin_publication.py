@@ -51,6 +51,11 @@ from app.schemas.workout_owned_detail.recorder import (
     RecorderManifest,
     RecorderSection,
 )
+from app.schemas.workout_owned_detail.recorder_hash import (
+    RECORDER_HASH_VERSION,
+    canonical_recorder_value,
+    recorder_digest,
+)
 from app.services.event_record_service import event_record_service
 from app.services.fit_parser import FitParseResult
 from app.services.workout_owned_detail.hashing import root_hash, route_family_hash, route_part_hash, stream_family_hash
@@ -613,6 +618,43 @@ def _write_route(
     return manifest
 
 
+def validate_numeric_recorder_repair(
+    db: DbSession, generation_id: UUID, record: EventRecord, entries: list[RecorderEntry]
+) -> None:
+    """Prove saved bytes match the old receipt and only numeric spelling drifted."""
+    generation = db.get(WorkoutDetailGeneration, generation_id)
+    snapshot = db.scalar(select(WorkoutRecorderSnapshot).where(WorkoutRecorderSnapshot.generation_id == generation_id))
+    if (
+        generation is None
+        or generation.event_record_id != record.id
+        or snapshot is None
+        or snapshot.manifest.get("hash_version", 1) != 1
+    ):
+        raise ValueError("Recorder repair generation identity mismatch")
+    stored = db.scalars(
+        select(WorkoutRecorderEntry)
+        .where(WorkoutRecorderEntry.generation_id == generation_id)
+        .order_by(WorkoutRecorderEntry.position)
+    ).all()
+    sections = snapshot.manifest["sections"]
+    if set(sections) != {entry.section for entry in entries} or set(sections) != {entry.section for entry in stored}:
+        raise ValueError("Recorder repair section inventory mismatch")
+    for section, inventory in sections.items():
+        fresh = [entry.model_dump(mode="json") for entry in entries if entry.section == section]
+        persisted = [
+            RecorderEntry(section=entry.section, index=entry.entry_index, data=entry.data).model_dump(mode="json")
+            for entry in stored
+            if entry.section == section
+        ]
+        if (
+            len(fresh) != inventory["entry_count"]
+            or len(persisted) != len(fresh)
+            or recorder_digest(fresh, 1) != inventory["content_hash"]
+            or recorder_digest(fresh, RECORDER_HASH_VERSION) != recorder_digest(persisted, RECORDER_HASH_VERSION)
+        ):
+            raise ValueError("Recorder repair is not explained by numeric canonicalization")
+
+
 def publish_garmin_generation(
     db: DbSession,
     record: EventRecord,
@@ -642,7 +684,12 @@ def publish_garmin_generation(
         repository.refine_workout_clock(db, locked, start, start + timedelta(seconds=elapsed))
     content_hash = input_content_hash(db, user_id, source_activity_id, locked.external_id, fit_hash)
     revision_hash = digest(
-        {"content": content_hash, "activity": locked.external_id, "clock": [locked.start_datetime, locked.end_datetime]}
+        {
+            "content": content_hash,
+            "activity": locked.external_id,
+            "clock": [locked.start_datetime, locked.end_datetime],
+            "recorder_hash_version": RECORDER_HASH_VERSION,
+        }
     )
     revision = f"garmin-personal:{normalizer_version}:{revision_hash}"
 
@@ -652,6 +699,7 @@ def publish_garmin_generation(
         old = db.scalar(select(WorkoutRecorderSnapshot).where(WorkoutRecorderSnapshot.generation_id == previous.id))
         if old is not None and old.source_revision == revision and old.source_connection_revision == conn_revision:
             return previous
+    entries = [entry.model_copy(update={"data": canonical_recorder_value(entry.data)}) for entry in entries]
     now = datetime.now(timezone.utc)
     generation = repository.add(
         db,
@@ -688,7 +736,9 @@ def publish_garmin_generation(
     sections: dict[str, RecorderSection] = {}
     for section in sorted({entry.section for entry in entries}):
         items = [entry.model_dump(mode="json") for entry in entries if entry.section == section]
-        sections[section] = RecorderSection(entry_count=len(items), content_hash=digest(items))
+        sections[section] = RecorderSection(
+            entry_count=len(items), content_hash=recorder_digest(items, RECORDER_HASH_VERSION)
+        )
     for capability, section in {
         "laps": "lap",
         "swim_lengths": "length",
@@ -700,6 +750,7 @@ def publish_garmin_generation(
         count = sections[section].entry_count if section in sections else 0
         capabilities[capability] = RecorderCapability(status="available" if count else "absent", entry_count=count)
     manifest = RecorderManifest(
+        hash_version=RECORDER_HASH_VERSION,
         generation_id=generation.id,
         source_revision=revision,
         source_connection_revision=conn_revision,

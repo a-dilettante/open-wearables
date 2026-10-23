@@ -5,7 +5,7 @@ import json
 import struct
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy import select
@@ -85,7 +85,9 @@ def recording(db: Session) -> tuple:
     return owner, connection, record, archive
 
 
-def _publish(db: Session, recording: tuple, *, observations: int = 4) -> WorkoutDetailGeneration:
+def _publish(
+    db: Session, recording: tuple, *, observations: int = 4, extra_entries: tuple[RecorderEntry, ...] = ()
+) -> WorkoutDetailGeneration:
     owner, _, record, archive = recording
     samples = []
     for index, seconds in enumerate((0, 5, 15, 20)[:observations]):
@@ -131,6 +133,7 @@ def _publish(db: Session, recording: tuple, *, observations: int = 4) -> Workout
                 },
             )
         )
+    entries.extend(extra_entries)
     with GarminFitSpool() as spool:
         spool.ingest(samples)
         spool.finish()
@@ -448,3 +451,110 @@ def test_direct_child_multisport_original_rejects_unproven_session(
     assert (
         db.scalar(select(WorkoutDetailGeneration).where(WorkoutDetailGeneration.event_record_id == record.id)) is None
     )
+
+
+def test_numeric_recorder_hash_survives_real_jsonb_and_corrects_immutable_generation(
+    db: Session, recording: tuple, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.schemas.workout_owned_detail.recorder_hash import recorder_digest
+
+    extra = (
+        RecorderEntry(
+            section="split",
+            index=0,
+            data={
+                "fields": [
+                    {"name": "native_float", "value": 9.999999562023526e24},
+                    {"name": "precise", "value": 0.123456789012345},
+                    {"name": "ordinary", "value": 1.0},
+                ]
+            },
+        ),
+    )
+    with monkeypatch.context() as legacy:
+        legacy.setattr(publication, "RECORDER_HASH_VERSION", 1)
+        legacy.setattr(publication, "canonical_recorder_value", lambda value: value)
+        old = _publish(db, recording, extra_entries=extra)
+    old_id = old.id
+    old_root = old.root_content_hash
+    db.expire_all()
+    snapshot = db.scalar(select(WorkoutRecorderSnapshot).where(WorkoutRecorderSnapshot.generation_id == old_id))
+    old_manifest = deepcopy(snapshot.manifest)
+    stored = db.scalar(
+        select(WorkoutRecorderEntry).where(
+            WorkoutRecorderEntry.generation_id == old_id, WorkoutRecorderEntry.section == "split"
+        )
+    )
+    round_tripped = RecorderEntry(section="split", index=0, data=stored.data).model_dump(mode="json")
+    assert isinstance(stored.data["fields"][0]["value"], int)
+    assert stored.data["fields"][0]["value"] == 9999999562023526000000000
+    assert recorder_digest([round_tripped], 1) != old_manifest["sections"]["split"]["content_hash"]
+    assert recorder_digest([round_tripped], 2) == recorder_digest([extra[0].model_dump(mode="json")], 2)
+    # A semantic change, even a small one, cannot qualify as numeric repair.
+    all_rows = db.scalars(
+        select(WorkoutRecorderEntry)
+        .where(WorkoutRecorderEntry.generation_id == old_id)
+        .order_by(WorkoutRecorderEntry.position)
+    ).all()
+    fresh = [
+        extra[0] if row.section == "split" else RecorderEntry(section=row.section, index=row.entry_index, data=row.data)
+        for row in all_rows
+    ]
+    publication.validate_numeric_recorder_repair(db, old_id, recording[2], fresh)
+    corrupt = deepcopy(fresh)
+    next(row for row in corrupt if row.section == "split").data["fields"][1]["value"] += 0.001
+    with pytest.raises(ValueError, match="numeric canonicalization"):
+        publication.validate_numeric_recorder_repair(db, old_id, recording[2], corrupt)
+    from scripts import repair_garmin_recorder_hashes as repair_command
+
+    monkeypatch.setattr(repair_command.personal_service, "_connected", lambda *_: None)
+    preview = repair_command.repair(db, recording[0].id, old_id, dry_run=True)
+    assert preview.mismatched_sections == ["split"]
+    assert not preview.applied
+    with pytest.raises(ValueError, match="not owned"):
+        repair_command.repair(db, uuid4(), old_id, dry_run=True)
+    normalized = []
+
+    def replay_saved(
+        db: Session,
+        owner: UUID,
+        activity_id: str,
+        content: bytes,
+        *,
+        projected_activity_ids: list[str],
+        parse_timeout_seconds: float,
+        recorder_hash_repair_generation: UUID,
+    ) -> None:
+        assert recorder_hash_repair_generation == old_id
+        assert content == recording[3].binary_payload
+        assert activity_id == "9001"
+        publication.validate_numeric_recorder_repair(db, old_id, recording[2], fresh)
+        normalized.append(_publish(db, recording, extra_entries=extra).id)
+        projected_activity_ids.append("9001")
+
+    monkeypatch.setattr(repair_command, "normalize_personal_fit", replay_saved)
+    result = repair_command.repair(db, recording[0].id, old_id, dry_run=False)
+    assert result.applied
+    assert result.hash_version == 2
+    repeated = repair_command.repair(db, recording[0].id, old_id, dry_run=False)
+    assert repeated.already_repaired
+    assert len(normalized) == 1
+    current = db.get(WorkoutDetailGeneration, result.generation)
+    assert current.id != old_id
+    assert current.generation_number == old.generation_number + 1
+    db.expire_all()
+    new_snapshot = db.scalar(select(WorkoutRecorderSnapshot).where(WorkoutRecorderSnapshot.generation_id == current.id))
+    persisted = db.scalar(
+        select(WorkoutRecorderEntry).where(
+            WorkoutRecorderEntry.generation_id == current.id, WorkoutRecorderEntry.section == "split"
+        )
+    )
+    assert new_snapshot.manifest["hash_version"] == 2
+    assert new_snapshot.source_revision != snapshot.source_revision
+    assert (
+        recorder_digest([RecorderEntry(section="split", index=0, data=persisted.data).model_dump(mode="json")], 2)
+        == new_snapshot.manifest["sections"]["split"]["content_hash"]
+    )
+    assert db.get(WorkoutDetailGeneration, old_id).root_content_hash == old_root
+    assert db.get(WorkoutRecorderSnapshot, snapshot.id).manifest == old_manifest
+    assert _publish(db, recording, extra_entries=extra).id == current.id

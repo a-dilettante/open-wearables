@@ -248,3 +248,22 @@ Garmin observations retain their native timestamp order, including simultaneous
 observations distinguished by ordinal. Use the existing generation and manifest
 receipt pins for every chunk page; downsampled display endpoints are not native
 analytics evidence.
+
+Recorder manifests also declare `hash_version`. Version `1` retains its original
+strict JSON hash. Version `2` hashes exponent-form integral numbers using their
+exact serialized decimal integer value, matching PostgreSQL JSONB persistence;
+other numbers retain their precision. Hashing uses sorted object keys, compact
+JSON separators, UTF-8 and SHA-256. The version is included in new source
+revisions, so a corrected publication creates a new immutable generation and
+emits the normal generation notification. Consumers must verify the declared
+version and must reject a mismatched section hash.
+
+Operators repairing a reviewed numeric persistence failure can run
+`python -m scripts.repair_garmin_recorder_hashes --user-id <owner-uuid>
+--generation-id <reviewed-generation-uuid> --dry-run` from the backend. Remove
+`--dry-run` to publish from the saved original. This owner-fenced command accepts
+at most five generation IDs, runs sequentially for at most 300 seconds, yields
+to live ingestion, verifies the original against the old manifest and the new
+JSONB rows, and records a separate versioned repair receipt. It does not download
+files or reset successful replay outcomes. Rerunning verifies and skips the
+already repaired generation.

@@ -41,6 +41,7 @@ class RecorderSection(OwnedDetailModel):
 
 
 class RecorderManifest(OwnedDetailModel):
+    hash_version: Literal[1, 2] = 1
     provider: Literal["garmin"] = "garmin"
     schema_version: Literal[1] = RECORDER_SCHEMA_VERSION
     generation_id: UUID

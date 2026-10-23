@@ -57,6 +57,7 @@ from app.services.workout_owned_detail.garmin_publication import (
     input_content_hash,
     publish_garmin_generation,
     recorder_entries,
+    validate_numeric_recorder_repair,
 )
 from app.utils.dates import offset_to_iso
 
@@ -916,6 +917,7 @@ def normalize_personal_fit(
     *,
     projected_activity_ids: list[str] | None = None,
     parse_timeout_seconds: float = 30,
+    recorder_hash_repair_generation: UUID | None = None,
 ) -> WriteCounts:
     """Publish complete exact-workout generations from private original bytes.
 
@@ -970,6 +972,8 @@ def normalize_personal_fit(
                         if entry.section != "timer_event"
                         or _session_timer_event(entry, session, child_start, child_end)
                     ]
+                if recorder_hash_repair_generation is not None:
+                    validate_numeric_recorder_repair(db, recorder_hash_repair_generation, target, entries)
                 publish_garmin_generation(
                     db,
                     target,
