@@ -50,6 +50,12 @@ class GarminPersonalRepository:
             raise ValueError("Disconnect the Garmin OAuth connection before connecting Personal API")
         else:
             connection.authorization_version += 1
+        if connection.auth_mode != "personal_api":
+            # Business webhooks route by provider_user_id. A Personal key is a
+            # different authorization and must not inherit that association.
+            connection.provider_user_id = None
+            connection.provider_username = None
+            connection.scope = None
         connection.auth_mode = "personal_api"
         connection.status = ConnectionStatus.ACTIVE
         connection.access_token = access_token

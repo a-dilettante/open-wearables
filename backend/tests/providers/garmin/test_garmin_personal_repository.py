@@ -150,3 +150,47 @@ def test_failed_canonical_commit_cannot_create_projection_receipt() -> None:
     with pytest.raises(RuntimeError):
         repo.mark_projected(db, [row], "3")
     assert "projection" not in row.payload
+
+
+@pytest.mark.parametrize("status", [ConnectionStatus.REVOKED, ConnectionStatus.EXPIRED])
+def test_personal_activation_clears_inactive_oauth_webhook_identity(status: ConnectionStatus) -> None:
+    repo = GarminPersonalRepository()
+    connection = SimpleNamespace(
+        auth_mode="oauth",
+        status=status,
+        authorization_version=7,
+        provider_user_id="former-business-account",
+        provider_username="former-business-name",
+        scope="ACTIVITY_EXPORT HEALTH_EXPORT",
+    )
+    repo.connection = MagicMock(return_value=connection)
+    db = MagicMock()
+    expiry = datetime.now(timezone.utc)
+    result, newly_connected = repo.connect(db, uuid4(), "personal-test-bearer", expiry)
+    assert newly_connected
+    assert result.auth_mode == "personal_api"
+    assert result.provider_user_id is None
+    assert result.provider_username is None
+    assert result.scope is None
+    assert result.refresh_token is None
+    assert result.authorization_version == 8
+    db.commit.assert_called_once()
+
+
+def test_existing_personal_reconnect_preserves_its_identity_semantics() -> None:
+    repo = GarminPersonalRepository()
+    connection = SimpleNamespace(
+        auth_mode="personal_api",
+        status=ConnectionStatus.ACTIVE,
+        authorization_version=2,
+        provider_user_id="personal-owner-identity",
+        provider_username="personal-owner",
+        scope="personal",
+    )
+    repo.connection = MagicMock(return_value=connection)
+    result, newly_connected = repo.connect(MagicMock(), uuid4(), "renewed-test-bearer", datetime.now(timezone.utc))
+    assert not newly_connected
+    assert result.provider_user_id == "personal-owner-identity"
+    assert result.provider_username == "personal-owner"
+    assert result.scope == "personal"
+    assert result.authorization_version == 3
