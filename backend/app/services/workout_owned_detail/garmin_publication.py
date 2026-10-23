@@ -55,7 +55,7 @@ from app.services.event_record_service import event_record_service
 from app.services.fit_parser import FitParseResult
 from app.services.workout_owned_detail.hashing import root_hash, route_family_hash, route_part_hash, stream_family_hash
 
-PUBLISHER_VERSION = "1"
+PUBLISHER_VERSION = "2"
 MAX_FIT_SAMPLES = 10_000_000
 MAX_RECORDER_ENTRIES = 20_000
 MAX_RECORDER_BYTES = 16 * 1024 * 1024
@@ -238,6 +238,24 @@ def _chunk(payload: dict[str, Any]) -> tuple[bytes, int, str]:
     return gzip.compress(raw, compresslevel=1, mtime=0), len(raw), hashlib.sha256(raw).hexdigest()
 
 
+def _recorder_session(session: dict[str, Any]) -> dict[str, Any]:
+    """Keep decoded zone arrays and units without duplicating nested field values.
+
+    The parser retains the complete original FIT message. Within a session, its
+    redundant fields/value representation adds two levels of nesting and exceeds
+    the recorder metadata limit for array-valued zones. Direct decoded fields
+    already retain every value; a unit map preserves their contextual units.
+    """
+    if "time_in_zones" not in session:
+        return session
+    zones = []
+    for message in session["time_in_zones"]:
+        zone = {key: value for key, value in message.items() if key != "fields"}
+        zone["field_units"] = {field["name"]: field["units"] for field in message.get("fields", [])}
+        zones.append(zone)
+    return {**session, "time_in_zones": zones}
+
+
 def recorder_entries(
     parsed: FitParseResult, segments: list[dict[str, Any]], *, session: dict[str, Any] | None = None
 ) -> list[RecorderEntry]:
@@ -259,7 +277,11 @@ def recorder_entries(
     )
     for section, values in groups:
         for index, raw in enumerate(values):
-            entries.append(RecorderEntry(section=section, index=index, data=raw))
+            entries.append(
+                RecorderEntry(
+                    section=section, index=index, data=_recorder_session(raw) if section == "session" else raw
+                )
+            )
             total_bytes += len(entries[-1].model_dump_json().encode())
             if len(entries) > MAX_RECORDER_ENTRIES or total_bytes > MAX_RECORDER_BYTES:
                 raise ValueError("Garmin recorder entry limit exceeded")

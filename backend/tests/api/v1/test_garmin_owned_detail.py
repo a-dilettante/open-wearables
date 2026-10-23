@@ -2,6 +2,8 @@
 
 import hashlib
 import json
+import struct
+from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
@@ -21,11 +23,12 @@ from app.models import (
 from app.schemas.enums import ProviderName, SeriesType
 from app.schemas.model_crud.activities.data_point_series import TimeSeriesSampleCreate
 from app.schemas.workout_owned_detail.recorder import RecorderEntry
+from app.services.fit_parser import parse_fit_file
 from app.services.providers.garmin.personal_normalizer import normalize_personal_fit
 from app.services.workout_owned_detail import garmin_publication as publication
 from app.services.workout_owned_detail.garmin_publication import GarminFitSpool, publish_garmin_generation
 from tests.factories import ApiKeyFactory, DataSourceFactory, EventRecordFactory, UserConnectionFactory, UserFactory
-from tests.fixtures.fit_builder import make_running_fit
+from tests.fixtures.fit_builder import _data_msg, _definition_msg, _Field, _fit_file, make_running_fit
 from tests.utils import api_key_headers
 
 START = datetime(2026, 10, 1, tzinfo=timezone.utc)
@@ -295,3 +298,55 @@ def test_archived_fit_streams_through_normalizer_without_anonymous_source(db: Se
     )
     assert heart_rate.sample_count == 20
     assert len(list(db.scalars(select(DataSource).where(DataSource.user_id == owner.id)))) == 1
+
+
+@pytest.mark.parametrize("sport", [1, 2], ids=["running", "cycling"])
+def test_array_valued_session_zones_preserve_evidence_within_recorder_limit(sport: int) -> None:
+    # Real binary parsing reproduces the session -> zones -> fields -> value[]
+    # nesting found in archived originals, without any user data in the fixture.
+    record_fields = [_Field(253, 0x86, 4), _Field(3, 0x02, 1)]
+    session_fields = [_Field(254, 0x84, 2), _Field(2, 0x86, 4), _Field(5, 0x00, 1), _Field(7, 0x86, 4)]
+    zone_fields = [
+        _Field(0, 0x84, 2),
+        _Field(1, 0x84, 2),
+        _Field(2, 0x86, 12),
+        _Field(5, 0x86, 12),
+        _Field(6, 0x02, 2),
+        _Field(9, 0x84, 4),
+    ]
+    messages = _definition_msg(record_fields)
+    messages += _data_msg(record_fields, [1_100_000_000, 120])
+    messages += _data_msg(record_fields, [1_100_000_001, 121])
+    messages += _definition_msg(session_fields, global_num=18)
+    messages += _data_msg(session_fields, [3, 1_100_000_000, sport, 20_000])
+    messages += _definition_msg(zone_fields, global_num=216)
+    messages += bytes([0]) + struct.pack("<HH3I3I2B2H", 18, 3, 1000, 2000, 3000, 4000, 5000, 6000, 100, 130, 100, 200)
+    parsed = parse_fit_file(_fit_file(messages), uuid4())
+    original = deepcopy(parsed.sessions)
+    assert parsed.sample_count == 2
+    assert len(parsed.sessions) == 1
+    # Keep the existing depth guard: publishing the redundant representation
+    # directly must still fail, rather than loosening the metadata contract.
+    with pytest.raises(ValueError, match="nests deeper than 6"):
+        RecorderEntry(section="session", index=0, data=parsed.sessions[0])
+
+    entries = publication.recorder_entries(parsed, parsed.segments)
+
+    assert len(entries) == 1
+    entry = entries[0]
+    assert (entry.section, entry.index, entry.data["message_index"]) == ("session", 0, 3)
+    raw = original[0]["time_in_zones"][0]
+    zone = entry.data["time_in_zones"][0]
+    assert zone == {
+        **{key: value for key, value in raw.items() if key != "fields"},
+        "field_units": {field["name"]: field["units"] for field in raw["fields"]},
+    }
+    assert zone["source_message"] == "time_in_zone"
+    assert zone["reference_index"] == 3
+    assert zone["time_in_hr_zone"] == [1.0, 2.0, 3.0]
+    assert zone["time_in_power_zone"] == [4.0, 5.0, 6.0]
+    assert zone["field_units"]["time_in_hr_zone"] == "s"
+    assert entry.data["hr_zones"] == original[0]["hr_zones"]
+    assert entry.data["power_zones"] == original[0]["power_zones"]
+    assert parsed.sessions == original
+    assert parsed.sample_count == 2
