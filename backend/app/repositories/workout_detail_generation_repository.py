@@ -61,6 +61,18 @@ class WorkoutDetailGenerationRepository:
         except IntegrityError as error:
             raise WorkoutClockConflictError("precise end belongs to another workout") from error
 
+    def refine_workout_clock(
+        self, db_session: DbSession, event_record: EventRecord, start: datetime, end: datetime
+    ) -> None:
+        """Accept an identity-proven provider clock without changing reported timer duration."""
+        try:
+            with db_session.begin_nested():
+                event_record.start_datetime = start
+                event_record.end_datetime = end
+                db_session.flush()
+        except IntegrityError as error:
+            raise WorkoutClockConflictError("precise clock belongs to another workout") from error
+
     def published(self, db_session: DbSession, event_record_id: UUID) -> WorkoutDetailGeneration | None:
         statement = select(WorkoutDetailGeneration).where(
             WorkoutDetailGeneration.event_record_id == event_record_id,

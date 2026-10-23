@@ -1,0 +1,297 @@
+"""Garmin's exact protocol uses native chunks, atomic revisions and pinned reads."""
+
+import hashlib
+import json
+from datetime import datetime, timedelta, timezone
+from uuid import uuid4
+
+import pytest
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+from starlette.testclient import TestClient
+
+from app.config import settings
+from app.models import (
+    DataSource,
+    GarminPersonalRecord,
+    WorkoutDetailGeneration,
+    WorkoutRecorderSnapshot,
+    WorkoutStreamManifest,
+)
+from app.schemas.enums import ProviderName, SeriesType
+from app.schemas.model_crud.activities.data_point_series import TimeSeriesSampleCreate
+from app.schemas.workout_owned_detail.recorder import RecorderEntry
+from app.services.providers.garmin.personal_normalizer import normalize_personal_fit
+from app.services.workout_owned_detail import garmin_publication as publication
+from app.services.workout_owned_detail.garmin_publication import GarminFitSpool, publish_garmin_generation
+from tests.factories import ApiKeyFactory, DataSourceFactory, EventRecordFactory, UserConnectionFactory, UserFactory
+from tests.fixtures.fit_builder import make_running_fit
+from tests.utils import api_key_headers
+
+START = datetime(2026, 10, 1, tzinfo=timezone.utc)
+
+
+@pytest.fixture(autouse=True)
+def enable_reads(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(settings, "workout_owned_detail_read_enabled", True)
+
+
+@pytest.fixture
+def recording(db: Session) -> tuple:
+    owner = UserFactory()
+    connection = UserConnectionFactory(user=owner, provider="garmin", auth_mode="personal_api", authorization_version=1)
+    source = DataSourceFactory(
+        user=owner, provider=ProviderName.GARMIN, user_connection_id=connection.id, source="Garmin"
+    )
+    record = EventRecordFactory(
+        data_source=source,
+        external_id="9001",
+        category="workout",
+        type="running",
+        start_datetime=START,
+        end_datetime=START + timedelta(seconds=20),
+        duration_seconds=16,
+    )
+    content = b"synthetic archived original"
+    archive = GarminPersonalRecord(
+        id=uuid4(),
+        user_id=owner.id,
+        endpoint="activity_files",
+        request_key="9001",
+        resource_key="9001",
+        activity_id=9001,
+        item_index=0,
+        observed_date=START.date(),
+        payload={"data": {"activityId": 9001}},
+        binary_payload=content,
+        content_hash=hashlib.sha256(content).hexdigest(),
+        fetched_at=START,
+    )
+    db.add(archive)
+    db.flush()
+    return owner, connection, record, archive
+
+
+def _publish(db: Session, recording: tuple, *, observations: int = 4) -> WorkoutDetailGeneration:
+    owner, _, record, archive = recording
+    samples = []
+    for index, seconds in enumerate((0, 5, 15, 20)[:observations]):
+        for metric, value in (
+            (SeriesType.heart_rate, 130 + index),
+            (SeriesType.latitude, 51 + index / 1000),
+            (SeriesType.longitude, -1 + index / 1000),
+            (SeriesType.elevation, 20 + index),
+        ):
+            samples.append(
+                TimeSeriesSampleCreate(
+                    id=uuid4(),
+                    user_id=owner.id,
+                    recorded_at=START + timedelta(seconds=seconds),
+                    value=value,
+                    series_type=metric,
+                )
+            )
+    entries = [
+        RecorderEntry(
+            section="session",
+            index=0,
+            data={
+                "kind": "session",
+                "index": 0,
+                "start_time": START.isoformat(),
+                "elapsed_seconds": 20,
+                "timer_seconds": 16,
+                "avg_heart_rate": 132,
+                "distance_meters": 100,
+            },
+        )
+    ]
+    for index, (seconds, event_type) in enumerate(((0, "start"), (8, "stop"), (12, "start"), (20, "stop_all"))):
+        entries.append(
+            RecorderEntry(
+                section="timer_event",
+                index=index,
+                data={
+                    "index": index,
+                    "event_type": event_type,
+                    "timestamp": (START + timedelta(seconds=seconds)).isoformat(),
+                },
+            )
+        )
+    with GarminFitSpool() as spool:
+        spool.ingest(samples)
+        spool.finish()
+        generation = publish_garmin_generation(
+            db,
+            record,
+            spool,
+            entries,
+            user_id=owner.id,
+            source_activity_id="9001",
+            fit_hash=archive.content_hash,
+            normalizer_version="4",
+        )
+    db.flush()
+    return generation
+
+
+def _base(prefix: str, recording: tuple) -> str:
+    return f"{prefix}/users/{recording[0].id}/events/workouts/{recording[2].id}"
+
+
+def test_shared_manifest_native_bytes_and_pause_route(
+    db: Session, recording: tuple, client: TestClient, api_v1_prefix: str
+) -> None:
+    generation = _publish(db, recording)
+    headers = api_key_headers(ApiKeyFactory().plain_key)
+    base = _base(api_v1_prefix, recording)
+    detail = client.get(base + "/detail", headers=headers)
+    assert detail.status_code == 200, detail.text
+    manifest = detail.json()
+    assert manifest["recorder"]["generation_id"] == str(generation.id)
+    assert manifest["recorder"]["capabilities"]["heart_rate"] == {"status": "available", "entry_count": 4}
+    assert manifest["recorder"]["capabilities"]["power"] == {"status": "absent", "entry_count": 0}
+    assert "lat" not in manifest["families"]["route"]
+    assert manifest["aggregates"]["avg_heart_rate_bpm"] == 132
+    response = client.get(base + "/route", headers=headers, params={"generation_id": str(generation.id)})
+    assert response.status_code == 200, response.text
+    assert response.json()["gap_count"] == 1
+    assert len(response.json()["parts"]) == 2
+    assert response.json()["relief_parts"][0][0]["altitude_m"] == 20
+    native = client.get(base + "/analytics/manifest", headers=headers)
+    assert native.status_code == 200, native.text
+    snapshot = native.json()
+    hr = next(entry for entry in snapshot["manifests"] if entry["metric"] == "heart_rate")
+    assert hr["sample_count"] == 4
+    page = client.get(
+        base + f"/analytics/manifests/{hr['manifest_id']}/chunks",
+        headers=headers,
+        params={
+            "generation_id": snapshot["generation"]["generation_id"],
+            "root_content_hash": snapshot["generation"]["root_content_hash"],
+            "manifest_receipt_hash": hr["manifest_receipt_hash"],
+        },
+    )
+    assert page.status_code == 200, page.text
+    chunk = page.json()["chunks"][0]
+    assert hashlib.sha256(chunk["raw_json"].encode()).hexdigest() == chunk["descriptor"]["checksum"]
+    assert json.loads(chunk["raw_json"])["value"] == [130, 131, 132, 133]
+
+
+def test_revision_replaces_removed_samples_and_rejects_old_pin(
+    db: Session, recording: tuple, client: TestClient, api_v1_prefix: str
+) -> None:
+    first = _publish(db, recording)
+    assert _publish(db, recording).id == first.id
+    recording[3].content_hash = hashlib.sha256(b"corrected").hexdigest()
+    db.flush()
+    second = _publish(db, recording, observations=1)
+    assert second.generation_number == 2
+    assert (
+        db.scalar(
+            select(WorkoutStreamManifest.sample_count).where(
+                WorkoutStreamManifest.generation_id == second.id, WorkoutStreamManifest.metric == "heart_rate"
+            )
+        )
+        == 1
+    )
+    assert (
+        db.scalar(select(WorkoutDetailGeneration.is_published).where(WorkoutDetailGeneration.id == first.id)) is False
+    )
+    headers = api_key_headers(ApiKeyFactory().plain_key)
+    stale = client.get(
+        _base(api_v1_prefix, recording) + "/route", headers=headers, params={"generation_id": str(first.id)}
+    )
+    assert stale.status_code == 409
+    assert stale.json()["detail"] == "evidence_generation_changed"
+
+
+def test_structure_pages_are_pinned_and_receipted(
+    db: Session, recording: tuple, client: TestClient, api_v1_prefix: str
+) -> None:
+    generation = _publish(db, recording)
+    headers = api_key_headers(ApiKeyFactory().plain_key)
+    base = _base(api_v1_prefix, recording)
+    first = client.get(base + "/structure", headers=headers, params={"limit": 1, "generation_id": str(generation.id)})
+    assert first.status_code == 200, first.text
+    page = first.json()["recorder"]
+    assert page["total_entries"] == 5
+    assert len(page["entries"]) == 1
+    assert page["next_cursor"] == 1
+    unpinned = client.get(base + "/structure", headers=headers, params={"cursor": page["next_cursor"]})
+    assert unpinned.status_code == 422
+    second = client.get(
+        base + "/structure",
+        headers=headers,
+        params={"limit": 1, "cursor": page["next_cursor"], "generation_id": str(generation.id)},
+    )
+    assert second.json()["recorder"]["entries"][0]["section"] == "timer_event"
+
+
+def test_new_raw_inputs_and_revoked_authorization_hide_old_generation(
+    db: Session, recording: tuple, client: TestClient, api_v1_prefix: str
+) -> None:
+    _publish(db, recording)
+    headers = api_key_headers(ApiKeyFactory().plain_key)
+    base = _base(api_v1_prefix, recording)
+    original_hash = recording[3].content_hash
+    recording[3].content_hash = hashlib.sha256(b"not projected yet").hexdigest()
+    db.flush()
+    assert client.get(base + "/detail", headers=headers).status_code == 404
+    recording[3].content_hash = original_hash
+    recording[1].authorization_version += 1
+    db.flush()
+    assert client.get(base + "/detail", headers=headers).status_code == 404
+    other = UserFactory()
+    assert client.get(base.replace(str(recording[0].id), str(other.id)) + "/detail", headers=headers).status_code == 404
+
+
+def test_failed_generation_keeps_previous_authority(
+    db: Session, recording: tuple, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first = _publish(db, recording)
+
+    def fail(*args: object, **kwargs: object) -> None:
+        raise ValueError("synthetic route failure")
+
+    def attempt() -> None:
+        with db.begin_nested():
+            recording[3].content_hash = hashlib.sha256(b"correction").hexdigest()
+            db.flush()
+            monkeypatch.setattr(publication, "_write_route", fail)
+            _publish(db, recording)
+
+    with pytest.raises(ValueError, match="synthetic route failure"):
+        attempt()
+    assert db.scalar(
+        select(WorkoutRecorderSnapshot.source_revision).where(WorkoutRecorderSnapshot.generation_id == first.id)
+    )
+
+
+def test_archived_fit_streams_through_normalizer_without_anonymous_source(db: Session, recording: tuple) -> None:
+    owner, _, record, archive = recording
+    start = datetime(2025, 6, 1, 8, tzinfo=timezone.utc)
+    record.start_datetime = start
+    record.end_datetime = start + timedelta(seconds=20)
+    record.duration_seconds = 20
+    content = make_running_fit()
+    archive.binary_payload = content
+    archive.content_hash = hashlib.sha256(content).hexdigest()
+    db.flush()
+    collector = []
+    counts = normalize_personal_fit(db, owner.id, "9001", content, projected_activity_ids=collector)
+    assert collector == ["9001"]
+    assert counts.inserted > 0
+    published = db.scalar(
+        select(WorkoutDetailGeneration).where(
+            WorkoutDetailGeneration.event_record_id == record.id, WorkoutDetailGeneration.is_published.is_(True)
+        )
+    )
+    assert published is not None
+    heart_rate = db.scalar(
+        select(WorkoutStreamManifest).where(
+            WorkoutStreamManifest.generation_id == published.id, WorkoutStreamManifest.metric == "heart_rate"
+        )
+    )
+    assert heart_rate.sample_count == 20
+    assert len(list(db.scalars(select(DataSource).where(DataSource.user_id == owner.id)))) == 1

@@ -31,7 +31,9 @@ def owner(monkeypatch: pytest.MonkeyPatch) -> UUID:
 @pytest.fixture
 def service(monkeypatch: pytest.MonkeyPatch) -> service_module.GarminPersonalService:
     service = service_module.GarminPersonalService()
-    monkeypatch.setattr(service_module, "get_redis_client", MagicMock())
+    redis = MagicMock()
+    redis.exists.return_value = False
+    monkeypatch.setattr(service_module, "get_redis_client", MagicMock(return_value=redis))
     repository = MagicMock()
 
     def archived(*args: Any, **kwargs: Any) -> list[SimpleNamespace]:
@@ -50,12 +52,22 @@ def service(monkeypatch: pytest.MonkeyPatch) -> service_module.GarminPersonalSer
 
     repository.archive.side_effect = archived
     repository.needs_projection.return_value = True
+    repository.replay_outcome.return_value = None
+    repository.replay_key.side_effect = lambda row, version, fingerprint: (
+        f"{row.id}:{row.content_hash}:{fingerprint}:{version}"
+    )
     monkeypatch.setattr(service_module, "personal_repository", repository)
     monkeypatch.setattr(service, "_connected", MagicMock())
     monkeypatch.setattr(service, "_fence", MagicMock())
     monkeypatch.setattr(service_module, "personal_access_token", MagicMock(return_value="test-bearer"))
     monkeypatch.setattr(service_module, "normalize_personal_page", MagicMock())
-    monkeypatch.setattr(service_module, "normalize_personal_fit", MagicMock())
+
+    def projected(*args: Any, **kwargs: Any) -> None:
+        kwargs["projected_activity_ids"].append(args[2])
+
+    monkeypatch.setattr(service_module, "normalize_personal_fit", MagicMock(side_effect=projected))
+    monkeypatch.setattr(service_module, "refresh_personal_activity_generations", MagicMock())
+    monkeypatch.setattr(service_module, "personal_original_input_fingerprint", MagicMock(return_value="b" * 64))
     return service
 
 
@@ -343,6 +355,7 @@ def archived_file(**changes: Any) -> SimpleNamespace:
         content_hash="a" * 64,
         binary_payload=b"private-original",
         payload={"data": {"activityId": "123"}},
+        observed_date=date(2024, 1, 2),
     )
     values.update(changes)
     return SimpleNamespace(**values)
@@ -353,6 +366,9 @@ def test_current_projection_receipt_skips_unchanged_normalization(
     owner: UUID,
 ) -> None:
     service_module.personal_repository.needs_projection.return_value = False
+    service_module.personal_repository.projection_receipt.return_value = SimpleNamespace(
+        input_fingerprint="b" * 64, source_activity_ids=["123"]
+    )
     assert service._project_rows(MagicMock(), owner, "activity_files", [archived_file()]) == 0
     service_module.normalize_personal_fit.assert_not_called()
     service_module.personal_repository.mark_projected.assert_not_called()
@@ -381,6 +397,27 @@ def test_json_projection_only_receives_changed_unreceipted_resources(
     service_module.personal_repository.mark_projected.assert_called_once_with(
         db, [changed], service_module.NORMALIZER_VERSION
     )
+
+
+def test_activity_metadata_rebuilds_original_before_receipting_json(
+    service: service_module.GarminPersonalService,
+    owner: UUID,
+) -> None:
+    db = MagicMock()
+    row = archived_file(endpoint="activity_workouts")
+    service._project_rows(db, owner, "activity_workouts", [row])
+    service_module.refresh_personal_activity_generations.assert_called_once_with(db, owner, ["123"])
+    service_module.personal_repository.mark_projected.assert_called_once()
+
+
+def test_failed_metadata_rebuild_leaves_json_unreceipted_for_retry(
+    service: service_module.GarminPersonalService,
+    owner: UUID,
+) -> None:
+    service_module.refresh_personal_activity_generations.side_effect = TimeoutError("Garmin parse deadline exceeded")
+    with pytest.raises(TimeoutError):
+        service._project_rows(MagicMock(), owner, "activity", [archived_file(endpoint="activity")])
+    service_module.personal_repository.mark_projected.assert_not_called()
 
 
 def test_saved_file_replay_uses_private_bytes_and_only_actual_projected_child_ids(
@@ -413,10 +450,234 @@ def test_saved_file_replay_is_bounded_and_resumable(
     first, second = archived_file(), archived_file()
     service_module.personal_repository.saved_files.return_value = [first, second]
     service_module.personal_repository.needs_projection.return_value = False
+    service_module.personal_repository.projection_receipt.return_value = SimpleNamespace(
+        input_fingerprint="b" * 64, source_activity_ids=["123"]
+    )
     result = service.replay_saved_files(MagicMock(), owner, limit=1)
     assert result.skipped == 1
     assert result.has_more
     assert result.next_cursor == first.id
+
+
+def test_replay_persists_terminal_fingerprint_and_continues_after_bad_original(
+    service: service_module.GarminPersonalService,
+    owner: UUID,
+) -> None:
+    bad, good = archived_file(), archived_file()
+    repo = service_module.personal_repository
+    repo.saved_files.return_value = [bad, good]
+
+    def normalize(*args: Any, **kwargs: Any) -> None:
+        if args[3] == bad.binary_payload:
+            raise ValueError("Malformed Garmin FIT")
+        kwargs["projected_activity_ids"].append(args[2])
+
+    good.binary_payload = b"good-original"
+    service_module.normalize_personal_fit.side_effect = normalize
+    db = MagicMock()
+    result = service.replay_saved_files(db, owner)
+    assert result.failed == result.processed == 1
+    assert result.oldest_processed_date == date(2024, 1, 2)
+    assert not result.has_more
+    outcomes = repo.outcome.call_args_list
+    assert outcomes[0].args[3:6] == (
+        "replay",
+        f"{bad.id}:{bad.content_hash}:{'b' * 64}:{service_module.NORMALIZER_VERSION}",
+        "malformed",
+    )
+    assert outcomes[1].args[5] == "processed"
+    assert repo.mark_projected.call_count == 1
+    assert db.expire.call_count == 2
+
+
+def test_replay_reports_timeout_separately_and_never_receipts_failed_projection(
+    service: service_module.GarminPersonalService,
+    owner: UUID,
+) -> None:
+    service_module.personal_repository.saved_files.return_value = [archived_file()]
+    service_module.normalize_personal_fit.side_effect = TimeoutError("Garmin FIT parse deadline exceeded")
+    result = service.replay_saved_files(MagicMock(), owner)
+    assert result.failed == 1
+    assert service_module.personal_repository.outcome.call_args.args[5] == "timed_out"
+    service_module.personal_repository.mark_projected.assert_not_called()
+
+
+def test_no_exact_publication_target_is_terminal_unsupported_without_success_receipt(
+    service: service_module.GarminPersonalService,
+    owner: UUID,
+) -> None:
+    service_module.personal_repository.saved_files.return_value = [archived_file()]
+    service_module.normalize_personal_fit.side_effect = None
+    result = service.replay_saved_files(MagicMock(), owner)
+    assert result.unsupported == 1
+    assert result.processed == 0
+    assert result.skipped == 0
+    assert result.failed == 0
+    assert not result.has_more
+    outcome = service_module.personal_repository.outcome.call_args
+    assert outcome.args[5] == "unsupported"
+    assert outcome.kwargs["record_count"] == 0
+    service_module.personal_repository.mark_projected.assert_not_called()
+
+
+def test_unsupported_fingerprint_requires_explicit_retry_and_can_then_publish(
+    service: service_module.GarminPersonalService,
+    owner: UUID,
+) -> None:
+    service_module.personal_repository.saved_files.return_value = [archived_file()]
+    service_module.personal_repository.replay_outcome.return_value = SimpleNamespace(
+        status="unsupported", error_code="UnsupportedPersonalOriginalError"
+    )
+    terminal = service.replay_saved_files(MagicMock(), owner)
+    assert terminal.unsupported == 1
+    assert terminal.processed == 0
+    service_module.normalize_personal_fit.assert_not_called()
+    service_module.personal_repository.outcome.assert_not_called()
+    retried = service.replay_saved_files(MagicMock(), owner, retry_failed=True)
+    assert retried.processed == 1
+    assert retried.unsupported == 0
+    assert service_module.personal_repository.outcome.call_args.args[5] == "processed"
+
+
+def test_empty_target_projection_receipt_cannot_skip_current_input(
+    service: service_module.GarminPersonalService,
+    owner: UUID,
+) -> None:
+    service_module.personal_repository.projection_receipt.return_value = SimpleNamespace(
+        input_fingerprint="b" * 64, source_activity_ids=[]
+    )
+    service_module.personal_repository.needs_projection.return_value = False
+    service_module.normalize_personal_fit.side_effect = None
+    with pytest.raises(service_module.UnsupportedPersonalOriginalError):
+        service._project_rows(MagicMock(), owner, "activity_files", [archived_file()])
+    service_module.personal_repository.mark_projected.assert_not_called()
+
+
+def test_unsupported_original_advances_live_history_without_reporting_success(
+    service: service_module.GarminPersonalService,
+    owner: UUID,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    row = checkpoint("activity_files")
+    service_module.personal_repository.next_activity_id.return_value = "123"
+    service_module.normalize_personal_fit.side_effect = None
+    client = MagicMock()
+    client.download_activity.return_value = b"valid-but-unmatched-original"
+    monkeypatch.setattr(service_module, "personal_client", MagicMock(return_value=client))
+    service._step(MagicMock(), owner, row)
+    assert row.cursor == "123"
+    assert row.status == "pending"
+    assert service_module.personal_repository.outcome.call_count == 1
+    assert service_module.personal_repository.outcome.call_args.args[5] == "unsupported"
+    service_module.personal_repository.mark_projected.assert_not_called()
+
+
+def test_replay_yields_to_live_sync_without_loading_originals(
+    service: service_module.GarminPersonalService,
+    owner: UUID,
+) -> None:
+    service_module.get_redis_client.return_value.exists.return_value = True
+    result = service.replay_saved_files(MagicMock(), owner)
+    assert result.deferred
+    assert result.has_more
+    service_module.personal_repository.saved_files.assert_not_called()
+    service_module.normalize_personal_fit.assert_not_called()
+
+
+def test_replay_resume_does_not_require_client_cursor(
+    service: service_module.GarminPersonalService,
+    owner: UUID,
+) -> None:
+    service_module.personal_repository.saved_files.return_value = []
+    db = MagicMock()
+    service.replay_saved_files(db, owner)
+    service_module.personal_repository.saved_files.assert_called_once_with(db, owner, 101, None)
+
+
+def test_completed_composite_fingerprint_never_loads_or_rewrites_original(
+    service: service_module.GarminPersonalService,
+    owner: UUID,
+) -> None:
+    row = archived_file()
+    service_module.personal_repository.saved_files.return_value = [row]
+    service_module.personal_repository.replay_outcome.return_value = SimpleNamespace(status="processed")
+    result = service.replay_saved_files(MagicMock(), owner)
+    assert result.skipped == 1
+    service_module.normalize_personal_fit.assert_not_called()
+    service_module.personal_repository.outcome.assert_not_called()
+
+
+def test_changed_composite_input_reopens_original_with_unchanged_fit_bytes(
+    service: service_module.GarminPersonalService,
+    owner: UUID,
+) -> None:
+    row = archived_file()
+    service_module.personal_repository.saved_files.return_value = [row]
+    service_module.personal_original_input_fingerprint.return_value = "c" * 64
+    service_module.personal_repository.projection_receipt.return_value = SimpleNamespace(
+        input_fingerprint="b" * 64, source_activity_ids=["123"]
+    )
+    service_module.personal_repository.needs_projection.return_value = False
+    result = service.replay_saved_files(MagicMock(), owner)
+    assert result.processed == 1
+    assert service_module.personal_repository.replay_outcome.call_args.args[2] == (
+        f"{row.id}:{row.content_hash}:{'c' * 64}:{service_module.NORMALIZER_VERSION}"
+    )
+    assert service_module.personal_repository.mark_projected.call_args.kwargs["input_fingerprint"] == "c" * 64
+
+
+def test_missing_originals_fetch_all_history_and_archive_without_projection(
+    service: service_module.GarminPersonalService,
+    owner: UUID,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    old = archived_file(endpoint="activities", observed_date=date(2019, 1, 1))
+    repo = service_module.personal_repository
+    repo.missing_originals.return_value = [old]
+    client = MagicMock()
+    client.download_activity.return_value = b"original"
+    monkeypatch.setattr(service_module, "personal_client", MagicMock(return_value=client))
+    result = service.fetch_missing_originals(MagicMock(), owner)
+    assert result.downloaded == 1
+    assert not result.has_more
+    assert repo.archive.call_args.args[5] == date(2019, 1, 1)
+    client.download_activity.assert_called_once_with("123", "test-bearer")
+    service_module.normalize_personal_fit.assert_not_called()
+
+
+def test_unavailable_original_does_not_end_older_history(
+    service: service_module.GarminPersonalService,
+    owner: UUID,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = service_module.personal_repository
+    repo.missing_originals.return_value = [archived_file(), archived_file(activity_id=122)]
+    client = MagicMock()
+    client.download_activity.side_effect = [GarminPersonalError(404), b"older-original"]
+    monkeypatch.setattr(service_module, "personal_client", MagicMock(return_value=client))
+    result = service.fetch_missing_originals(MagicMock(), owner)
+    assert result.unavailable == result.downloaded == 1
+    assert not result.has_more
+    assert repo.outcome.call_args_list[0].args[3:6] == (
+        "originals",
+        f"123:{service_module.NORMALIZER_VERSION}",
+        "unavailable",
+    )
+
+
+def test_missing_original_throttle_leaves_file_pending_and_preserves_retry_after(
+    service: service_module.GarminPersonalService,
+    owner: UUID,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service_module.personal_repository.missing_originals.return_value = [archived_file()]
+    client = MagicMock()
+    client.download_activity.side_effect = GarminPersonalError(429, retry_after="90")
+    monkeypatch.setattr(service_module, "personal_client", MagicMock(return_value=client))
+    result = service.fetch_missing_originals(MagicMock(), owner)
+    assert result.has_more
+    assert result.retry_after == 90
+    service_module.personal_repository.outcome.assert_not_called()
 
 
 def test_successful_private_file_receipt_exposes_pull_revision_and_exact_targets(

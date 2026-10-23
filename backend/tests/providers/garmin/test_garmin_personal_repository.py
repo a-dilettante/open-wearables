@@ -118,7 +118,7 @@ def projection_metadata(raw_hash: str, version: str = "3") -> dict[str, str | li
 
 def test_matching_hash_and_version_required_for_projection_skip() -> None:
     repo = GarminPersonalRepository()
-    row = SimpleNamespace(content_hash="a" * 64, payload={"data": {}})
+    row = SimpleNamespace(endpoint="activity_files", content_hash="a" * 64, payload={"data": {}})
     assert repo.needs_projection(row, "3")
     row.payload["projection"] = projection_metadata(row.content_hash, "2")
     assert repo.needs_projection(row, "3")
@@ -132,7 +132,11 @@ def test_unchanged_original_retains_receipt_but_changed_bytes_clear_it() -> None
     repo = GarminPersonalRepository()
     raw_hash = sha256(b"first-original").hexdigest()
     payload = {"activityId": 42, "calendarDate": "2025-01-01"}
-    row = SimpleNamespace(content_hash=raw_hash, payload={"data": payload, "projection": projection_metadata(raw_hash)})
+    row = SimpleNamespace(
+        endpoint="activity_files",
+        content_hash=raw_hash,
+        payload={"data": payload, "projection": projection_metadata(raw_hash)},
+    )
     db = MagicMock()
     db.query.return_value.filter_by.return_value.one_or_none.return_value = row
     repo.archive(db, uuid4(), "activity_files", "42", [payload], date(2025, 1, 1), b"first-original")
@@ -144,12 +148,31 @@ def test_unchanged_original_retains_receipt_but_changed_bytes_clear_it() -> None
 
 def test_failed_canonical_commit_cannot_create_projection_receipt() -> None:
     repo = GarminPersonalRepository()
-    row = SimpleNamespace(content_hash="a" * 64, payload={"data": {}})
+    row = SimpleNamespace(endpoint="hrv", content_hash="a" * 64, payload={"data": {}})
     db = MagicMock()
     db.commit.side_effect = RuntimeError("canonical commit failed")
     with pytest.raises(RuntimeError):
         repo.mark_projected(db, [row], "3")
     assert "projection" not in row.payload
+
+
+def test_original_projection_requires_nonempty_exact_targets_before_commit() -> None:
+    repo = GarminPersonalRepository()
+    row = SimpleNamespace(endpoint="activity_files", content_hash="a" * 64, payload={"data": {}})
+    db = MagicMock()
+    with pytest.raises(ValueError, match="exact workout targets"):
+        repo.mark_projected(db, [row], "4", source_activity_ids=[])
+    db.commit.assert_not_called()
+    assert "projection" not in row.payload
+
+
+def test_old_empty_target_original_receipt_is_not_projection_authority() -> None:
+    repo = GarminPersonalRepository()
+    metadata = projection_metadata("a" * 64, "4")
+    metadata["source_activity_ids"] = []
+    row = SimpleNamespace(endpoint="activity_files", content_hash="a" * 64, payload={"projection": metadata})
+    assert repo.projection_receipt(row) is None
+    assert repo.needs_projection(row, "4")
 
 
 @pytest.mark.parametrize("status", [ConnectionStatus.REVOKED, ConnectionStatus.EXPIRED])

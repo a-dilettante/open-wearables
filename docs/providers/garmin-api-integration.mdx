@@ -66,7 +66,22 @@ Archived responses keep a private projection receipt containing the successfully
 
 For `activity_files`, authenticated record reads additionally expose `source_revision`, `source_revision_at` and `source_activity_ids`. The revision uses `garmin-personal:3:<raw-sha256>`. Target IDs include only the direct activity or child legs that were actually projected, so ambiguous multisport matches cannot claim fresh child detail.
 
-Operators can reprocess privately stored originals after a parser update without downloading Garmin files again:
+Operators can run the durable all-history upgrade in the foreground after verifying source and schema changes. From `backend/`, first inspect the inventory, then run a bounded upgrade:
+
+```bash
+uv run python -m scripts.replay_garmin_personal_history --user-id "$GARMIN_PERSONAL_OWNER_ID" --dry-run
+uv run python -m scripts.replay_garmin_personal_history --user-id "$GARMIN_PERSONAL_OWNER_ID" --max-seconds 300
+```
+
+The command fills missing originals from the existing Personal activity inventory, including activities before the wellness history floor, and replays saved originals latest first. Use `--saved-only` to avoid Garmin downloads. It runs one parser call at a time, scans metadata without loading batches of binary archives, and yields to queued live ingestion. A throttle ends the current command with Garmin's `retry_after` so it can be resumed later.
+
+FIT parsing has a cooperative 30-second deadline per file. For a known valid long recording, explicitly admit up to 300 seconds with `--per-file-timeout 120`; combine it with `--retry-failed` to retry an earlier timeout. `--max-seconds` is checked between batches, and an in-flight file finishes or reaches its own deadline before the command exits.
+
+Rerun the same command to resume. Durable per-file outcomes bind the original record ID, raw SHA256, contributing archive/mapping fingerprint and normalizer version; identical successful fingerprints are skipped. Metadata changes can therefore reopen a file even when its FIT bytes are unchanged. Failed, malformed, timed-out and unsupported files retain separate terminal outcomes without successful projection receipts. An original with no exact owned workout target is `unsupported`, never a successful publication; ambiguous multisport mappings cannot earn a success receipt. An unavailable original is recorded per activity and does not end older history. Use `--retry-failed` to explicitly retry current-version terminal errors; a changed composite fingerprint also reopens the file automatically.
+
+An atomic owner/version checkpoint defaults to `/tmp/garmin-personal-history-<owner>-<version>.json`; use `--checkpoint /persistent/path/replay.json` when the cursor must survive container replacement. The checkpoint retains the download/replay phase and latest-first scan cursor. `--rescan` starts a new scan while keeping every existing fingerprint outcome. A completed checkpoint also starts a fresh scan on the next invocation. The final JSON reports include saved and never-attempted raw original counts, missing/unavailable downloads, latest terminal replay counts, the oldest successful date, and the checkpoint phase. Exact composite freshness is established by a completed metadata scan, rather than inferred from the raw-original count alone.
+
+For a single bounded saved-file replay from Python:
 
 ```python
 from uuid import UUID
@@ -79,7 +94,7 @@ with SessionLocal() as db:
     print(result.model_dump_json())  # Counts, safe failure codes and the next cursor only.
 ```
 
-Replay holds the same owner mutex as ingestion and connection changes. Continue with `after_id=result.next_cursor` while `has_more` is true; each call processes at most 100 archived files and yields between files after a bounded time budget. Current successful receipts are skipped, failed projections receive no successful receipt, and no Garmin token or download request is issued. A busy worker returns 409 so the operator can retry after the current batch.
+Replay holds the same owner mutex as ingestion and connection changes. Call again while `has_more` is true; durable outcomes make an explicit cursor unnecessary. `after_id=result.next_cursor` can narrow an explicit scan. Each call handles at most 100 archived files and yields between files after a bounded time budget. Current successful receipts are skipped, failed projections receive no successful receipt, and this saved-file method issues no Garmin token or download request. A busy worker or queued live sync returns `deferred=true` with `retry_after` so the operator can retry shortly.
 
 ### Dedicated sync and status
 
@@ -100,7 +115,7 @@ All routes below require `X-Open-Wearables-API-Key`, are restricted to the confi
 
 To retry selected failed endpoints after correcting an integration issue, POST `/sync` with `{"historical": true, "retry_endpoints": ["steps", "stress"]}`. This preserves completed work and other endpoint failures; regular scheduled sync does not retry known failed requests indefinitely. Earlier failed window attempts remain in the audit as superseded when explicitly retried.
 
-`/coverage` exposes checkpoint statuses `pending`, `running`, `complete`, `unavailable` and `failed`. Window counts (`successful_windows`, `empty_windows`, `unavailable_windows`, `failed_windows`) preserve gaps even after the scan advances. Treat `complete` as scan completion and inspect those counts when assessing actual availability. `active` means pending/running checkpoints remain. Missing credentials/owner binding return 404, a disconnected sync returns 409, and invalid connect credentials return 400.
+`/coverage` exposes checkpoint statuses `pending`, `running`, `complete`, `unavailable` and `failed`. Window counts (`successful_windows`, `empty_windows`, `unavailable_windows`, `failed_windows`, `unsupported_windows`) preserve gaps even after the scan advances. Unsupported originals advance the activity scan without counting a successful window. Treat `complete` as scan completion and inspect those counts when assessing actual availability. `active` means pending/running checkpoints remain. Missing credentials/owner binding return 404, a disconnected sync returns 409, and invalid connect credentials return 400.
 
 OW respects Garmin's `Retry-After` for HTTP 429 and retains transient HTTP 5xx work for retry. No fixed Personal request quota is assumed here. Failed projection leaves the original response archived and its checkpoint retryable; it is not reported as a successful canonical import.
 

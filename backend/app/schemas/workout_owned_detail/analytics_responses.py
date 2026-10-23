@@ -13,12 +13,15 @@ from app.schemas.workout_owned_detail.constants import (
     MAX_UNCOMPRESSED_CHUNK_BYTES,
 )
 from app.schemas.workout_owned_detail.manifest import OwnedDetailModel, StreamCoverage, StreamGap, require_finite
+from app.schemas.workout_owned_detail.recorder import GARMIN_METRICS
 
 CONTRACT_NAME = "workout-analytics-evidence-v1"
 CONTRACT_VERSION = "1.0.0"
 MAX_ANALYTICS_MANIFESTS = 64
 MAX_PAGE_CHUNKS = 4
-NATIVE_METRICS = frozenset({"heart_rate", "speed", "cadence", "power", "elevation", "distance", "grade"})
+NATIVE_METRICS = frozenset(
+    {"heart_rate", "speed", "cadence", "power", "elevation", "distance", "grade"} | GARMIN_METRICS
+)
 Digest = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
 
 
@@ -92,7 +95,7 @@ class AnalyticsManifestEntry(OwnedDetailModel):
     source_type_identifier: str = Field(min_length=1, max_length=100)
     axis: Literal["point", "interval"]
     value_semantics: Literal["point_observation", "unknown"]
-    cadence_convention: Literal["unknown"]
+    cadence_convention: Literal["unknown", "cycles_per_minute"]
     availability: Literal["available", "partial"]
     schema_version: Literal[1]
     content_hash: Digest

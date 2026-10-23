@@ -44,6 +44,7 @@ from app.schemas.workout_owned_detail import (
     WorkoutStreamsResponse,
     WorkoutStructureResponse,
 )
+from app.schemas.workout_owned_detail.recorder import RECORDER_PAGE_LIMIT, RECORDER_SECTIONS
 from app.services import ApiKeyDep
 from app.services.workout_owned_detail.reads import (
     ResolvedOwnedDetail,
@@ -79,10 +80,14 @@ _RESPONSES: dict[int | str, dict] = {
 }
 
 
-def _resolve(db_session: DbSession, user_id: UUID, event_record_id: UUID) -> ResolvedOwnedDetail:
+def _resolve(
+    db_session: DbSession, user_id: UUID, event_record_id: UUID, generation_id: UUID | None = None
+) -> ResolvedOwnedDetail:
     resolved = owned_detail_read_service.resolve(db_session, user_id, event_record_id)
     if resolved is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=_NOT_FOUND)
+    if generation_id is not None and resolved.generation.id != generation_id:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="evidence_generation_changed")
     return resolved
 
 
@@ -217,9 +222,10 @@ def get_workout_owned_streams(
         ),
     ] = "heart_rate",
     source_provider: Annotated[
-        Literal["strava"] | None,
+        Literal["strava", "garmin"] | None,
         Query(description="Restrict each requested metric to one exact-workout provider generation."),
     ] = None,
+    generation_id: UUID | None = None,
     max_points: Annotated[
         int,
         Query(
@@ -245,7 +251,7 @@ def get_workout_owned_streams(
     published stream is simply absent from `streams`; `/detail` reports
     availability.
     """
-    resolved = _resolve(db, user_id, event_record_id)
+    resolved = _resolve(db, user_id, event_record_id, generation_id)
     requested = _parse_metrics(metrics)
     budget = _bounded(max_points, STREAM_MAX_POINTS_MIN, STREAM_MAX_POINTS_CAP)
     etag = build_etag(
@@ -297,6 +303,7 @@ def get_workout_owned_route(
     response: Response,
     db: DbSession,
     _api_key: ApiKeyDep,
+    generation_id: UUID | None = None,
     max_points: Annotated[
         int,
         Query(
@@ -322,7 +329,7 @@ def get_workout_owned_route(
     missing route never fails the workout or its other families, and no route is
     ever fabricated for an indoor session.
     """
-    resolved = _resolve(db, user_id, event_record_id)
+    resolved = _resolve(db, user_id, event_record_id, generation_id)
     budget = _bounded(max_points, ROUTE_MAX_POINTS_MIN, ROUTE_MAX_POINTS_CAP)
     etag = build_etag(resolved, "route", f"clock=2&max_points={budget}", db)
     resolved = completion_resolution(resolved)
@@ -350,6 +357,10 @@ def get_workout_owned_structure(
     response: Response,
     db: DbSession,
     _api_key: ApiKeyDep,
+    generation_id: UUID | None = None,
+    section: str | None = None,
+    cursor: int = 0,
+    limit: int = RECORDER_PAGE_LIMIT,
 ) -> WorkoutStructureResponse | Response:
     """Recorder-provided events and activities for one workout.
 
@@ -367,8 +378,15 @@ def get_workout_owned_structure(
     Both families are bounded at ingest, so they are returned whole rather than
     paginated.
     """
-    resolved = _resolve(db, user_id, event_record_id)
-    etag = build_etag(resolved, "structure", "", db)
+    if section is not None and section not in RECORDER_SECTIONS:
+        raise HTTPException(422, "unknown_recorder_section")
+    if cursor < 0 or not 1 <= limit <= RECORDER_PAGE_LIMIT:
+        raise HTTPException(422, "recorder_page_out_of_range")
+    if cursor and generation_id is None:
+        raise HTTPException(422, "recorder_generation_required")
+    resolved = _resolve(db, user_id, event_record_id, generation_id)
+    params = f"section={section or ''}&cursor={cursor}&limit={limit}"
+    etag = build_etag(resolved, "structure", params, db)
     resolved = completion_resolution(resolved)
 
     cached = _not_modified(
@@ -377,10 +395,10 @@ def get_workout_owned_structure(
         allow_not_modified=not has_ineligible_strava_component(db, resolved, "structure"),
     )
     if cached is not None:
-        _fence_response(db, resolved, "structure", "", etag)
+        _fence_response(db, resolved, "structure", params, etag)
         return cached
 
-    body = owned_detail_read_service.structure(db, resolved)
-    _fence_response(db, resolved, "structure", "", etag)
+    body = owned_detail_read_service.structure(db, resolved, section=section, cursor=cursor, limit=limit)
+    _fence_response(db, resolved, "structure", params, etag)
     _apply(response, etag)
     return body
