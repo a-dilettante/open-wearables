@@ -8,8 +8,22 @@
 # 5432 internally. That mismatch crash-loops svix-server on `PoolTimedOut`.
 #
 # Pin the Svix DSN to the internal container port (5432) so outgoing webhooks work.
+# Keep the ingest dependencies with the API across Docker Desktop restarts.
+# The upstream defaults leave the database, queue and workers stopped after a
+# daemon restart, while the API starts alone and cannot resolve its dependencies.
 services:
+  db:
+    restart: unless-stopped
+  redis:
+    restart: unless-stopped
+  app:
+    restart: unless-stopped
+  celery-worker:
+    restart: unless-stopped
+  celery-beat:
+    restart: unless-stopped
   svix-server:
+    restart: unless-stopped
     environment:
       SVIX_DB_DSN: "postgresql://open-wearables:open-wearables@db:5432/svix"
       # Svix blocks delivery to private IP ranges (SSRF guard) by default. Circle's
