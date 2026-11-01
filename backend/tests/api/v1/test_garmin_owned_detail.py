@@ -1,11 +1,13 @@
 """Garmin's exact protocol uses native chunks, atomic revisions and pinned reads."""
 
 import hashlib
+import io
 import json
 import struct
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from uuid import UUID, uuid4
+from zipfile import ZipFile, ZipInfo
 
 import pytest
 from sqlalchemy import select
@@ -22,6 +24,7 @@ from app.models import (
     WorkoutRouteManifest,
     WorkoutStreamManifest,
 )
+from app.repositories.garmin_personal_repository import personal_repository
 from app.schemas.enums import ProviderName, SeriesType
 from app.schemas.model_crud.activities.data_point_series import TimeSeriesSampleCreate
 from app.schemas.workout_owned_detail import manifest as recorder_schema_limits
@@ -30,8 +33,10 @@ from app.schemas.workout_owned_detail.recorder_hash import recorder_digest
 from app.services.fit_parser import parse_fit_file
 from app.services.providers.garmin.personal_errors import UnsupportedPersonalOriginalError
 from app.services.providers.garmin.personal_normalizer import normalize_personal_fit
+from app.services.providers.garmin.personal_service import GarminPersonalService
 from app.services.workout_owned_detail import garmin_publication as publication
 from app.services.workout_owned_detail.garmin_publication import GarminFitSpool, publish_garmin_generation
+from app.services.workout_owned_detail.reads import owned_detail_read_service
 from scripts import repair_garmin_recorder_hashes as repair_command
 from tests.factories import ApiKeyFactory, DataSourceFactory, EventRecordFactory, UserConnectionFactory, UserFactory
 from tests.fixtures.fit_builder import (
@@ -314,6 +319,54 @@ def test_archived_fit_streams_through_normalizer_without_anonymous_source(db: Se
     )
     assert heart_rate.sample_count == 20
     assert len(list(db.scalars(select(DataSource).where(DataSource.user_id == owner.id)))) == 1
+
+
+def _garmin_download(fit: bytes, entry_time: tuple[int, int, int, int, int, int]) -> bytes:
+    """Garmin wraps each download in a fresh ZIP stamped with the download time."""
+    buffer = io.BytesIO()
+    with ZipFile(buffer, "w") as archive:
+        archive.writestr(ZipInfo("9001_ACTIVITY.fit", date_time=entry_time), fit)
+    return buffer.getvalue()
+
+
+def test_redownloaded_zip_of_same_fit_publishes_no_new_generation(db: Session, recording: tuple) -> None:
+    owner, _, record, archive = recording
+    start = datetime(2025, 6, 1, 8, tzinfo=timezone.utc)
+    record.start_datetime = start
+    record.end_datetime = start + timedelta(seconds=20)
+    record.duration_seconds = 20
+    file_payload = {"activityId": "9001", "format": "original_zip"}
+    archive.resource_key = personal_repository.resource_key("activity_files", file_payload, START.date())
+    db.flush()
+    service = GarminPersonalService()
+
+    def download(content: bytes) -> None:
+        rows = personal_repository.archive(
+            db, owner.id, "activity_files", "9001", [file_payload], START.date(), content
+        )
+        service._project_rows(db, owner.id, "activity_files", rows)
+
+    def generations() -> list[WorkoutDetailGeneration]:
+        return list(
+            db.scalars(select(WorkoutDetailGeneration).where(WorkoutDetailGeneration.event_record_id == record.id))
+        )
+
+    first_download = _garmin_download(make_running_fit(), (2026, 10, 31, 18, 47, 6))
+    second_download = _garmin_download(make_running_fit(), (2026, 10, 31, 18, 52, 8))
+    assert first_download != second_download
+
+    download(first_download)
+    download(second_download)
+
+    assert len(generations()) == 1
+    assert archive.binary_payload == first_download
+    assert archive.content_hash == hashlib.sha256(first_download).hexdigest()
+    assert owned_detail_read_service.resolve(db, owner.id, record.id) is not None
+
+    download(_garmin_download(make_running_fit(n_records=19), (2026, 10, 31, 18, 57, 8)))
+
+    assert len(generations()) == 2
+    assert owned_detail_read_service.resolve(db, owner.id, record.id) is not None
 
 
 @pytest.mark.parametrize("sport", [1, 2], ids=["running", "cycling"])

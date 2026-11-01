@@ -7,12 +7,10 @@ interpreted as generic measurements or silently become coaching preferences.
 import hashlib
 import io
 from bisect import bisect_right
-from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import PurePosixPath
-from typing import BinaryIO
 from uuid import UUID, uuid4
 from zipfile import ZipFile, is_zipfile
 
@@ -60,11 +58,9 @@ from app.services.workout_owned_detail.garmin_publication import (
     validate_numeric_recorder_repair,
 )
 from app.utils.dates import offset_to_iso
+from app.utils.garmin_original import MAX_ARCHIVE_MEMBERS, MAX_EXTRACTED_BYTES, iter_personal_fit_files
 
 NORMALIZER_VERSION = "4"
-
-MAX_EXTRACTED_BYTES = 128 * 1024 * 1024
-MAX_ARCHIVE_MEMBERS = 64
 
 
 @dataclass
@@ -882,31 +878,6 @@ def _save_personal_fit_leg(
         fields["power_zones"] = parsed.power_zones.model_dump(mode="json")
     EventRecordDetailRepository(EventRecordDetail).update_workout_fields(db, record.id, fields)
     return counts
-
-
-def iter_personal_fit_files(content: bytes) -> Iterator[BinaryIO]:
-    """Stream one validated archive member; reject ambiguous activity originals."""
-    if not is_zipfile(io.BytesIO(content)):
-        if len(content) > MAX_EXTRACTED_BYTES:
-            raise ValueError("Garmin FIT exceeds extraction limit")
-        with io.BytesIO(content) as stream:
-            yield stream
-        return
-    with ZipFile(io.BytesIO(content)) as archive:
-        members = archive.infolist()
-        if len(members) > MAX_ARCHIVE_MEMBERS or sum(member.file_size for member in members) > MAX_EXTRACTED_BYTES:
-            raise ValueError("Garmin archive exceeds extraction limits")
-        fits = []
-        for member in members:
-            path = PurePosixPath(member.filename)
-            if path.is_absolute() or ".." in path.parts or "\\" in member.filename:
-                raise ValueError("Garmin archive contains an unsafe member path")
-            if not member.is_dir() and path.suffix.lower() == ".fit":
-                fits.append(member)
-        if len(fits) != 1:
-            raise ValueError("Garmin original must contain exactly one activity FIT")
-        with archive.open(fits[0]) as stream:
-            yield stream
 
 
 def normalize_personal_fit(

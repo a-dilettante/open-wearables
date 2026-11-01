@@ -2,9 +2,11 @@
 
 from datetime import date, datetime, timezone
 from hashlib import sha256
+from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 from uuid import uuid4
+from zipfile import ZipFile
 
 import pytest
 
@@ -134,6 +136,7 @@ def test_unchanged_original_retains_receipt_but_changed_bytes_clear_it() -> None
     payload = {"activityId": 42, "calendarDate": "2025-01-01"}
     row = SimpleNamespace(
         endpoint="activity_files",
+        binary_payload=b"first-original",
         content_hash=raw_hash,
         payload={"data": payload, "projection": projection_metadata(raw_hash)},
     )
@@ -144,6 +147,25 @@ def test_unchanged_original_retains_receipt_but_changed_bytes_clear_it() -> None
     repo.archive(db, uuid4(), "activity_files", "42", [payload], date(2025, 1, 1), b"changed-original")
     assert "projection" not in row.payload
     assert repo.needs_projection(row, "3")
+
+
+def test_unreadable_original_is_archived_as_changed_bytes() -> None:
+    repo = GarminPersonalRepository()
+    buffer = BytesIO()
+    with ZipFile(buffer, "w") as archive:
+        archive.writestr("one.fit", b"fit")
+        archive.writestr("two.fit", b"fit")
+    ambiguous = buffer.getvalue()
+    payload = {"activityId": 42}
+    row = SimpleNamespace(
+        endpoint="activity_files", binary_payload=ambiguous, content_hash="a" * 64, payload={"data": payload}
+    )
+    db = MagicMock()
+    db.query.return_value.filter_by.return_value.one_or_none.return_value = row
+
+    repo.archive(db, uuid4(), "activity_files", "42", [payload], date(2025, 1, 1), ambiguous)
+
+    assert row.content_hash == sha256(ambiguous).hexdigest()
 
 
 def test_failed_canonical_commit_cannot_create_projection_receipt() -> None:

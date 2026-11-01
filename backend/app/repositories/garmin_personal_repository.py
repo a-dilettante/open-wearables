@@ -14,6 +14,7 @@ from sqlalchemy.sql.selectable import Exists
 from app.models import GarminPersonalCheckpoint, GarminPersonalOutcome, GarminPersonalRecord, User, UserConnection
 from app.schemas.auth import ConnectionStatus
 from app.schemas.providers.garmin.personal import PersonalProjectionReceipt, PersonalReplayProgress
+from app.utils.garmin_original import same_personal_fit
 
 
 class OutcomeCounts(TypedDict):
@@ -180,6 +181,9 @@ class GarminPersonalRepository:
                 .filter_by(user_id=user_id, endpoint=endpoint, resource_key=resource_key)
                 .one_or_none()
             )
+            if row is not None and same_personal_fit(row.binary_payload, binary):
+                # Same recording: keep the bytes its generation and receipt were hashed from.
+                binary, digest = row.binary_payload, row.content_hash
             observed = self.activity_observed_date(db, user_id, activity_id, payload, observed_date)
             if row is None:
                 row = GarminPersonalRecord(
