@@ -268,6 +268,13 @@ class GarminPersonalService:
                 except GarminPersonalError as error:
                     db.rollback()
                     row.error_code = f"http_{error.status_code}"
+                    if (error.status_code == 429 or error.status_code >= 500) and self._live_window_superseded(row):
+                        # Retrying a past live window keeps the chain alive, and a
+                        # running chain never rolls the other endpoints forward.
+                        # The next poll re-arms this endpoint on a fresh window.
+                        row.status = "failed"
+                        personal_repository.save_checkpoint(db, row)
+                        continue
                     if error.status_code == 429 or error.status_code >= 500:
                         row.status = "pending"
                         try:
@@ -296,6 +303,10 @@ class GarminPersonalService:
                     personal_repository.save_checkpoint(db, row)
             result.pending = any(row.status in {"pending", "running"} for row in rows)
             return result
+
+    @staticmethod
+    def _live_window_superseded(row: GarminPersonalCheckpoint) -> bool:
+        return row.lane == "live" and row.end_date < datetime.now(timezone.utc).date()
 
     def _advance_missing(self, db: Session, user_id: UUID, row: GarminPersonalCheckpoint) -> None:
         endpoint = PERSONAL_ENDPOINT_BY_KEY[row.endpoint]

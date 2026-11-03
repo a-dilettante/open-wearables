@@ -25,6 +25,11 @@ class OutcomeCounts(TypedDict):
     unsupported: int
 
 
+def _transient_failure(row: GarminPersonalCheckpoint) -> bool:
+    code = row.error_code or ""
+    return row.status == "failed" and (code == "http_429" or code.startswith("http_5"))
+
+
 class GarminPersonalRepository:
     def connection(self, db: Session, user_id: UUID) -> UserConnection | None:
         return db.query(UserConnection).filter_by(user_id=user_id, provider="garmin").one_or_none()
@@ -114,7 +119,8 @@ class GarminPersonalRepository:
             db.add(row)
         elif retry_failed and row.status == "failed":
             row.status, row.error_code = "pending", None
-        elif reset and row.status in {"complete", "unavailable"}:
+        elif reset and (row.status in {"complete", "unavailable"} or _transient_failure(row)):
+            # A live window abandoned to an upstream outage retries on the next window.
             row.status, row.next_date, row.end_date, row.cursor = "pending", start, end, None
             row.error_code = None
         db.commit()

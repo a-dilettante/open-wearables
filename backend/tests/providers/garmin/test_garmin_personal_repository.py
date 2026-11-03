@@ -90,6 +90,24 @@ def test_periodic_prepare_does_not_retry_known_failed_endpoint() -> None:
     assert result.error_code == "http_400"
 
 
+@pytest.mark.parametrize("error_code", ["http_429", "http_500", "http_503"])
+def test_periodic_prepare_rearms_transient_live_failure_on_new_window(error_code: str) -> None:
+    repo = GarminPersonalRepository()
+    row = SimpleNamespace(
+        status="failed",
+        error_code=error_code,
+        next_date=date(2026, 10, 29),
+        end_date=date(2026, 11, 1),
+        cursor=None,
+    )
+    db = MagicMock()
+    db.get.return_value = row
+    result = repo.ensure_checkpoint(db, uuid4(), "nutrition", "live", date(2026, 10, 31), date(2026, 11, 3), reset=True)
+    assert result.status == "pending"
+    assert (result.next_date, result.end_date) == (date(2026, 10, 31), date(2026, 11, 3))
+    assert result.error_code is None
+
+
 def test_activity_original_inherits_source_activity_date_instead_of_download_date() -> None:
     repo = GarminPersonalRepository()
     db = MagicMock()
