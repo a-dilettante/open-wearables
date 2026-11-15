@@ -1,0 +1,3420 @@
+{
+  "components": {
+    "schemas": {
+      "ActivitiesFamilyBlock": {
+        "additionalProperties": false,
+        "description": "Recorder activities, inline, in recorder order.",
+        "properties": {
+          "content_hash": {
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Content Hash",
+            "type": "string"
+          },
+          "entries": {
+            "items": {
+              "$ref": "#/components/schemas/ActivityEntry"
+            },
+            "maxItems": 200,
+            "title": "Entries",
+            "type": "array"
+          }
+        },
+        "required": [
+          "content_hash",
+          "entries"
+        ],
+        "title": "ActivitiesFamilyBlock",
+        "type": "object"
+      },
+      "ActivitiesFamilyManifest": {
+        "additionalProperties": false,
+        "description": "Recorder activities: multisport legs, transitions, interval activities.",
+        "properties": {
+          "availability": {
+            "$ref": "#/components/schemas/AvailabilityState"
+          },
+          "content_hash": {
+            "title": "Content Hash",
+            "type": "string"
+          },
+          "entry_count": {
+            "title": "Entry Count",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "availability",
+          "content_hash",
+          "entry_count"
+        ],
+        "title": "ActivitiesFamilyManifest",
+        "type": "object"
+      },
+      "ActivityEntry": {
+        "additionalProperties": false,
+        "description": "One ``HKWorkoutActivity`` - a multisport leg, transition or interval activity.",
+        "properties": {
+          "activity_type": {
+            "maxLength": 50,
+            "minLength": 1,
+            "title": "Activity Type",
+            "type": "string"
+          },
+          "activity_uuid": {
+            "anyOf": [
+              {
+                "maxLength": 100,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Activity Uuid"
+          },
+          "configuration": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Configuration"
+          },
+          "content_hash": {
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Content Hash",
+            "type": "string"
+          },
+          "end_elapsed_us": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "End Elapsed Us"
+          },
+          "end_timestamp": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "End Timestamp"
+          },
+          "position": {
+            "minimum": 0.0,
+            "title": "Position",
+            "type": "integer"
+          },
+          "start_elapsed_us": {
+            "title": "Start Elapsed Us",
+            "type": "integer"
+          },
+          "start_timestamp": {
+            "format": "date-time",
+            "title": "Start Timestamp",
+            "type": "string"
+          },
+          "statistics": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Statistics"
+          }
+        },
+        "required": [
+          "position",
+          "activity_type",
+          "start_timestamp",
+          "start_elapsed_us",
+          "content_hash"
+        ],
+        "title": "ActivityEntry",
+        "type": "object"
+      },
+      "AvailabilityState": {
+        "enum": [
+          "available",
+          "partial",
+          "pending_enrichment",
+          "not_available_or_not_authorized",
+          "invalid"
+        ],
+        "type": "string"
+      },
+      "ChunkAcceptedResponse": {
+        "additionalProperties": false,
+        "description": "Reply to a chunk PUT. ``received`` is about staging, not publication.",
+        "properties": {
+          "received": {
+            "title": "Received",
+            "type": "boolean"
+          },
+          "state": {
+            "$ref": "#/components/schemas/UploadState"
+          }
+        },
+        "required": [
+          "received",
+          "state"
+        ],
+        "title": "ChunkAcceptedResponse",
+        "type": "object"
+      },
+      "DeviceType": {
+        "description": "Type of device that collected health data.",
+        "enum": [
+          "watch",
+          "band",
+          "phone",
+          "scale",
+          "ring",
+          "other",
+          "unknown"
+        ],
+        "title": "DeviceType",
+        "type": "string"
+      },
+      "EventEntry": {
+        "additionalProperties": false,
+        "description": "One ``HKWorkoutEvent``, in recorder order.\n\n``end_timestamp`` stays optional because legacy lap events are zero-duration\nmarkers; back-filling an end would invent structure the recorder never\nreported.",
+        "properties": {
+          "content_id": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Content Id",
+            "type": "string"
+          },
+          "end_elapsed_us": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "End Elapsed Us"
+          },
+          "end_timestamp": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "End Timestamp"
+          },
+          "event_index": {
+            "minimum": 0.0,
+            "title": "Event Index",
+            "type": "integer"
+          },
+          "event_type": {
+            "$ref": "#/components/schemas/WorkoutEventType"
+          },
+          "source_metadata": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Metadata"
+          },
+          "start_elapsed_us": {
+            "title": "Start Elapsed Us",
+            "type": "integer"
+          },
+          "start_timestamp": {
+            "format": "date-time",
+            "title": "Start Timestamp",
+            "type": "string"
+          }
+        },
+        "required": [
+          "event_index",
+          "event_type",
+          "start_timestamp",
+          "start_elapsed_us",
+          "content_id"
+        ],
+        "title": "EventEntry",
+        "type": "object"
+      },
+      "EventsFamilyBlock": {
+        "additionalProperties": false,
+        "description": "Recorder events, inline: they are few, small and meaningless when partial.",
+        "properties": {
+          "content_hash": {
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Content Hash",
+            "type": "string"
+          },
+          "entries": {
+            "items": {
+              "$ref": "#/components/schemas/EventEntry"
+            },
+            "maxItems": 2000,
+            "title": "Entries",
+            "type": "array"
+          }
+        },
+        "required": [
+          "content_hash",
+          "entries"
+        ],
+        "title": "EventsFamilyBlock",
+        "type": "object"
+      },
+      "EventsFamilyManifest": {
+        "additionalProperties": false,
+        "description": "Recorder events.\n\n``types_present`` lets a consumer decide whether a laps view is worth\nrendering without fetching every entry from ``/structure``.",
+        "properties": {
+          "availability": {
+            "$ref": "#/components/schemas/AvailabilityState"
+          },
+          "content_hash": {
+            "title": "Content Hash",
+            "type": "string"
+          },
+          "entry_count": {
+            "title": "Entry Count",
+            "type": "integer"
+          },
+          "types_present": {
+            "items": {
+              "$ref": "#/components/schemas/WorkoutEventType"
+            },
+            "title": "Types Present",
+            "type": "array"
+          }
+        },
+        "required": [
+          "availability",
+          "content_hash",
+          "entry_count"
+        ],
+        "title": "EventsFamilyManifest",
+        "type": "object"
+      },
+      "FamilyBlocks": {
+        "additionalProperties": false,
+        "description": "The families this upload addresses. Any family absent here carries forward.",
+        "properties": {
+          "activities": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ActivitiesFamilyBlock"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "events": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/EventsFamilyBlock"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "heart_rate": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/StreamFamilyBlock"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "route": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RouteFamilyBlock"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "title": "FamilyBlocks",
+        "type": "object"
+      },
+      "HTTPValidationError": {
+        "properties": {
+          "detail": {
+            "items": {
+              "$ref": "#/components/schemas/ValidationError"
+            },
+            "title": "Detail",
+            "type": "array"
+          }
+        },
+        "title": "HTTPValidationError",
+        "type": "object"
+      },
+      "IdentityEnvelope": {
+        "additionalProperties": false,
+        "description": "The logical identity of one HealthKit workout, plus its provenance.\n\nAt least one of ``healthkit_workout_uuid`` and ``healthkit_sync_identifier``\nmust be present: without one the upload cannot be resolved to a workout, and\nthe server never falls back to matching on a start/end time window.",
+        "properties": {
+          "device_manufacturer": {
+            "anyOf": [
+              {
+                "maxLength": 100,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Device Manufacturer"
+          },
+          "device_model": {
+            "anyOf": [
+              {
+                "maxLength": 100,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Device Model"
+          },
+          "device_product_type": {
+            "anyOf": [
+              {
+                "maxLength": 100,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Device Product Type"
+          },
+          "end_datetime": {
+            "format": "date-time",
+            "title": "End Datetime",
+            "type": "string"
+          },
+          "external_uuid": {
+            "anyOf": [
+              {
+                "maxLength": 100,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "External Uuid"
+          },
+          "healthkit_sync_identifier": {
+            "anyOf": [
+              {
+                "maxLength": 255,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Healthkit Sync Identifier"
+          },
+          "healthkit_sync_version": {
+            "anyOf": [
+              {
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Healthkit Sync Version"
+          },
+          "healthkit_workout_uuid": {
+            "anyOf": [
+              {
+                "maxLength": 100,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Healthkit Workout Uuid"
+          },
+          "original_timezone_offset": {
+            "anyOf": [
+              {
+                "maxLength": 10,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Original Timezone Offset"
+          },
+          "provider": {
+            "pattern": "^apple$",
+            "title": "Provider",
+            "type": "string"
+          },
+          "source_bundle_id": {
+            "anyOf": [
+              {
+                "maxLength": 100,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Bundle Id"
+          },
+          "source_name": {
+            "anyOf": [
+              {
+                "maxLength": 100,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Name"
+          },
+          "source_version": {
+            "anyOf": [
+              {
+                "maxLength": 50,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Version"
+          },
+          "start_datetime": {
+            "format": "date-time",
+            "title": "Start Datetime",
+            "type": "string"
+          },
+          "workout_type": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Workout Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "provider",
+          "start_datetime",
+          "end_datetime",
+          "workout_type"
+        ],
+        "title": "IdentityEnvelope",
+        "type": "object"
+      },
+      "MissingChunk": {
+        "additionalProperties": false,
+        "description": "A chunk the manifest promised that has not been staged yet.\n\n``chunk_index`` is family-global, including for route: a route chunk names\nits part inside its own payload and via the ``part_index`` query parameter,\nso the index alone identifies what is still outstanding.",
+        "properties": {
+          "chunk_index": {
+            "title": "Chunk Index",
+            "type": "integer"
+          },
+          "family": {
+            "title": "Family",
+            "type": "string"
+          }
+        },
+        "required": [
+          "family",
+          "chunk_index"
+        ],
+        "title": "MissingChunk",
+        "type": "object"
+      },
+      "OwnedDetailFamilies": {
+        "additionalProperties": false,
+        "description": "One slot per family. ``null`` means the published generation has none.",
+        "properties": {
+          "activities": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ActivitiesFamilyManifest"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "events": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/EventsFamilyManifest"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "heart_rate": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/StreamFamilyManifest"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "route": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RouteFamilyManifest"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "title": "OwnedDetailFamilies",
+        "type": "object"
+      },
+      "OwnedDetailIdentity": {
+        "additionalProperties": false,
+        "description": "Which source and device produced this workout.\n\nHealthKit identifiers are included because the consumer needs them for exact\ncorrelation; they remain forbidden in logs, traces and metric labels.",
+        "properties": {
+          "device_manufacturer": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Device Manufacturer"
+          },
+          "device_model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Device Model"
+          },
+          "device_product_type": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Device Product Type"
+          },
+          "healthkit_sync_identifier": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Healthkit Sync Identifier"
+          },
+          "healthkit_sync_version": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Healthkit Sync Version"
+          },
+          "healthkit_workout_uuid": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Healthkit Workout Uuid"
+          },
+          "original_timezone_offset": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Original Timezone Offset"
+          },
+          "provider": {
+            "title": "Provider",
+            "type": "string"
+          },
+          "source_bundle_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Bundle Id"
+          },
+          "source_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Name"
+          }
+        },
+        "required": [
+          "provider"
+        ],
+        "title": "OwnedDetailIdentity",
+        "type": "object"
+      },
+      "RouteBounds": {
+        "additionalProperties": false,
+        "description": "Cheap serving projection of the route extent. Canonical geometry is in the chunks.",
+        "properties": {
+          "max_lat": {
+            "maximum": 90.0,
+            "minimum": -90.0,
+            "title": "Max Lat",
+            "type": "number"
+          },
+          "max_lng": {
+            "maximum": 180.0,
+            "minimum": -180.0,
+            "title": "Max Lng",
+            "type": "number"
+          },
+          "min_lat": {
+            "maximum": 90.0,
+            "minimum": -90.0,
+            "title": "Min Lat",
+            "type": "number"
+          },
+          "min_lng": {
+            "maximum": 180.0,
+            "minimum": -180.0,
+            "title": "Min Lng",
+            "type": "number"
+          }
+        },
+        "required": [
+          "min_lat",
+          "max_lat",
+          "min_lng",
+          "max_lng"
+        ],
+        "title": "RouteBounds",
+        "type": "object"
+      },
+      "RouteFamilyBlock": {
+        "additionalProperties": false,
+        "description": "The route family. ``chunk_index`` is family-global; ``part_index`` says which part.",
+        "properties": {
+          "availability": {
+            "$ref": "#/components/schemas/AvailabilityState"
+          },
+          "bounds": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RouteBounds"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "chunk_count": {
+            "maximum": 4096.0,
+            "minimum": 0.0,
+            "title": "Chunk Count",
+            "type": "integer"
+          },
+          "content_hash": {
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Content Hash",
+            "type": "string"
+          },
+          "gap_count": {
+            "minimum": 0.0,
+            "title": "Gap Count",
+            "type": "integer"
+          },
+          "parts": {
+            "items": {
+              "$ref": "#/components/schemas/RoutePartDescriptor"
+            },
+            "title": "Parts",
+            "type": "array"
+          },
+          "point_count": {
+            "minimum": 0.0,
+            "title": "Point Count",
+            "type": "integer"
+          },
+          "uncompressed_bytes": {
+            "minimum": 0.0,
+            "title": "Uncompressed Bytes",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "content_hash",
+          "chunk_count",
+          "point_count",
+          "uncompressed_bytes",
+          "availability",
+          "gap_count"
+        ],
+        "title": "RouteFamilyBlock",
+        "type": "object"
+      },
+      "RouteFamilyManifest": {
+        "additionalProperties": false,
+        "description": "What the route family contains - never where it went.",
+        "properties": {
+          "availability": {
+            "$ref": "#/components/schemas/AvailabilityState"
+          },
+          "bounds": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RouteBounds"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "content_hash": {
+            "title": "Content Hash",
+            "type": "string"
+          },
+          "gap_count": {
+            "title": "Gap Count",
+            "type": "integer"
+          },
+          "observed_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Observed At"
+          },
+          "part_count": {
+            "title": "Part Count",
+            "type": "integer"
+          },
+          "point_count": {
+            "title": "Point Count",
+            "type": "integer"
+          },
+          "received_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Received At"
+          }
+        },
+        "required": [
+          "availability",
+          "content_hash",
+          "part_count",
+          "point_count",
+          "gap_count"
+        ],
+        "title": "RouteFamilyManifest",
+        "type": "object"
+      },
+      "RoutePartDescriptor": {
+        "additionalProperties": false,
+        "description": "One ordered ``HKWorkoutRoute`` object inside the route family.",
+        "properties": {
+          "content_hash": {
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Content Hash",
+            "type": "string"
+          },
+          "part_index": {
+            "exclusiveMaximum": 256.0,
+            "minimum": 0.0,
+            "title": "Part Index",
+            "type": "integer"
+          },
+          "point_count": {
+            "minimum": 0.0,
+            "title": "Point Count",
+            "type": "integer"
+          },
+          "source_route_uuid": {
+            "anyOf": [
+              {
+                "maxLength": 100,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Route Uuid"
+          }
+        },
+        "required": [
+          "part_index",
+          "point_count",
+          "content_hash"
+        ],
+        "title": "RoutePartDescriptor",
+        "type": "object"
+      },
+      "RoutePartSummary": {
+        "additionalProperties": false,
+        "description": "One ``HKWorkoutRoute`` object, in recorder order.",
+        "properties": {
+          "part_index": {
+            "title": "Part Index",
+            "type": "integer"
+          },
+          "point_count": {
+            "title": "Point Count",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "part_index",
+          "point_count"
+        ],
+        "title": "RoutePartSummary",
+        "type": "object"
+      },
+      "RouteQuality": {
+        "additionalProperties": false,
+        "description": "Counts, not corrections.\n\nA low-accuracy or teleporting point is reported and still drawn as recorded.\nInterpolating it away would produce geometry the user never travelled and\nthat nothing downstream could detect as invented.",
+        "properties": {
+          "low_accuracy_point_count": {
+            "default": 0,
+            "title": "Low Accuracy Point Count",
+            "type": "integer"
+          },
+          "teleport_flag_count": {
+            "default": 0,
+            "title": "Teleport Flag Count",
+            "type": "integer"
+          }
+        },
+        "title": "RouteQuality",
+        "type": "object"
+      },
+      "RouteReliefPoint": {
+        "additionalProperties": false,
+        "properties": {
+          "altitude_m": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Altitude M"
+          },
+          "elapsed_us": {
+            "title": "Elapsed Us",
+            "type": "integer"
+          },
+          "latitude": {
+            "title": "Latitude",
+            "type": "number"
+          },
+          "longitude": {
+            "title": "Longitude",
+            "type": "number"
+          },
+          "vertical_accuracy_m": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Vertical Accuracy M"
+          }
+        },
+        "required": [
+          "elapsed_us",
+          "latitude",
+          "longitude"
+        ],
+        "title": "RouteReliefPoint",
+        "type": "object"
+      },
+      "SensorSource": {
+        "additionalProperties": false,
+        "description": "Writer/device lineage for one selected sensor stream.",
+        "properties": {
+          "association": {
+            "default": "unknown",
+            "enum": [
+              "exact_workout",
+              "unresolved",
+              "unknown"
+            ],
+            "title": "Association",
+            "type": "string"
+          },
+          "device_manufacturer": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Device Manufacturer"
+          },
+          "device_model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Device Model"
+          },
+          "device_product_type": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Device Product Type"
+          },
+          "healthkit_workout_uuid": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Healthkit Workout Uuid"
+          },
+          "source_bundle_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Bundle Id"
+          },
+          "source_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Name"
+          },
+          "source_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Version"
+          }
+        },
+        "title": "SensorSource",
+        "type": "object"
+      },
+      "ServedActivities": {
+        "additionalProperties": false,
+        "properties": {
+          "availability": {
+            "$ref": "#/components/schemas/AvailabilityState"
+          },
+          "entries": {
+            "items": {
+              "$ref": "#/components/schemas/ServedActivityEntry"
+            },
+            "title": "Entries",
+            "type": "array"
+          }
+        },
+        "required": [
+          "availability"
+        ],
+        "title": "ServedActivities",
+        "type": "object"
+      },
+      "ServedActivityEntry": {
+        "additionalProperties": false,
+        "description": "One recorder activity, with the per-activity statistics it carried.",
+        "properties": {
+          "activity_type": {
+            "title": "Activity Type",
+            "type": "string"
+          },
+          "end_elapsed_us": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "End Elapsed Us"
+          },
+          "end_timestamp": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "End Timestamp"
+          },
+          "position": {
+            "title": "Position",
+            "type": "integer"
+          },
+          "start_elapsed_us": {
+            "title": "Start Elapsed Us",
+            "type": "integer"
+          },
+          "start_timestamp": {
+            "format": "date-time",
+            "title": "Start Timestamp",
+            "type": "string"
+          },
+          "statistics": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Statistics"
+          }
+        },
+        "required": [
+          "position",
+          "activity_type",
+          "start_elapsed_us",
+          "start_timestamp"
+        ],
+        "title": "ServedActivityEntry",
+        "type": "object"
+      },
+      "ServedEventEntry": {
+        "additionalProperties": false,
+        "description": "One recorder event. Laps and segments stay distinct types.",
+        "properties": {
+          "end_elapsed_us": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "End Elapsed Us"
+          },
+          "end_timestamp": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "End Timestamp"
+          },
+          "event_index": {
+            "title": "Event Index",
+            "type": "integer"
+          },
+          "event_type": {
+            "title": "Event Type",
+            "type": "string"
+          },
+          "start_elapsed_us": {
+            "title": "Start Elapsed Us",
+            "type": "integer"
+          },
+          "start_timestamp": {
+            "format": "date-time",
+            "title": "Start Timestamp",
+            "type": "string"
+          }
+        },
+        "required": [
+          "event_index",
+          "event_type",
+          "start_elapsed_us",
+          "start_timestamp"
+        ],
+        "title": "ServedEventEntry",
+        "type": "object"
+      },
+      "ServedEvents": {
+        "additionalProperties": false,
+        "properties": {
+          "availability": {
+            "$ref": "#/components/schemas/AvailabilityState"
+          },
+          "entries": {
+            "items": {
+              "$ref": "#/components/schemas/ServedEventEntry"
+            },
+            "title": "Entries",
+            "type": "array"
+          }
+        },
+        "required": [
+          "availability"
+        ],
+        "title": "ServedEvents",
+        "type": "object"
+      },
+      "ServedPolyline": {
+        "additionalProperties": false,
+        "description": "A server-derived encoded polyline. No raw coordinate arrays are served.\n\n``point_count_full`` is the stored geometry and ``point_count_encoded`` is\nwhat survived simplification, so a consumer can tell a 40-point walk from a\n40-point simplification of a marathon.",
+        "properties": {
+          "encoded": {
+            "title": "Encoded",
+            "type": "string"
+          },
+          "encoding": {
+            "const": "google_polyline_5",
+            "default": "google_polyline_5",
+            "title": "Encoding",
+            "type": "string"
+          },
+          "point_count_encoded": {
+            "title": "Point Count Encoded",
+            "type": "integer"
+          },
+          "point_count_full": {
+            "title": "Point Count Full",
+            "type": "integer"
+          },
+          "simplify_version": {
+            "default": 1,
+            "title": "Simplify Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "encoded",
+          "point_count_full",
+          "point_count_encoded"
+        ],
+        "title": "ServedPolyline",
+        "type": "object"
+      },
+      "ServedStream": {
+        "additionalProperties": false,
+        "description": "One metric, bounded to the requested display budget.\n\n``sample_count_full`` is the stored resolution and ``downsampled`` says\nwhether the arrays below are the whole stream. A client that needs exact\nnumbers reads the aggregates; this is a chart series.",
+        "properties": {
+          "availability": {
+            "$ref": "#/components/schemas/AvailabilityState"
+          },
+          "axis": {
+            "enum": [
+              "point",
+              "interval"
+            ],
+            "title": "Axis",
+            "type": "string"
+          },
+          "downsample_version": {
+            "default": 1,
+            "title": "Downsample Version",
+            "type": "integer"
+          },
+          "downsampled": {
+            "title": "Downsampled",
+            "type": "boolean"
+          },
+          "gaps": {
+            "items": {
+              "$ref": "#/components/schemas/StreamGap"
+            },
+            "title": "Gaps",
+            "type": "array"
+          },
+          "points": {
+            "$ref": "#/components/schemas/StreamPoints"
+          },
+          "sample_count_full": {
+            "title": "Sample Count Full",
+            "type": "integer"
+          },
+          "sensor_source": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SensorSource"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "source_key": {
+            "title": "Source Key",
+            "type": "string"
+          },
+          "unit": {
+            "title": "Unit",
+            "type": "string"
+          }
+        },
+        "required": [
+          "availability",
+          "unit",
+          "axis",
+          "source_key",
+          "sample_count_full",
+          "downsampled",
+          "points"
+        ],
+        "title": "ServedStream",
+        "type": "object"
+      },
+      "SourceMetadata": {
+        "properties": {
+          "device": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "example": "iPhone15,2",
+            "title": "Device"
+          },
+          "device_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Marketing name for ``device``, derived so it cannot drift from the raw model.",
+            "readOnly": true,
+            "title": "Device Name"
+          },
+          "device_type": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DeviceType"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "example": "phone"
+          },
+          "provider": {
+            "example": "apple",
+            "title": "Provider",
+            "type": "string"
+          },
+          "source": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "example": "Connect",
+            "title": "Source"
+          }
+        },
+        "required": [
+          "provider",
+          "device_name"
+        ],
+        "title": "SourceMetadata",
+        "type": "object"
+      },
+      "StreamCoverage": {
+        "additionalProperties": false,
+        "description": "Observed span of a metric, which is not the workout span.",
+        "properties": {
+          "observed_from_elapsed_us": {
+            "title": "Observed From Elapsed Us",
+            "type": "integer"
+          },
+          "observed_through_elapsed_us": {
+            "title": "Observed Through Elapsed Us",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "observed_from_elapsed_us",
+          "observed_through_elapsed_us"
+        ],
+        "title": "StreamCoverage",
+        "type": "object"
+      },
+      "StreamFamilyBlock": {
+        "additionalProperties": false,
+        "description": "One quantity stream. Each metric keeps its own clock, unit and source.",
+        "properties": {
+          "availability": {
+            "$ref": "#/components/schemas/AvailabilityState"
+          },
+          "axis": {
+            "pattern": "^(point|interval)$",
+            "title": "Axis",
+            "type": "string"
+          },
+          "chunk_count": {
+            "maximum": 4096.0,
+            "minimum": 0.0,
+            "title": "Chunk Count",
+            "type": "integer"
+          },
+          "content_hash": {
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Content Hash",
+            "type": "string"
+          },
+          "coverage": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/StreamCoverage"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "gaps": {
+            "items": {
+              "$ref": "#/components/schemas/StreamGap"
+            },
+            "title": "Gaps",
+            "type": "array"
+          },
+          "point_count": {
+            "minimum": 0.0,
+            "title": "Point Count",
+            "type": "integer"
+          },
+          "provenance": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/StreamProvenance"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "source_key": {
+            "maxLength": 255,
+            "minLength": 1,
+            "title": "Source Key",
+            "type": "string"
+          },
+          "source_type_identifier": {
+            "maxLength": 100,
+            "minLength": 1,
+            "title": "Source Type Identifier",
+            "type": "string"
+          },
+          "uncompressed_bytes": {
+            "minimum": 0.0,
+            "title": "Uncompressed Bytes",
+            "type": "integer"
+          },
+          "unit": {
+            "maxLength": 50,
+            "minLength": 1,
+            "title": "Unit",
+            "type": "string"
+          }
+        },
+        "required": [
+          "content_hash",
+          "chunk_count",
+          "point_count",
+          "uncompressed_bytes",
+          "availability",
+          "source_key",
+          "unit",
+          "axis",
+          "source_type_identifier"
+        ],
+        "title": "StreamFamilyBlock",
+        "type": "object"
+      },
+      "StreamFamilyManifest": {
+        "additionalProperties": false,
+        "description": "What one metric stream contains, on its own clock.\n\n``coverage`` is the span the metric was actually observed over, which is not\nthe workout span: a chest strap that dropped out for the last ten minutes\nreports that here rather than implying it covered the whole session.",
+        "properties": {
+          "availability": {
+            "$ref": "#/components/schemas/AvailabilityState"
+          },
+          "axis": {
+            "enum": [
+              "point",
+              "interval"
+            ],
+            "title": "Axis",
+            "type": "string"
+          },
+          "content_hash": {
+            "title": "Content Hash",
+            "type": "string"
+          },
+          "coverage": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/StreamCoverage"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "gaps": {
+            "items": {
+              "$ref": "#/components/schemas/StreamGap"
+            },
+            "title": "Gaps",
+            "type": "array"
+          },
+          "observed_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Observed At"
+          },
+          "sample_count": {
+            "title": "Sample Count",
+            "type": "integer"
+          },
+          "sensor_source": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SensorSource"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "source_key": {
+            "title": "Source Key",
+            "type": "string"
+          },
+          "unit": {
+            "title": "Unit",
+            "type": "string"
+          }
+        },
+        "required": [
+          "availability",
+          "content_hash",
+          "sample_count",
+          "unit",
+          "axis",
+          "source_key"
+        ],
+        "title": "StreamFamilyManifest",
+        "type": "object"
+      },
+      "StreamGap": {
+        "additionalProperties": false,
+        "description": "A declared hole in a metric. Missing is never zero, so gaps are stated, not filled.",
+        "properties": {
+          "end_elapsed_us": {
+            "title": "End Elapsed Us",
+            "type": "integer"
+          },
+          "start_elapsed_us": {
+            "title": "Start Elapsed Us",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "start_elapsed_us",
+          "end_elapsed_us"
+        ],
+        "title": "StreamGap",
+        "type": "object"
+      },
+      "StreamPoints": {
+        "additionalProperties": false,
+        "description": "Columnar points: aligned arrays rather than an array of objects.\n\n``end_elapsed_us`` is present only for an interval axis. An interval sample\nis never expanded into invented point timestamps, and an individual entry\nstays ``null`` when the source reported no end for that sample.",
+        "properties": {
+          "elapsed_us": {
+            "items": {
+              "type": "integer"
+            },
+            "title": "Elapsed Us",
+            "type": "array"
+          },
+          "end_elapsed_us": {
+            "anyOf": [
+              {
+                "items": {
+                  "anyOf": [
+                    {
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "End Elapsed Us"
+          },
+          "value": {
+            "items": {
+              "type": "number"
+            },
+            "title": "Value",
+            "type": "array"
+          }
+        },
+        "title": "StreamPoints",
+        "type": "object"
+      },
+      "StreamProvenance": {
+        "additionalProperties": false,
+        "description": "Writer and HealthKit ownership result for one sensor stream.",
+        "properties": {
+          "association": {
+            "pattern": "^(exact_workout|unresolved|unknown)$",
+            "title": "Association",
+            "type": "string"
+          },
+          "device_manufacturer": {
+            "anyOf": [
+              {
+                "maxLength": 100,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Device Manufacturer"
+          },
+          "device_model": {
+            "anyOf": [
+              {
+                "maxLength": 100,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Device Model"
+          },
+          "device_product_type": {
+            "anyOf": [
+              {
+                "maxLength": 100,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Device Product Type"
+          },
+          "healthkit_workout_uuid": {
+            "anyOf": [
+              {
+                "maxLength": 100,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Healthkit Workout Uuid"
+          },
+          "source_bundle_id": {
+            "anyOf": [
+              {
+                "maxLength": 100,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Bundle Id"
+          },
+          "source_name": {
+            "anyOf": [
+              {
+                "maxLength": 100,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Name"
+          },
+          "source_version": {
+            "anyOf": [
+              {
+                "maxLength": 50,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Version"
+          }
+        },
+        "required": [
+          "association"
+        ],
+        "title": "StreamProvenance",
+        "type": "object"
+      },
+      "TombstoneIdentity": {
+        "additionalProperties": false,
+        "description": "The subset of identity a HealthKit deletion carries.\n\nA deleted object gives up its UUID and sync identifier only - never a start\nor end time - which is exactly why identity resolution never uses a window.",
+        "properties": {
+          "healthkit_sync_identifier": {
+            "anyOf": [
+              {
+                "maxLength": 255,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Healthkit Sync Identifier"
+          },
+          "healthkit_workout_uuid": {
+            "anyOf": [
+              {
+                "maxLength": 100,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Healthkit Workout Uuid"
+          },
+          "provider": {
+            "pattern": "^apple$",
+            "title": "Provider",
+            "type": "string"
+          },
+          "source_bundle_id": {
+            "anyOf": [
+              {
+                "maxLength": 100,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Bundle Id"
+          }
+        },
+        "required": [
+          "provider"
+        ],
+        "title": "TombstoneIdentity",
+        "type": "object"
+      },
+      "TombstoneResponse": {
+        "additionalProperties": false,
+        "description": "Reply to a tombstone. ``not_found`` is success for the device: already gone.",
+        "properties": {
+          "state": {
+            "pattern": "^(deleted|not_found)$",
+            "title": "State",
+            "type": "string"
+          }
+        },
+        "required": [
+          "state"
+        ],
+        "title": "TombstoneResponse",
+        "type": "object"
+      },
+      "UploadCompleteResponse": {
+        "additionalProperties": false,
+        "description": "Reply to completion. Retry-safe: a repeated complete returns the same state.",
+        "properties": {
+          "failure_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Failure Reason"
+          },
+          "generation_number": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Generation Number"
+          },
+          "state": {
+            "$ref": "#/components/schemas/UploadState"
+          }
+        },
+        "required": [
+          "state"
+        ],
+        "title": "UploadCompleteResponse",
+        "type": "object"
+      },
+      "UploadManifest": {
+        "additionalProperties": false,
+        "description": "Parent manifest of one chunked workout-detail upload.",
+        "properties": {
+          "families": {
+            "$ref": "#/components/schemas/FamilyBlocks"
+          },
+          "identity": {
+            "$ref": "#/components/schemas/IdentityEnvelope"
+          },
+          "omitted_families": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Omitted Families",
+            "type": "array"
+          },
+          "schema_version": {
+            "maximum": 1.0,
+            "minimum": 1.0,
+            "title": "Schema Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "schema_version",
+          "identity"
+        ],
+        "title": "UploadManifest",
+        "type": "object"
+      },
+      "UploadManifestResponse": {
+        "additionalProperties": false,
+        "description": "Reply to a manifest PUT. Idempotent: an identical re-PUT returns current state.",
+        "properties": {
+          "failure_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Failure Reason"
+          },
+          "generation_number": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Generation Number"
+          },
+          "missing_chunks": {
+            "items": {
+              "$ref": "#/components/schemas/MissingChunk"
+            },
+            "title": "Missing Chunks",
+            "type": "array"
+          },
+          "state": {
+            "$ref": "#/components/schemas/UploadState"
+          },
+          "upload_id": {
+            "title": "Upload Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "upload_id",
+          "state"
+        ],
+        "title": "UploadManifestResponse",
+        "type": "object"
+      },
+      "UploadState": {
+        "enum": [
+          "staging",
+          "validating",
+          "published",
+          "noop",
+          "failed",
+          "expired"
+        ],
+        "type": "string"
+      },
+      "UploadStateResponse": {
+        "additionalProperties": false,
+        "description": "The publication receipt the device checkpoint waits for.\n\n``missing_chunks`` is additive to the three pinned fields: a completion that\nfailed because staging was incomplete is recoverable, and the device needs\nto know precisely what to re-send without re-deriving it.",
+        "properties": {
+          "failure_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Failure Reason"
+          },
+          "generation_number": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Generation Number"
+          },
+          "missing_chunks": {
+            "items": {
+              "$ref": "#/components/schemas/MissingChunk"
+            },
+            "title": "Missing Chunks",
+            "type": "array"
+          },
+          "state": {
+            "$ref": "#/components/schemas/UploadState"
+          }
+        },
+        "required": [
+          "state"
+        ],
+        "title": "UploadStateResponse",
+        "type": "object"
+      },
+      "ValidationError": {
+        "properties": {
+          "ctx": {
+            "title": "Context",
+            "type": "object"
+          },
+          "input": {
+            "title": "Input"
+          },
+          "loc": {
+            "items": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "integer"
+                }
+              ]
+            },
+            "title": "Location",
+            "type": "array"
+          },
+          "msg": {
+            "title": "Message",
+            "type": "string"
+          },
+          "type": {
+            "title": "Error Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "loc",
+          "msg",
+          "type"
+        ],
+        "title": "ValidationError",
+        "type": "object"
+      },
+      "Workout": {
+        "properties": {
+          "avg_heart_rate_bpm": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Avg Heart Rate Bpm"
+          },
+          "avg_pace_sec_per_km": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Avg Pace Sec Per Km"
+          },
+          "calories_kcal": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Calories Kcal"
+          },
+          "distance_meters": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Distance Meters"
+          },
+          "duration_seconds": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Duration Seconds"
+          },
+          "elevation_gain_meters": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Elevation Gain Meters"
+          },
+          "end_time": {
+            "format": "date-time",
+            "title": "End Time",
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "title": "Id",
+            "type": "string"
+          },
+          "max_heart_rate_bpm": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Heart Rate Bpm"
+          },
+          "name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "example": "Morning Run",
+            "title": "Name"
+          },
+          "source": {
+            "$ref": "#/components/schemas/SourceMetadata"
+          },
+          "start_time": {
+            "format": "date-time",
+            "title": "Start Time",
+            "type": "string"
+          },
+          "type": {
+            "title": "Type",
+            "type": "string"
+          },
+          "zone_offset": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Zone Offset"
+          }
+        },
+        "required": [
+          "id",
+          "type",
+          "start_time",
+          "end_time",
+          "source"
+        ],
+        "title": "Workout",
+        "type": "object"
+      },
+      "WorkoutDetailTombstone": {
+        "additionalProperties": false,
+        "description": "An authoritative workout-level deletion from the source.",
+        "properties": {
+          "deleted_at": {
+            "format": "date-time",
+            "title": "Deleted At",
+            "type": "string"
+          },
+          "identity": {
+            "$ref": "#/components/schemas/TombstoneIdentity"
+          },
+          "schema_version": {
+            "maximum": 1.0,
+            "minimum": 1.0,
+            "title": "Schema Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "schema_version",
+          "identity",
+          "deleted_at"
+        ],
+        "title": "WorkoutDetailTombstone",
+        "type": "object"
+      },
+      "WorkoutEventType": {
+        "enum": [
+          "pause",
+          "resume",
+          "automatic_pause",
+          "automatic_resume",
+          "lap",
+          "segment",
+          "marker"
+        ],
+        "type": "string"
+      },
+      "WorkoutOwnedDetailResponse": {
+        "additionalProperties": false,
+        "description": "``GET .../detail`` - manifests and provenance, no points.\n\n``aggregates`` is the same workout summary the events list route serves, so\na consumer never has to reconcile two renderings of one workout.",
+        "properties": {
+          "aggregates": {
+            "$ref": "#/components/schemas/Workout"
+          },
+          "event_record_id": {
+            "title": "Event Record Id",
+            "type": "string"
+          },
+          "families": {
+            "$ref": "#/components/schemas/OwnedDetailFamilies"
+          },
+          "generation_number": {
+            "title": "Generation Number",
+            "type": "integer"
+          },
+          "identity": {
+            "$ref": "#/components/schemas/OwnedDetailIdentity"
+          },
+          "published_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Published At"
+          },
+          "root_content_hash": {
+            "title": "Root Content Hash",
+            "type": "string"
+          },
+          "schema_version": {
+            "title": "Schema Version",
+            "type": "integer"
+          },
+          "source_detail": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WorkoutSourceDetail"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "event_record_id",
+          "generation_number",
+          "root_content_hash",
+          "schema_version",
+          "identity",
+          "aggregates",
+          "families"
+        ],
+        "title": "WorkoutOwnedDetailResponse",
+        "type": "object"
+      },
+      "WorkoutRouteResponse": {
+        "additionalProperties": false,
+        "description": "``GET .../route`` - one encoded polyline plus the structure around it.",
+        "properties": {
+          "availability": {
+            "$ref": "#/components/schemas/AvailabilityState"
+          },
+          "bounds": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RouteBounds"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "event_record_id": {
+            "title": "Event Record Id",
+            "type": "string"
+          },
+          "gap_count": {
+            "default": 0,
+            "title": "Gap Count",
+            "type": "integer"
+          },
+          "gaps": {
+            "items": {
+              "$ref": "#/components/schemas/StreamGap"
+            },
+            "title": "Gaps",
+            "type": "array"
+          },
+          "generation_number": {
+            "title": "Generation Number",
+            "type": "integer"
+          },
+          "parts": {
+            "items": {
+              "$ref": "#/components/schemas/RoutePartSummary"
+            },
+            "title": "Parts",
+            "type": "array"
+          },
+          "polyline": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ServedPolyline"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "quality": {
+            "$ref": "#/components/schemas/RouteQuality"
+          },
+          "relief_parts": {
+            "items": {
+              "items": {
+                "$ref": "#/components/schemas/RouteReliefPoint"
+              },
+              "type": "array"
+            },
+            "title": "Relief Parts",
+            "type": "array"
+          },
+          "relief_point_limit": {
+            "default": 20000,
+            "title": "Relief Point Limit",
+            "type": "integer"
+          },
+          "root_content_hash": {
+            "title": "Root Content Hash",
+            "type": "string"
+          }
+        },
+        "required": [
+          "event_record_id",
+          "generation_number",
+          "root_content_hash",
+          "availability"
+        ],
+        "title": "WorkoutRouteResponse",
+        "type": "object"
+      },
+      "WorkoutSourceDetail": {
+        "additionalProperties": false,
+        "description": "Apple-only provenance for one published generation.\n\nVersioned independently of the storage schema so a later release can add a\nfield (weather, an unmapped configuration value) without implying that the\ncanonical families changed shape.",
+        "properties": {
+          "device_manufacturer": {
+            "anyOf": [
+              {
+                "maxLength": 100,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Device Manufacturer"
+          },
+          "device_model": {
+            "anyOf": [
+              {
+                "maxLength": 100,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Device Model"
+          },
+          "device_product_type": {
+            "anyOf": [
+              {
+                "maxLength": 100,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Device Product Type"
+          },
+          "is_indoor": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Is Indoor"
+          },
+          "original_timezone_offset": {
+            "anyOf": [
+              {
+                "maxLength": 10,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Original Timezone Offset"
+          },
+          "provider": {
+            "const": "apple",
+            "default": "apple",
+            "title": "Provider",
+            "type": "string"
+          },
+          "schema_version": {
+            "default": 1,
+            "minimum": 1.0,
+            "title": "Schema Version",
+            "type": "integer"
+          },
+          "source_bundle_id": {
+            "anyOf": [
+              {
+                "maxLength": 100,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Bundle Id"
+          },
+          "source_name": {
+            "anyOf": [
+              {
+                "maxLength": 100,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Name"
+          },
+          "source_version": {
+            "anyOf": [
+              {
+                "maxLength": 50,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Version"
+          },
+          "workout_type": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Workout Type"
+          }
+        },
+        "title": "WorkoutSourceDetail",
+        "type": "object"
+      },
+      "WorkoutStreamsResponse": {
+        "additionalProperties": false,
+        "description": "``GET .../streams`` - the requested metrics, each on its own clock.",
+        "properties": {
+          "event_record_id": {
+            "title": "Event Record Id",
+            "type": "string"
+          },
+          "generation_number": {
+            "title": "Generation Number",
+            "type": "integer"
+          },
+          "root_content_hash": {
+            "title": "Root Content Hash",
+            "type": "string"
+          },
+          "streams": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/ServedStream"
+            },
+            "title": "Streams",
+            "type": "object"
+          },
+          "workout_start_datetime": {
+            "format": "date-time",
+            "title": "Workout Start Datetime",
+            "type": "string"
+          }
+        },
+        "required": [
+          "event_record_id",
+          "generation_number",
+          "root_content_hash",
+          "workout_start_datetime"
+        ],
+        "title": "WorkoutStreamsResponse",
+        "type": "object"
+      },
+      "WorkoutStructureResponse": {
+        "additionalProperties": false,
+        "description": "``GET .../structure`` - recorder events and activities in recorder order.\n\nBoth families are bounded by the ingest limits (2 000 events, 200\nactivities), so they are served whole rather than paginated.",
+        "properties": {
+          "activities": {
+            "$ref": "#/components/schemas/ServedActivities"
+          },
+          "event_record_id": {
+            "title": "Event Record Id",
+            "type": "string"
+          },
+          "events": {
+            "$ref": "#/components/schemas/ServedEvents"
+          },
+          "generation_number": {
+            "title": "Generation Number",
+            "type": "integer"
+          },
+          "root_content_hash": {
+            "title": "Root Content Hash",
+            "type": "string"
+          }
+        },
+        "required": [
+          "event_record_id",
+          "generation_number",
+          "root_content_hash",
+          "events",
+          "activities"
+        ],
+        "title": "WorkoutStructureResponse",
+        "type": "object"
+      }
+    },
+    "securitySchemes": {
+      "OAuth2PasswordBearer": {
+        "flows": {
+          "password": {
+            "scopes": {},
+            "tokenUrl": "/api/v1/auth/login"
+          }
+        },
+        "type": "oauth2"
+      }
+    }
+  },
+  "info": {
+    "title": "Open Wearables Workout Owned Detail V1",
+    "version": "1.0.0"
+  },
+  "openapi": "3.1.0",
+  "paths": {
+    "/api/v1/sdk/users/{user_id}/workout-details/tombstones": {
+      "post": {
+        "description": "Apply an authoritative source deletion.\n\nIdempotent: a repeat returns ``not_found``, which the device treats as\nsuccess - the workout is gone either way. Deletion is workout-level; there\nis no per-family clear in this wire version, because an empty HealthKit read\nis indistinguishable from a denied one and must never erase published data.",
+        "operationId": "post_workout_detail_tombstone_api_v1_sdk_users__user_id__workout_details_tombstones_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "user_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "User Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Open-Wearables-API-Key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Open-Wearables-Api-Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WorkoutDetailTombstone"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TombstoneResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "summary": "Post Workout Detail Tombstone",
+        "tags": [
+          "System: Workout Detail Uploads"
+        ]
+      }
+    },
+    "/api/v1/sdk/users/{user_id}/workout-details/uploads/{upload_id}": {
+      "get": {
+        "description": "The publication receipt the device checkpoint waits for.",
+        "operationId": "get_workout_detail_upload_api_v1_sdk_users__user_id__workout_details_uploads__upload_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "user_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "User Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "upload_id",
+            "required": true,
+            "schema": {
+              "title": "Upload Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Open-Wearables-API-Key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Open-Wearables-Api-Key"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UploadStateResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "summary": "Get Workout Detail Upload",
+        "tags": [
+          "System: Workout Detail Uploads"
+        ]
+      },
+      "put": {
+        "description": "Register the parent manifest of a chunked workout-detail upload.\n\nIdempotent: re-sending the identical manifest returns the current state.\nThe same ``upload_id`` with different content is a 409 - the id is derived\nfrom identity plus content, so a change in one without the other is a client\nbug, not a retry.",
+        "operationId": "put_workout_detail_manifest_api_v1_sdk_users__user_id__workout_details_uploads__upload_id__put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "user_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "User Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "upload_id",
+            "required": true,
+            "schema": {
+              "title": "Upload Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Open-Wearables-API-Key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Open-Wearables-Api-Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UploadManifest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UploadManifestResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "summary": "Put Workout Detail Manifest",
+        "tags": [
+          "System: Workout Detail Uploads"
+        ]
+      }
+    },
+    "/api/v1/sdk/users/{user_id}/workout-details/uploads/{upload_id}/chunks/{family}/{chunk_index}": {
+      "put": {
+        "description": "Stage one gzip-compressed columnar chunk.\n\n``X-Chunk-Checksum`` covers the *uncompressed* bytes: two gzip encoders\nproduce different compressed bytes for identical input, so hashing the wire\nform would make a legitimate retry from a different SDK build look like a\nconflicting chunk.\n\n``part_index`` applies to route chunks only; ``chunk_index`` is\nfamily-global even for route, and the part is named separately.",
+        "operationId": "put_workout_detail_chunk_api_v1_sdk_users__user_id__workout_details_uploads__upload_id__chunks__family___chunk_index__put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "user_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "User Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "upload_id",
+            "required": true,
+            "schema": {
+              "title": "Upload Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "family",
+            "required": true,
+            "schema": {
+              "title": "Family",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "chunk_index",
+            "required": true,
+            "schema": {
+              "title": "Chunk Index",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "part_index",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Part Index"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Chunk-Checksum",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f]{64}$",
+              "title": "X-Chunk-Checksum",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Uncompressed-Bytes",
+            "required": true,
+            "schema": {
+              "minimum": 0,
+              "title": "X-Uncompressed-Bytes",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Content-Encoding",
+            "required": true,
+            "schema": {
+              "title": "Content-Encoding",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Open-Wearables-API-Key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Open-Wearables-Api-Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "format": "binary",
+                "type": "string"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChunkAcceptedResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "summary": "Put Workout Detail Chunk",
+        "tags": [
+          "System: Workout Detail Uploads"
+        ]
+      }
+    },
+    "/api/v1/sdk/users/{user_id}/workout-details/uploads/{upload_id}/complete": {
+      "post": {
+        "description": "Validate every staged chunk and publish atomically.\n\nDeliberately synchronous rather than dispatched to Celery. The work is\nalready bounded by the chunk limits, and the device is blocked on a terminal\nstate: a queue hop would add a second place for the publication receipt to\nbe lost without making anything faster. The Celery ``/sync`` path exists for\nthe legacy unbounded firehose, which has no such bound.\n\nRetry-safe: repeating a completion returns the same terminal state.",
+        "operationId": "complete_workout_detail_upload_api_v1_sdk_users__user_id__workout_details_uploads__upload_id__complete_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "user_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "User Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "upload_id",
+            "required": true,
+            "schema": {
+              "title": "Upload Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Open-Wearables-API-Key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Open-Wearables-Api-Key"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UploadCompleteResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "summary": "Complete Workout Detail Upload",
+        "tags": [
+          "System: Workout Detail Uploads"
+        ]
+      }
+    },
+    "/api/v1/users/{user_id}/events/workouts/{event_record_id}/detail": {
+      "get": {
+        "description": "Stored detail for one workout: manifests, provenance and aggregates.\n\nReturns what the published generation *contains* - per-family availability,\ncounts, coverage, declared gaps and content hashes - together with the same\nworkout summary the events list route serves and a bounded, typed\n`source_detail` of Apple provenance.\n\nNo route points and no samples are returned here, at any size. Fetch geometry\nfrom `/route`, series from `/streams` and recorder structure from\n`/structure`; this endpoint is cheap enough to call for every item in a list.\n\n`availability` per family is one of `available`, `partial`,\n`pending_enrichment`, `not_available_or_not_authorized` or `invalid`. There\nis deliberately no `permission_denied`: HealthKit makes a denied read\nindistinguishable from missing data, so claiming to know the difference\nwould be a lie.",
+        "operationId": "get_workout_owned_detail_api_v1_users__user_id__events_workouts__event_record_id__detail_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "user_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "User Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "event_record_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Event Record Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Open-Wearables-API-Key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Open-Wearables-Api-Key"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkoutOwnedDetailResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "304": {
+            "description": "Not Modified - the requested representation matches If-None-Match."
+          },
+          "404": {
+            "description": "No owned detail for this workout, or it is not this user's workout."
+          },
+          "422": {
+            "description": "`unknown_metric`, or `max_points_out_of_range`."
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "summary": "Get Workout Owned Detail",
+        "tags": [
+          "External: Workout Detail"
+        ]
+      }
+    },
+    "/api/v1/users/{user_id}/events/workouts/{event_record_id}/route": {
+      "get": {
+        "description": "The workout route as one encoded polyline, plus its structure.\n\nGeometry is returned only as a `google_polyline_5` string; raw coordinate\narrays are never served by this API. `bounds`, `parts`, `gaps` and `quality`\ndescribe the line without exposing it point by point.\n\nSimplification is geometry-aware (Douglas-Peucker driven by the point\nbudget), so switchbacks and hairpins survive while straight sections are\nthinned. The first and last coordinate of every part are always retained,\nwhich means a pause or a tunnel can never be smoothed into a leg the user did\nnot travel. Parts are encoded contiguously in part order; break the decoded\nline at each entry in `gaps`.\n\n`polyline` is `null` when the route is absent or still pending enrichment - a\nmissing route never fails the workout or its other families, and no route is\never fabricated for an indoor session.",
+        "operationId": "get_workout_owned_route_api_v1_users__user_id__events_workouts__event_record_id__route_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "user_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "User Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "event_record_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Event Record Id",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Maximum coordinates in the encoded polyline. Defaults to 1500.",
+            "in": "query",
+            "name": "max_points",
+            "required": false,
+            "schema": {
+              "default": 1500,
+              "description": "Maximum coordinates in the encoded polyline. Defaults to 1500.",
+              "maximum": 5000,
+              "minimum": 2,
+              "title": "Max Points",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Open-Wearables-API-Key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Open-Wearables-Api-Key"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkoutRouteResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "304": {
+            "description": "Not Modified - the requested representation matches If-None-Match."
+          },
+          "404": {
+            "description": "No owned detail for this workout, or it is not this user's workout."
+          },
+          "422": {
+            "description": "`unknown_metric`, or `max_points_out_of_range`."
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "summary": "Get Workout Owned Route",
+        "tags": [
+          "External: Workout Detail"
+        ]
+      }
+    },
+    "/api/v1/users/{user_id}/events/workouts/{event_record_id}/streams": {
+      "get": {
+        "description": "Quantity streams for one workout, bounded to a display budget.\n\nEach metric keeps its own clock, unit, source and declared gaps - heart rate\nand any future metric are never resampled onto a shared axis.\n\nDownsampling preserves the first and last sample, the samples on both sides\nof every declared gap, interval boundaries, and the minimum and maximum of\neach bucket, so a peak or trough is never dropped. `downsampled` says whether\nanything was removed and `sample_count_full` gives the stored resolution.\nWhen the mandatory boundary samples alone exceed `max_points` they are all\nstill returned: merging the two sides of a gap to respect a display limit\nwould invent continuity that never existed.\n\nAn unrecognized metric is a 422 (`unknown_metric`). A metric with no\npublished stream is simply absent from `streams`; `/detail` reports\navailability.",
+        "operationId": "get_workout_owned_streams_api_v1_users__user_id__events_workouts__event_record_id__streams_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "user_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "User Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "event_record_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Event Record Id",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Comma-separated metric names. Currently only `heart_rate` is served.",
+            "in": "query",
+            "name": "metrics",
+            "required": false,
+            "schema": {
+              "default": "heart_rate",
+              "description": "Comma-separated metric names. Currently only `heart_rate` is served.",
+              "title": "Metrics",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Maximum points per metric. Defaults to 400; 600 is the display cap.",
+            "in": "query",
+            "name": "max_points",
+            "required": false,
+            "schema": {
+              "default": 400,
+              "description": "Maximum points per metric. Defaults to 400; 600 is the display cap.",
+              "maximum": 600,
+              "minimum": 4,
+              "title": "Max Points",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Open-Wearables-API-Key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Open-Wearables-Api-Key"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkoutStreamsResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "304": {
+            "description": "Not Modified - the requested representation matches If-None-Match."
+          },
+          "404": {
+            "description": "No owned detail for this workout, or it is not this user's workout."
+          },
+          "422": {
+            "description": "`unknown_metric`, or `max_points_out_of_range`."
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "summary": "Get Workout Owned Streams",
+        "tags": [
+          "External: Workout Detail"
+        ]
+      }
+    },
+    "/api/v1/users/{user_id}/events/workouts/{event_record_id}/structure": {
+      "get": {
+        "description": "Recorder-provided events and activities for one workout.\n\nEvents are the native `HKWorkoutEvent` sequence - `pause`, `resume`,\n`automatic_pause`, `automatic_resume`, `lap`, `segment`, `marker` - in\nrecorder order. These types are not interchangeable: laps normally do not\noverlap while segments may, and a legacy zero-duration lap keeps its `null`\nend rather than being handed a synthetic one.\n\nActivities are `HKWorkoutActivity` entries (iOS 16+): multisport legs,\ntransitions and explicitly recorded interval activities, with the\nper-activity statistics the recorder reported. They are not laps, and a\ndefault whole-workout activity is not an interval session.\n\nBoth families are bounded at ingest, so they are returned whole rather than\npaginated.",
+        "operationId": "get_workout_owned_structure_api_v1_users__user_id__events_workouts__event_record_id__structure_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "user_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "User Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "event_record_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Event Record Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Open-Wearables-API-Key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Open-Wearables-Api-Key"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkoutStructureResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "304": {
+            "description": "Not Modified - the requested representation matches If-None-Match."
+          },
+          "404": {
+            "description": "No owned detail for this workout, or it is not this user's workout."
+          },
+          "422": {
+            "description": "`unknown_metric`, or `max_points_out_of_range`."
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "summary": "Get Workout Owned Structure",
+        "tags": [
+          "External: Workout Detail"
+        ]
+      }
+    }
+  }
+}

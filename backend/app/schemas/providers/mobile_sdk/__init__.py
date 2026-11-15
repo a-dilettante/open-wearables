@@ -1,3 +1,4 @@
+from .expanded_metrics import DeletedMetric, MetricSeriesSample
 from .sdk_log_events import (
     DeviceStateEvent,
     HistoricalDataSyncStartEvent,
@@ -37,4 +38,6 @@ __all__ = [
     "WorkoutStatistic",
     "SourceInfo",
     "OSVersion",
+    "MetricSeriesSample",
+    "DeletedMetric",
 ]

@@ -1,8 +1,8 @@
 from uuid import UUID
 from datetime import datetime
 
-from sqlalchemy import UniqueConstraint
-from sqlalchemy.orm import Mapped
+from sqlalchemy import UniqueConstraint, false
+from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database import BaseDbModel
 from app.mappings import (
@@ -32,8 +32,14 @@ class SeriesSample(BaseDbModel):
     external_id: Mapped[str_100 | None]
     data_source_id: Mapped[FKDataSource]
     recorded_at: Mapped[datetime]
+    recorded_end_at: Mapped[datetime | None]
+    parent_external_id: Mapped[str_100 | None]
     zone_offset: Mapped[str_10 | None]
     window_seconds: Mapped[int | None]
     value: Mapped[numeric_unbounded]
     series_type_definition_id: Mapped[FKSeriesTypeDefinition]
     is_daily_total: Mapped[bool | None] # True = pre-aggregated daily total; False = granular intraday samples
+    # Circle fork: interval kind and whether the SDK value was already unit-normalised.
+    # Server defaults as created by the apple_sample_fidelity migration.
+    sample_kind: Mapped[str_10] = mapped_column(default="continuous", server_default="continuous", nullable=False)
+    unit_normalized: Mapped[bool] = mapped_column(default=False, server_default=false(), nullable=False)

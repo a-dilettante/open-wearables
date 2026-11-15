@@ -422,11 +422,15 @@ class DataPointSeriesRepository(
         external_id: str | None
         data_source_id: UUID
         recorded_at: datetime
+        recorded_end_at: datetime | None
+        parent_external_id: str | None
         zone_offset: str | None
         window_seconds: int | None
         value: Decimal | float | int
         series_type_definition_id: int
         is_daily_total: bool | None
+        sample_kind: str
+        unit_normalized: bool
 
     # Single source of truth for the COPY/INSERT column list, derived from _StagingRow's
     # own field names above so the SQL text and the row shape can't drift apart.
@@ -451,11 +455,15 @@ class DataPointSeriesRepository(
                     external_id=creator.external_id,
                     data_source_id=source_id,
                     recorded_at=creator.recorded_at,
+                    recorded_end_at=creator.recorded_end_at,
+                    parent_external_id=creator.parent_external_id,
                     zone_offset=creator.zone_offset,
                     window_seconds=creator.window_seconds,
                     value=round(creator.value, SERIES_VALUE_SCALE),
                     series_type_definition_id=get_series_type_id(creator.series_type),
                     is_daily_total=None,
+                    sample_kind=creator.sample_kind,
+                    unit_normalized=creator.unit_normalized,
                 )
             )
 
@@ -512,12 +520,20 @@ class DataPointSeriesRepository(
                             value = excluded.value,
                             zone_offset = excluded.zone_offset,
                             window_seconds = excluded.window_seconds,
-                            is_daily_total = excluded.is_daily_total
+                            is_daily_total = excluded.is_daily_total,
+                            recorded_end_at = excluded.recorded_end_at,
+                            parent_external_id = excluded.parent_external_id,
+                            sample_kind = excluded.sample_kind,
+                            unit_normalized = excluded.unit_normalized
                         WHERE series_sample.value IS DISTINCT FROM excluded.value
                            OR series_sample.external_id IS DISTINCT FROM excluded.external_id
                            OR series_sample.zone_offset IS DISTINCT FROM excluded.zone_offset
                            OR series_sample.window_seconds IS DISTINCT FROM excluded.window_seconds
                            OR series_sample.is_daily_total IS DISTINCT FROM excluded.is_daily_total
+                           OR series_sample.recorded_end_at IS DISTINCT FROM excluded.recorded_end_at
+                           OR series_sample.parent_external_id IS DISTINCT FROM excluded.parent_external_id
+                           OR series_sample.sample_kind IS DISTINCT FROM excluded.sample_kind
+                           OR series_sample.unit_normalized IS DISTINCT FROM excluded.unit_normalized
                         RETURNING (xmax = 0) AS was_insert, series_type_definition_id
                     )
                     SELECT series_type_definition_id, count(*) FILTER (WHERE was_insert) AS inserted

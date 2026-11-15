@@ -238,3 +238,8 @@ HISTORY_RULES: tuple[HistoryRule, ...] = (
         session=SessionMatch.WORKOUT_ENDING,
     ),
 )
+
+# Circle fork: rules for rows only the fork wrote.
+from app.constants.series_types.history_rules_fork import fork_history_rules  # noqa: E402
+
+HISTORY_RULES = (*HISTORY_RULES, *fork_history_rules())

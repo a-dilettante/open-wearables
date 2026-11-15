@@ -78,6 +78,10 @@ def _to_sample(
     period_end: datetime | None = None,
     computed_by: ComputedBy | None = None,
     stats: SeriesStats | None = None,
+    end_timestamp: datetime | None = None,
+    parent_id: str | None = None,
+    sample_kind: str | None = None,
+    unit_normalized: bool | None = None,
 ) -> TimeSeriesSample:
     series_type = get_series_type_from_id(series_type_definition_id)
     source = None
@@ -91,6 +95,8 @@ def _to_sample(
         )
     return TimeSeriesSample(
         timestamp=timestamp,
+        end_timestamp=end_timestamp,
+        parent_id=parent_id,
         zone_offset=zone_offset,
         type=series_type,
         value=float(value),
@@ -101,6 +107,8 @@ def _to_sample(
         period_end=period_end,
         computed_by=computed_by,
         stats=stats,
+        sample_kind=sample_kind,
+        unit_normalized=unit_normalized,
     )
 
 
@@ -537,6 +545,10 @@ class TimeSeriesService(
                 sample.is_daily_total,
                 data_source,
                 window_seconds=sample.window_seconds,
+                end_timestamp=sample.recorded_end_at,
+                parent_id=sample.parent_external_id,
+                sample_kind=sample.sample_kind,
+                unit_normalized=sample.unit_normalized,
             )
             for sample, data_source in samples
         ]

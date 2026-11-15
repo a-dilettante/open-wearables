@@ -1,0 +1,411 @@
+"""Generations, identity resolution and tombstones for workout-owned detail."""
+
+from collections.abc import Generator
+from datetime import timedelta
+from typing import Any
+from unittest.mock import patch
+
+import pytest
+from sqlalchemy.orm import Session
+from starlette.testclient import TestClient
+
+from app.config import settings
+from app.models import (
+    DataSource,
+    EventRecord,
+    User,
+    WorkoutDetailGeneration,
+    WorkoutDetailRevisionOutbox,
+    WorkoutEventEntry,
+    WorkoutRouteManifest,
+    WorkoutSourceIdentity,
+    WorkoutStreamManifest,
+)
+from app.repositories.data_source_repository import DataSourceRepository
+from app.schemas.enums import ProviderName
+from app.services.sdk_token_service import create_sdk_user_token
+from tests.api.v1.workout_detail_builders import (
+    WORKOUT_END,
+    WORKOUT_START,
+    UploadApi,
+    build_upload,
+    event_entry,
+    heart_rate_chunk,
+    identity,
+    route_chunk,
+)
+from tests.factories import EventRecordFactory, UserFactory
+
+WORKOUT_UUID = "00000000-0000-4000-8000-000000000001"
+
+
+@pytest.fixture(autouse=True)
+def enable_ingest() -> Generator[None, None, None]:
+    with patch.object(settings, "workout_owned_detail_ingest_enabled", True):
+        yield
+
+
+@pytest.fixture
+def user(db: Session) -> User:
+    return UserFactory()
+
+
+@pytest.fixture
+def api(client: TestClient, api_v1_prefix: str, user: User) -> UploadApi:
+    return UploadApi(client, api_v1_prefix, user.id, create_sdk_user_token("app_test", str(user.id)))
+
+
+@pytest.fixture
+def apple_source(db: Session, user: User) -> DataSource:
+    """The data source an upload from these fixtures resolves onto."""
+    source = DataSourceRepository().ensure_data_source(
+        db,
+        user_id=user.id,
+        provider=ProviderName.APPLE,
+        device_model="Watch7,1",
+        source="Synthetic Watch",
+        original_source_name="Synthetic Watch",
+    )
+    db.commit()
+    return source
+
+
+@pytest.fixture
+def intruder(db: Session) -> tuple[User, str]:
+    other = UserFactory()
+    db.commit()
+    return other, create_sdk_user_token("app_test", str(other.id))
+
+
+def _hr(values: tuple[float, ...] = (131.0, 132.0)) -> list:
+    points = [(index * 1_000_000, value, index) for index, value in enumerate(values)]
+    return [heart_rate_chunk(0, points)]
+
+
+def _route() -> list:
+    return [route_chunk(0, 0, [(0, 37.331, -122.031), (1_000_000, 37.332, -122.030)])]
+
+
+class TestGenerations:
+    def test_identical_content_under_a_new_upload_id_is_a_noop(self, api: UploadApi, db: Session) -> None:
+        upload = build_upload(heart_rate_chunks=_hr())
+        assert api.publish("upload-gen-first-1", upload).json()["state"] == "published"
+
+        # Same content, different idempotency key: the effective family set is
+        # unchanged, so there is nothing to publish.
+        repeat = api.publish("upload-gen-again-1", build_upload(heart_rate_chunks=_hr()))
+        assert repeat.json()["state"] == "noop"
+        assert repeat.json()["generation_number"] == 1
+        assert db.query(WorkoutDetailGeneration).count() == 1
+
+    def test_richer_content_publishes_a_second_generation(self, api: UploadApi, db: Session) -> None:
+        first = build_upload(heart_rate_chunks=_hr(), events=[event_entry(0, "lap", 0, 600_000_000)])
+        assert api.publish("upload-gen-one-001", first).json()["generation_number"] == 1
+
+        # Adds a route, addresses nothing else: heart_rate and events carry forward.
+        second = build_upload(route_chunks=_route(), omitted=["heart_rate", "events"])
+        result = api.publish("upload-gen-two-001", second)
+        assert result.json() == {"state": "published", "generation_number": 2, "failure_reason": None}
+
+        generations = db.query(WorkoutDetailGeneration).order_by(WorkoutDetailGeneration.generation_number).all()
+        assert [g.generation_number for g in generations] == [1, 2]
+        assert [g.is_published for g in generations] == [False, True]
+
+        published = generations[1]
+        assert db.query(WorkoutRouteManifest).filter_by(generation_id=published.id).count() == 1
+        assert db.query(WorkoutStreamManifest).filter_by(generation_id=published.id).count() == 1
+        assert db.query(WorkoutEventEntry).filter_by(generation_id=published.id).count() == 1
+
+    def test_carried_family_keeps_its_content_hash(self, api: UploadApi, db: Session) -> None:
+        api.publish("upload-carry-one-1", build_upload(heart_rate_chunks=_hr()))
+        original = db.query(WorkoutStreamManifest).one().content_hash
+
+        api.publish("upload-carry-two-1", build_upload(route_chunks=_route(), omitted=["heart_rate"]))
+
+        published = db.query(WorkoutDetailGeneration).filter_by(is_published=True).one()
+        carried = db.query(WorkoutStreamManifest).filter_by(generation_id=published.id).one()
+        assert carried.content_hash == original
+
+    def test_replaced_family_is_swapped_not_appended(self, api: UploadApi, db: Session) -> None:
+        api.publish("upload-swap-one-01", build_upload(heart_rate_chunks=_hr()))
+        original = db.query(WorkoutStreamManifest).one().content_hash
+
+        richer = build_upload(heart_rate_chunks=_hr((131.0, 132.0, 140.0, 141.0)))
+        assert api.publish("upload-swap-two-01", richer).json()["generation_number"] == 2
+
+        published = db.query(WorkoutDetailGeneration).filter_by(is_published=True).one()
+        manifests = db.query(WorkoutStreamManifest).filter_by(generation_id=published.id).all()
+        assert len(manifests) == 1, "a replaced family must not accumulate a second manifest"
+        assert manifests[0].content_hash != original
+        assert manifests[0].sample_count == 4
+
+    def test_ten_sequential_completions_produce_one_generation(self, api: UploadApi, db: Session) -> None:
+        upload = build_upload(heart_rate_chunks=_hr())
+        assert api.publish("upload-replay-ten-1", upload).json()["state"] == "published"
+
+        for _ in range(9):
+            again = api.complete("upload-replay-ten-1")
+            assert again.json() == {"state": "published", "generation_number": 1, "failure_reason": None}
+
+        assert db.query(WorkoutDetailGeneration).count() == 1
+        assert db.query(WorkoutStreamManifest).count() == 1
+
+    def test_publication_writes_one_outbox_event_with_ids_only(self, api: UploadApi, db: Session) -> None:
+        api.publish("upload-outbox-001", build_upload(heart_rate_chunks=_hr()))
+
+        row = db.query(WorkoutDetailRevisionOutbox).one()
+        assert row.event_type == "published"
+        assert row.event_record_id is not None
+        assert row.generation_id is not None
+        assert row.payload["generation_number"] == 1
+        assert set(row.payload) == {
+            "event_record_id",
+            "generation_id",
+            "generation_number",
+            "root_content_hash",
+            "identity_hash_prefix",
+            "replaced_families",
+            "carried_families",
+            "schema_version",
+            "provider",
+            "deleted",
+            "user_id",
+        }
+
+    def test_a_noop_publishes_no_revision_event(self, api: UploadApi, db: Session) -> None:
+        api.publish("upload-noopbox-01", build_upload(heart_rate_chunks=_hr()))
+        api.publish("upload-noopbox-02", build_upload(heart_rate_chunks=_hr()))
+
+        assert db.query(WorkoutDetailRevisionOutbox).count() == 1
+
+
+class TestIdentityResolution:
+    def test_a_new_workout_is_created_with_no_aggregates(self, api: UploadApi, db: Session) -> None:
+        api.publish("upload-newwork-001", build_upload(heart_rate_chunks=_hr()))
+
+        record = db.query(EventRecord).filter_by(category="workout").one()
+        assert record.external_id == WORKOUT_UUID
+        assert record.start_datetime == WORKOUT_START
+        assert record.type == "running"
+        assert record.workout_detail is not None
+        assert record.workout_detail.heart_rate_avg is None
+        assert record.workout_detail.distance is None
+
+    def test_second_upload_attaches_to_the_same_workout(self, api: UploadApi, db: Session) -> None:
+        api.publish("upload-attach-001", build_upload(heart_rate_chunks=_hr()))
+        api.publish("upload-attach-002", build_upload(route_chunks=_route(), omitted=["heart_rate"]))
+
+        assert db.query(EventRecord).filter_by(category="workout").count() == 1
+        assert db.query(WorkoutSourceIdentity).count() == 1
+
+    def test_sync_identifier_resolves_ahead_of_the_workout_uuid(self, api: UploadApi, db: Session) -> None:
+        block = identity(workout_uuid=WORKOUT_UUID, sync_identifier="sync-0001", sync_version=1)
+        api.publish("upload-syncid-001", build_upload(identity_block=block, heart_rate_chunks=_hr()))
+
+        # The device re-exported the workout, so HealthKit minted a new object
+        # UUID; the sync identifier still names the same logical workout.
+        moved = identity(
+            workout_uuid="00000000-0000-4000-8000-0000000000ff",
+            sync_identifier="sync-0001",
+            sync_version=2,
+        )
+        api.publish("upload-syncid-002", build_upload(identity_block=moved, route_chunks=_route()))
+
+        assert db.query(EventRecord).filter_by(category="workout").count() == 1
+
+    def test_legacy_workout_is_matched_by_external_id(
+        self, api: UploadApi, db: Session, apple_source: DataSource
+    ) -> None:
+        legacy = EventRecordFactory(
+            data_source=apple_source,
+            category="workout",
+            external_id=WORKOUT_UUID,
+            start_datetime=WORKOUT_START,
+            end_datetime=WORKOUT_END,
+        )
+        db.commit()
+
+        api.publish("upload-legacy-0001", build_upload(heart_rate_chunks=_hr()))
+
+        assert db.query(EventRecord).filter_by(category="workout").count() == 1
+        assert db.query(WorkoutDetailGeneration).one().event_record_id == legacy.id
+
+    def test_ambiguous_external_id_fails_rather_than_guessing(
+        self, api: UploadApi, db: Session, apple_source: DataSource
+    ) -> None:
+        for offset in (0, 1):
+            EventRecordFactory(
+                data_source=apple_source,
+                category="workout",
+                external_id=WORKOUT_UUID,
+                start_datetime=WORKOUT_START + timedelta(hours=offset),
+                end_datetime=WORKOUT_END + timedelta(hours=offset),
+            )
+        db.commit()
+
+        result = api.publish("upload-ambig-0001", build_upload(heart_rate_chunks=_hr()))
+        assert result.json()["state"] == "failed"
+        assert result.json()["failure_reason"] == "ambiguous_identity"
+        assert db.query(WorkoutDetailGeneration).count() == 0
+
+
+class TestSyncVersionOrdering:
+    def _publish(self, api: UploadApi, upload_id: str, version: int | None, values: tuple[float, ...]) -> Any:
+        block = identity(sync_identifier="sync-0001", sync_version=version)
+        return api.publish(upload_id, build_upload(identity_block=block, heart_rate_chunks=_hr(values))).json()
+
+    def test_older_version_under_the_same_identifier_is_rejected(self, api: UploadApi, db: Session) -> None:
+        assert self._publish(api, "upload-sv-new-0001", 5, (131.0, 132.0))["state"] == "published"
+
+        stale = self._publish(api, "upload-sv-old-0001", 3, (140.0, 141.0, 142.0))
+        assert stale["state"] == "failed"
+        assert stale["failure_reason"] == "stale_sync_version"
+        assert db.query(WorkoutDetailGeneration).count() == 1
+
+    def test_newer_version_is_accepted(self, api: UploadApi) -> None:
+        self._publish(api, "upload-sv-base-001", 5, (131.0, 132.0))
+        newer = self._publish(api, "upload-sv-next-001", 6, (140.0, 141.0, 142.0))
+        assert newer["state"] == "published"
+        assert newer["generation_number"] == 2
+
+    def test_versions_are_not_compared_when_one_side_is_absent(self, api: UploadApi) -> None:
+        self._publish(api, "upload-sv-none-001", None, (131.0, 132.0))
+        later = self._publish(api, "upload-sv-some-001", 2, (140.0, 141.0, 142.0))
+        assert later["state"] == "published"
+
+    def test_versions_are_not_compared_across_sync_identifiers(self, api: UploadApi, db: Session) -> None:
+        first = identity(sync_identifier="sync-aaaa", sync_version=9)
+        api.publish("upload-sv-ida-0001", build_upload(identity_block=first, heart_rate_chunks=_hr()))
+
+        # A different workout entirely, whose writer restarted its counter. The
+        # lower number carries no ordering meaning across identities, so it must
+        # publish rather than be mistaken for a stale correction of the first.
+        second = identity(
+            workout_uuid="00000000-0000-4000-8000-0000000000bb",
+            sync_identifier="sync-bbbb",
+            sync_version=1,
+            start=WORKOUT_START + timedelta(hours=2),
+            end=WORKOUT_END + timedelta(hours=2),
+        )
+        result = api.publish("upload-sv-idb-0001", build_upload(identity_block=second, heart_rate_chunks=_hr()))
+        assert result.json()["state"] == "published"
+        assert db.query(EventRecord).filter_by(category="workout").count() == 2
+
+
+class TestWorkoutCreationConflicts:
+    def test_a_colliding_time_window_is_reported_not_crashed(self, api: UploadApi, db: Session) -> None:
+        """event_record is still keyed by (data_source, start, end).
+
+        A second, genuinely different workout that lands on an occupied window
+        cannot be created. That is a conflict to report, never a guess and never
+        a 500.
+        """
+        api.publish("upload-window-0001", build_upload(heart_rate_chunks=_hr()))
+
+        collider = identity(workout_uuid="00000000-0000-4000-8000-0000000000dd")
+        result = api.publish("upload-window-0002", build_upload(identity_block=collider, heart_rate_chunks=_hr()))
+
+        assert result.status_code == 200
+        assert result.json()["state"] == "failed"
+        assert result.json()["failure_reason"] == "identity_conflict"
+        assert db.query(EventRecord).filter_by(category="workout").count() == 1
+
+
+class TestCrossUserIsolation:
+    def test_a_token_cannot_address_another_users_path(
+        self,
+        api: UploadApi,
+        client: TestClient,
+        api_v1_prefix: str,
+        user: User,
+        intruder: tuple[User, str],
+    ) -> None:
+        api.publish("upload-isolate-001", build_upload(heart_rate_chunks=_hr()))
+        _, token = intruder
+
+        response = client.get(
+            f"{api_v1_prefix}/sdk/users/{user.id}/workout-details/uploads/upload-isolate-001",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 403
+
+    def test_another_users_upload_is_invisible(
+        self, api: UploadApi, client: TestClient, api_v1_prefix: str, intruder: tuple[User, str]
+    ) -> None:
+        api.publish("upload-isolate-002", build_upload(heart_rate_chunks=_hr()))
+        other, token = intruder
+        other_api = UploadApi(client, api_v1_prefix, other.id, token)
+
+        assert other_api.state("upload-isolate-002").status_code == 404
+        assert other_api.complete("upload-isolate-002").status_code == 404
+
+    def test_another_users_workout_is_not_reused(
+        self, api: UploadApi, client: TestClient, api_v1_prefix: str, intruder: tuple[User, str], db: Session
+    ) -> None:
+        api.publish("upload-isolate-003", build_upload(heart_rate_chunks=_hr()))
+        other, token = intruder
+        other_api = UploadApi(client, api_v1_prefix, other.id, token)
+
+        # Same HealthKit identity, different account: it must resolve to that
+        # account's own workout, never the first user's.
+        published = other_api.publish("upload-isolate-004", build_upload(heart_rate_chunks=_hr()))
+        assert published.json()["state"] == "published"
+        assert db.query(EventRecord).filter_by(category="workout").count() == 2
+
+
+class TestTombstones:
+    def _tombstone(self, workout_uuid: str = WORKOUT_UUID) -> dict[str, Any]:
+        return {
+            "schema_version": 1,
+            "identity": {
+                "provider": "apple",
+                "healthkit_workout_uuid": workout_uuid,
+                "source_bundle_id": "com.example.recorder",
+                "healthkit_sync_identifier": None,
+            },
+            "deleted_at": (WORKOUT_END + timedelta(hours=1)).isoformat(),
+        }
+
+    def test_deletion_cascades_and_the_event_survives(self, api: UploadApi, db: Session) -> None:
+        api.publish("upload-tomb-0001", build_upload(heart_rate_chunks=_hr(), route_chunks=_route()))
+        assert db.query(WorkoutDetailGeneration).count() == 1
+
+        response = api.tombstone(self._tombstone())
+        assert response.status_code == 200
+        assert response.json() == {"state": "deleted"}
+
+        assert db.query(EventRecord).filter_by(category="workout").count() == 0
+        assert db.query(WorkoutDetailGeneration).count() == 0
+        assert db.query(WorkoutStreamManifest).count() == 0
+        assert db.query(WorkoutRouteManifest).count() == 0
+        assert db.query(WorkoutSourceIdentity).count() == 0
+
+        deletion = db.query(WorkoutDetailRevisionOutbox).filter_by(event_type="deleted").one()
+        assert deletion.event_record_id is None
+        assert deletion.generation_id is None
+        assert deletion.payload["generation_number"] == 1
+        assert "identity_hash_prefix" in deletion.payload
+
+    def test_the_publication_event_also_survives_the_cascade(self, api: UploadApi, db: Session) -> None:
+        api.publish("upload-tomb-0002", build_upload(heart_rate_chunks=_hr()))
+        api.tombstone(self._tombstone())
+
+        published = db.query(WorkoutDetailRevisionOutbox).filter_by(event_type="published").one()
+        assert published.event_record_id is None, "the FK detaches instead of destroying the row"
+        assert published.payload["generation_number"] == 1
+
+    def test_tombstone_is_idempotent(self, api: UploadApi, db: Session) -> None:
+        api.publish("upload-tomb-0003", build_upload(heart_rate_chunks=_hr()))
+
+        assert api.tombstone(self._tombstone()).json() == {"state": "deleted"}
+        assert api.tombstone(self._tombstone()).json() == {"state": "not_found"}
+        assert db.query(WorkoutDetailRevisionOutbox).filter_by(event_type="deleted").count() == 1
+
+    def test_unknown_workout_is_not_found(self, api: UploadApi) -> None:
+        response = api.tombstone(self._tombstone("00000000-0000-4000-8000-0000000000cc"))
+        assert response.json() == {"state": "not_found"}
+
+    def test_tombstone_without_any_identifier_is_refused(self, api: UploadApi) -> None:
+        body = self._tombstone()
+        body["identity"]["healthkit_workout_uuid"] = None
+        assert api.tombstone(body).status_code == 400

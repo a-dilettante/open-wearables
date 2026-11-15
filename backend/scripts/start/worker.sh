@@ -4,7 +4,7 @@ set -e -x
 scripts/start/install_extensions.sh
 
 echo "Starting I/O worker..."
-uv run celery -A app.main:celery_app worker --loglevel=info --pool=threads -Q default,sdk_sync,garmin_sync,webhook_sync -n io@%h &
+uv run celery -A app.main:celery_app worker --loglevel=info --pool=threads --concurrency="${CELERY_WORKER_CONCURRENCY:-2}" --prefetch-multiplier=1 -Q default,sdk_sync,garmin_sync,webhook_sync -n io@%h &
 io_pid=$!
 
 echo "Starting CPU worker..."

@@ -342,9 +342,28 @@ class StravaWorkouts(BaseWorkoutsTemplate):
         try:
             timeseries_service.bulk_create_samples(db, samples)
             nested.commit()
+            # ``bulk_create_samples`` deliberately leaves transaction ownership
+            # with the caller.  Strava's workout/detail repositories commit while
+            # creating the parent record, but this path runs after that commit and
+            # can be the last write in a webhook or sync session.  Without an
+            # explicit commit here, the released savepoint remains in the outer
+            # transaction and SessionLocal closes it with a rollback; the workout
+            # is persisted while all of its streams disappear.  Commit only after
+            # the savepoint has succeeded so a failed batch still remains isolated
+            # from the parent workout transaction.
+            db.commit()
             return len(samples)
         except Exception as exc:
-            nested.rollback()
+            # ``nested.commit()`` releases the savepoint.  If the outer commit
+            # then fails, calling rollback on that released savepoint raises
+            # ResourceClosedError and hides the actual persistence failure.
+            if nested.is_active:
+                nested.rollback()
+            else:
+                # The outer transaction may be failed after a commit error;
+                # clear it before returning so the caller can continue with the
+                # already-persisted workout or handle the original exception.
+                db.rollback()
             log_and_capture_error(
                 exc,
                 self.logger,

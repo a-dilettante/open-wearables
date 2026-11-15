@@ -417,10 +417,12 @@ class TestAppleSDKImport:
         import_service: ImportService,
         sample_sdk_payload: dict[str, Any],
     ) -> None:
-        """One new + one re-sent sample must surface as 1 inserted / 1 updated.
+        """The insert/update split must reach UploadDataResponse.
 
         process_sdk_upload_task reads these off UploadDataResponse, so a value that stops
-        at load_data would silently report "0 new, 0 updated" on every sync.
+        at load_data would silently report "0 new, 0 updated" on every sync. Circle fork: a
+        re-sent identified record is replaced (2 inserted / 0 updated); only an anonymous
+        re-send upserts in place, surfacing as 1 inserted / 1 updated beside a new sample.
         """
         user = UserFactory()
         record = sample_sdk_payload["data"]["records"][0]
@@ -435,8 +437,17 @@ class TestAppleSDKImport:
         first = import_service.import_data_from_request(db, json.dumps(payload), "application/json", str(user.id))
         assert (first.records_inserted, first.records_updated) == (1, 0)
 
-        # re-send the first sample (upsert in place) alongside a genuinely new one
+        # Circle fork: an identified record is a replacement snapshot: its exact
+        # parent/metric identity is deleted before the new rows land, so a re-send
+        # with the same id counts as inserted again rather than updated in place.
         payload["data"]["records"] = [record, second]
+        replaced = import_service.import_data_from_request(db, json.dumps(payload), "application/json", str(user.id))
+        assert (replaced.records_saved, replaced.records_inserted, replaced.records_updated) == (2, 2, 0)
+
+        # An anonymous re-send cannot be replaced by identity, so it takes the
+        # upsert path and must surface as updated alongside the genuinely new one.
+        third = {**second, "id": None, "startDate": "2022-05-29T02:00:00Z", "endDate": "2022-05-29T02:05:00Z"}
+        payload["data"]["records"] = [{**record, "id": None}, third]
         again = import_service.import_data_from_request(db, json.dumps(payload), "application/json", str(user.id))
 
         assert again.records_saved == 2

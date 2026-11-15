@@ -68,10 +68,14 @@ class TimeSeriesSampleBase(BaseModel):
         description="Existing data source identifier if already created upstream.",
     )
     recorded_at: datetime
+    recorded_end_at: datetime | None = Field(None, description="End of the source interval, when supplied.")
+    parent_external_id: str | None = Field(None, description="Stable source record identifier owning this sample.")
     zone_offset: ZoneOffset = None
     window_seconds: int | None = Field(None, gt=0)
     value: Decimal | float | int
     series_type: SeriesType
+    sample_kind: Literal["continuous", "summary"] = "continuous"
+    unit_normalized: bool = False
     # True = daily total. False/None = not a daily total (summable sample); aggregation
     # treats None as False. Set explicitly by the provider save path (Garmin dailies vs epochs).
     is_daily_total: bool | None = None

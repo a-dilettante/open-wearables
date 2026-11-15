@@ -7,10 +7,15 @@ from decimal import Decimal
 from enum import StrEnum
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from app.constants.series_types.sdk import SDKMetricType, SleepPhase, WorkoutStatisticType
 from app.constants.workout_types import SDKWorkoutType
+from app.schemas.providers.mobile_sdk.expanded_metrics import (  # Circle fork
+    DeletedMetric,
+    MetricSeriesSample,
+    require_expanded_identity,
+)
 from app.schemas.sync_status import SyncScope
 
 
@@ -78,9 +83,15 @@ class MetricRecord(BaseModel):
     endDate: datetime
     zoneOffset: str | None = None
     source: SourceInfo | None = None
-    value: Decimal
+    value: Decimal | None = None
     unit: str | None
     metadata: list[dict[str, Any]] | dict[str, Any] | None = None
+    seriesSamples: list[MetricSeriesSample] | None = Field(None, max_length=100_000)
+
+    @model_validator(mode="after")
+    def validate_expanded_identity(self) -> "MetricRecord":
+        require_expanded_identity(self.id, self.seriesSamples)  # Circle fork
+        return self
 
 
 class SleepRecord(BaseModel):
@@ -137,6 +148,7 @@ class SyncRequestData(BaseModel):
         default_factory=list,
         description="Time-series health measurements (heart rate, steps, distance, etc.)",
     )
+    deletedMetrics: list[DeletedMetric] = Field(default_factory=list, max_length=100_000)
     sleep: list[SleepRecord] = Field(
         default_factory=list,
         description="Sleep phase records (in bed, awake, light, deep, REM).",

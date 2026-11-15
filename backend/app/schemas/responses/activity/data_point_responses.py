@@ -21,6 +21,8 @@ class SeriesStats(BaseModel):
 
 class TimeSeriesSample(BaseModel):
     timestamp: datetime
+    end_timestamp: datetime | None = None
+    parent_id: str | None = None
     zone_offset: ZoneOffset = None
     type: SeriesType
     value: float | int
@@ -35,6 +37,9 @@ class TimeSeriesSample(BaseModel):
     period_end: datetime | None = None
     computed_by: ComputedBy | None = None
     stats: SeriesStats | None = None
+    # Circle fork: raw-resolution sample semantics; None on bucket and period rows, which are not samples.
+    sample_kind: str | None = None
+    unit_normalized: bool | None = None
 
 
 class ActivityAggregateResult(TypedDict):

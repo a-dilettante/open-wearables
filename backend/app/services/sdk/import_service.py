@@ -56,6 +56,19 @@ from app.utils.sentry_helpers import log_and_capture_error
 from app.utils.structured_logging import log_structured
 
 from .device_resolution import extract_device_ids, extract_device_info, extract_device_type
+from .expanded_metrics import (
+    SAMPLE_INSERT_CHUNK_SIZE,
+    expand_series_samples,
+    iter_record_chunks,
+    normalize_running_unit,
+    record_sample_fields,
+    reject_partial_expanded_snapshot,
+    replace_metric_identities,
+    require_supported_apple_unit,
+    require_supported_apple_units,
+    workout_statistic_external_id,
+    workout_statistic_sample_fields,
+)
 from .sleep_service import handle_sleep_data
 
 # Health Connect's own mg/dL converter uses exactly 18.0, so values written to HC
@@ -153,6 +166,7 @@ def _parse_sync_request(raw: dict) -> tuple[SDKSyncRequest, list[InvalidRecord]]
             try:
                 good.append(model.model_validate(item))
             except ValidationError as exc:
+                reject_partial_expanded_snapshot(raw, key, item, exc)  # Circle fork
                 err = (exc.errors() or [{}])[0]
                 dropped.append(
                     {
@@ -168,7 +182,15 @@ def _parse_sync_request(raw: dict) -> tuple[SDKSyncRequest, list[InvalidRecord]]
     # Reconstruct via model_validate so Pydantic still rejects a bad envelope; `data` now
     # carries only the kept records.
     request = SDKSyncRequest.model_validate(
-        {**raw, "data": SyncRequestData(records=kept["records"], sleep=kept["sleep"], workouts=kept["workouts"])}
+        {
+            **raw,
+            "data": SyncRequestData(
+                records=kept["records"],
+                sleep=kept["sleep"],
+                workouts=kept["workouts"],
+                deletedMetrics=data.get("deletedMetrics", []),
+            ),
+        }
     )
     return request, dropped
 
@@ -220,6 +242,7 @@ class ImportService:
                 source_app_id,
                 device_manufacturer,
                 workout_id,
+                parent_external_id=external_id,
             )
 
             if duration is None:
@@ -311,7 +334,10 @@ class ImportService:
         value: Decimal,
         provider: str | None = None,
         sdk_version: str | None = None,
+        unit: str | None = None,
     ) -> Decimal:
+        # Circle fork: Apple running dynamics declared in m / s become the series' cm / ms.
+        value = normalize_running_unit(series_type, value, unit)
         match series_type:
             # meters → cm
             case SeriesType.height | SeriesType.walking_step_length:
@@ -332,7 +358,8 @@ class ImportService:
         time_series_samples: list[HeartRateSampleCreate | StepSampleCreate | TimeSeriesSampleCreate] = []
         user_uuid = UUID(user_id)
 
-        for rjson in records:
+        # Circle fork: one plain record per seriesSamples child, Apple running units checked.
+        for rjson in expand_series_samples(records, provider):
             record_type = rjson.type or ""
             value = Decimal(str(rjson.value))
             unit = (rjson.unit or "").strip().lower()
@@ -341,7 +368,7 @@ class ImportService:
 
             if not series_type:
                 continue
-            value = self._normalize_unit(series_type, value, provider, sdk_version)
+            value = self._normalize_unit(series_type, value, provider, sdk_version, rjson.unit)
 
             # Health Connect reports blood glucose in mmol/L; the series unit is mg/dL.
             if series_type == SeriesType.blood_glucose and unit.startswith("mmol"):
@@ -378,6 +405,7 @@ class ImportService:
                 value=value,
                 series_type=series_type,
                 is_daily_total=daily_total_flag(series_type, is_daily=False),
+                **record_sample_fields(rjson, series_type, provider),
             )
 
             match series_type:
@@ -413,6 +441,7 @@ class ImportService:
         source_app_id: str | None = None,
         device_manufacturer: str | None = None,
         record_id: UUID | None = None,
+        parent_external_id: str | None = None,
     ) -> tuple[EventRecordMetrics, list[TimeSeriesSampleCreate], int | float | None]:
         """
         Returns a tuple with the metrics, time series samples, and duration.
@@ -433,10 +462,13 @@ class ImportService:
 
             series_type = get_series_type_from_workout_statistic_type(stat.type)
             if series_type:
+                # Circle fork: Apple running statistics carry a checked unit, normalized like records.
+                require_supported_apple_unit(series_type, stat.unit, provider)
+                value = normalize_running_unit(series_type, value, stat.unit)
                 time_series_samples.append(
                     TimeSeriesSampleCreate(
                         id=uuid4(),
-                        external_id=None,
+                        external_id=workout_statistic_external_id(parent_external_id, stat.type),
                         user_id=user_uuid,
                         source=source_name,
                         device_model=device_model,
@@ -454,6 +486,7 @@ class ImportService:
                         session=SessionValue(record_id=record_id, stat=WORKOUT_STATISTIC_STAT.get(stat.type))
                         if record_id and series_type not in UNDECIDED_WORKOUT_SERIES
                         else None,
+                        **workout_statistic_sample_fields(parent_external_id, series_type, provider),
                     )
                 )
                 continue
@@ -513,6 +546,9 @@ class ImportService:
         records_updated = 0
         sleep_saved = 0
         types: set[str] = set()
+
+        # Circle fork: the unit policy holds for the whole payload before anything is written.
+        require_supported_apple_units(request.data.records, request.provider)
 
         # A nutrient record whose correlation isn't in this batch stays a loose sample.
         correlation_records = [r for r in request.data.records if (r.type or "") in MEAL_CORRELATION_TYPES]
@@ -579,14 +615,20 @@ class ImportService:
                 records_updated += counts.updated
                 types.update(sample.series_type.value for sample in time_series_samples)
 
+        # Circle fork: drop the parent/metric sets this payload replaces or deletes, then write the
+        # records in bounded chunks. The transaction stays open until the commit below, so a failing
+        # chunk rolls back the replacement as well.
+        replace_metric_identities(db_session, records, request.data.deletedMetrics, request.provider, UUID(user_id))
+
         # Process time series samples (records)
-        samples = self._build_statistic_bundles(records, request.provider, user_id, request.sdkVersion)
-        if samples:
-            counts = self.timeseries_service.bulk_create_samples(db_session, samples)
-            records_saved += len(samples)
-            records_inserted += counts.inserted
-            records_updated += counts.updated
-            types.update(sample.series_type.value for sample in samples)
+        for chunk in iter_record_chunks(records, SAMPLE_INSERT_CHUNK_SIZE):
+            samples = self._build_statistic_bundles(chunk, request.provider, user_id, request.sdkVersion)
+            if samples:
+                counts = self.timeseries_service.bulk_create_samples(db_session, samples)
+                records_saved += len(samples)
+                records_inserted += counts.inserted
+                records_updated += counts.updated
+                types.update(sample.series_type.value for sample in samples)
 
         # Commit all workout and timeseries changes in one transaction
         db_session.commit()
