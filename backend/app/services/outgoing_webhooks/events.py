@@ -10,6 +10,8 @@ from __future__ import annotations
 import json
 import logging
 import re
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from typing import Any
 from uuid import UUID
@@ -39,6 +41,36 @@ _SVIX_ID_SAFE = re.compile(r"[^a-zA-Z0-9\-_.]")
 def _safe_key(raw: str) -> str:
     """Replace characters forbidden in a Svix eventId with underscores."""
     return _SVIX_ID_SAFE.sub("_", raw)
+
+
+@dataclass(frozen=True)
+class WorkoutRestoration:
+    """A tombstoned workout coming back, stamped so a consumer can order it.
+
+    ``prior_deleted_at`` is the exact tombstone this revival cleared, as the
+    ``workout.deleted`` event announced it (``None`` when the batch path could
+    not observe it). ``restored_at`` is always later than that tombstone: the
+    source stamps a tombstone with its own device clock, so a revival taken from
+    the server clock alone could sort *before* the deletion it undoes.
+    """
+
+    restored_at: datetime
+    prior_deleted_at: datetime | None
+
+    @classmethod
+    def after(cls, prior_deleted_at: datetime | None, now: datetime) -> WorkoutRestoration:
+        restored_at = now
+        if prior_deleted_at is not None and prior_deleted_at.tzinfo is None:
+            prior_deleted_at = prior_deleted_at.replace(tzinfo=timezone.utc)
+        if prior_deleted_at is not None and restored_at <= prior_deleted_at:
+            restored_at = prior_deleted_at + timedelta(microseconds=1)
+        return cls(restored_at=restored_at, prior_deleted_at=prior_deleted_at)
+
+    def as_payload(self) -> dict[str, str | None]:
+        return {
+            "restored_at": self.restored_at.isoformat(),
+            "prior_deleted_at": self.prior_deleted_at.isoformat() if self.prior_deleted_at else None,
+        }
 
 
 def _dispatch(
@@ -83,6 +115,9 @@ def on_workout_detail_updated(*, outbox_id: UUID, payload: dict[str, Any]) -> bo
             "schema_version": payload.get("schema_version"),
             "provider": payload.get("provider", "apple"),
             "deleted": bool(payload.get("deleted", False)),
+            # Present on a retraction only: the tombstone's own time, so a
+            # consumer can tell it from a later restore.
+            "deleted_at": payload.get("deleted_at"),
         },
     }
     return _dispatch(
@@ -124,6 +159,7 @@ def _emit_workout_event(
     elevation_gain_meters: float | None,
     avg_pace_sec_per_km: int | None,
     sync: dict[str, str] | None,
+    restoration: WorkoutRestoration | None = None,
 ) -> None:
     data = {
         "id": str(record_id),
@@ -141,6 +177,10 @@ def _emit_workout_event(
         "avg_pace_sec_per_km": avg_pace_sec_per_km,
         "elevation_gain_meters": elevation_gain_meters,
     }
+    if restoration is not None:
+        # Only a revival carries these, so every other workout payload (and its
+        # idempotency digest) is unchanged.
+        data = {**data, **restoration.as_payload()}
     idempotency_key = (
         f"workout.created.{record_id}"
         if event_type == WebhookEventType.WORKOUT_CREATED
@@ -215,8 +255,13 @@ def on_workout_updated(
     elevation_gain_meters: float | None = None,
     avg_pace_sec_per_km: int | None = None,
     sync: dict[str, str] | None = None,
+    restoration: WorkoutRestoration | None = None,
 ) -> None:
-    """The same workout, corrected or restored - identical payload to created."""
+    """The same workout, corrected or restored.
+
+    Identical payload to created, plus ``restored_at`` / ``prior_deleted_at``
+    when the update brought a tombstoned workout back.
+    """
     _emit_workout_event(
         WebhookEventType.WORKOUT_UPDATED,
         record_id=record_id,
@@ -235,6 +280,7 @@ def on_workout_updated(
         elevation_gain_meters=elevation_gain_meters,
         avg_pace_sec_per_km=avg_pace_sec_per_km,
         sync=sync,
+        restoration=restoration,
     )
 
 

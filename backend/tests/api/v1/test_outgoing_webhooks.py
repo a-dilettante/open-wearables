@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Generator
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 from unittest.mock import MagicMock, patch
 from uuid import UUID, uuid4
@@ -28,6 +28,7 @@ from app.schemas.webhooks.event_types import EVENT_TYPE_DESCRIPTIONS, WebhookEve
 from app.services.outgoing_webhooks import svix as svix_service
 from app.services.outgoing_webhooks.events import (
     SVIX_MAX_SAMPLES_PER_EVENT,
+    WorkoutRestoration,
     _dispatch,
     on_connection_created,
     on_connection_revoked,
@@ -36,6 +37,7 @@ from app.services.outgoing_webhooks.events import (
     on_timeseries_batch_saved,
     on_workout_created,
     on_workout_deleted,
+    on_workout_detail_updated,
     on_workout_updated,
 )
 from app.services.timeseries_service import timeseries_service
@@ -136,6 +138,45 @@ class TestWebhookEmit:
         assert updated_key != created_key
 
     @patch("app.services.outgoing_webhooks.events.celery_app")
+    def test_a_restored_workout_carries_its_ordering_stamps(self, mock_task: MagicMock) -> None:
+        rid = uuid4()
+        common = {
+            "record_id": rid,
+            "user_id": uuid4(),
+            "provider": "apple",
+            "device": None,
+            "workout_type": "RUNNING",
+            "start_time": "2026-01-01T00:00:00",
+            "end_time": "2026-01-01T01:00:00",
+            "zone_offset": None,
+            "duration_seconds": 3600,
+        }
+        deleted_at = datetime(2026, 1, 2, tzinfo=timezone.utc)
+
+        on_workout_updated(**common)
+        plain = mock_task.send_task.call_args
+        on_workout_updated(**common, restoration=WorkoutRestoration.after(deleted_at, deleted_at + timedelta(hours=1)))
+        restored = mock_task.send_task.call_args
+        on_workout_updated(**common, restoration=WorkoutRestoration.after(deleted_at, deleted_at + timedelta(hours=2)))
+        restored_again = mock_task.send_task.call_args
+
+        assert "restored_at" not in plain.kwargs["args"][1]["data"]
+        data = restored.kwargs["args"][1]["data"]
+        assert data["prior_deleted_at"] == deleted_at.isoformat()
+        assert data["restored_at"] == (deleted_at + timedelta(hours=1)).isoformat()
+        keys = {call.kwargs["kwargs"]["idempotency_key"] for call in (plain, restored, restored_again)}
+        assert len(keys) == 3, "each revival is its own delivery"
+
+    def test_a_restoration_never_sorts_before_the_tombstone_it_clears(self) -> None:
+        deleted_at = datetime(2026, 1, 2, tzinfo=timezone.utc)
+
+        skewed = WorkoutRestoration.after(deleted_at, deleted_at - timedelta(minutes=5))
+        naive_prior = WorkoutRestoration.after(datetime(2026, 1, 2), deleted_at + timedelta(seconds=1))
+
+        assert skewed.restored_at > deleted_at
+        assert naive_prior.prior_deleted_at == deleted_at
+
+    @patch("app.services.outgoing_webhooks.events.celery_app")
     def test_workout_updated_key_tracks_the_revision(self, mock_task: MagicMock) -> None:
         uid = uuid4()
         rid = uuid4()
@@ -159,6 +200,23 @@ class TestWebhookEmit:
 
         assert replay == first, "an identical re-emission stays deduplicated"
         assert corrected != first, "a real correction must be delivered"
+
+    @patch("app.services.outgoing_webhooks.events.celery_app")
+    def test_a_detail_retraction_carries_the_tombstone_time(self, mock_task: MagicMock) -> None:
+        user_id = uuid4()
+        on_workout_detail_updated(
+            outbox_id=uuid4(),
+            payload={
+                "user_id": str(user_id),
+                "event_record_id": str(uuid4()),
+                "deleted": True,
+                "deleted_at": "2026-01-02T00:00:00+00:00",
+            },
+        )
+
+        data = mock_task.send_task.call_args.kwargs["args"][1]["data"]
+        assert data["deleted"] is True
+        assert data["deleted_at"] == "2026-01-02T00:00:00+00:00"
 
     @patch("app.services.outgoing_webhooks.events.celery_app")
     def test_on_workout_deleted_dispatches(self, mock_task: MagicMock) -> None:

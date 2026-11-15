@@ -1,7 +1,8 @@
 import contextlib
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import date, datetime, timedelta
 from decimal import Decimal
+from types import MappingProxyType
 from typing import Any, NamedTuple
 from uuid import UUID
 
@@ -96,6 +97,11 @@ class EventRecordUpsertResult(NamedTuple):
     # Requested id -> persisted id, for rows that resolved onto an existing
     # workout. Children (details) must follow the persisted id.
     id_map: dict[UUID, UUID]
+    # Persisted id -> the ``deleted_at`` the upsert cleared, for the workouts this
+    # batch brought back from a tombstone. A subset of ``updated_ids``. A row a
+    # concurrent writer revived under the ON CONFLICT backstop is not listed:
+    # that statement cannot report what it overwrote.
+    revived: Mapping[UUID, datetime] = MappingProxyType({})
 
     @property
     def persisted_ids(self) -> list[UUID]:
@@ -521,6 +527,7 @@ class EventRecordRepository(
         updated_ids: list[UUID] = []
         unchanged_ids: list[UUID] = []
         id_map: dict[UUID, UUID] = {}
+        revived: dict[UUID, datetime] = {}
         pending_inserts: list[dict[str, Any]] = []
         for index, values in enumerate(values_list):
             existing = existing_by_index.get(index)
@@ -552,10 +559,12 @@ class EventRecordRepository(
                 # ix_event_record_source_time.
                 changes = {column: value for column, value in changes.items() if column not in WINDOW_COLUMNS}
 
-            revived = existing.deleted_at is not None
-            if not changes and not revived:
+            is_revived = existing.deleted_at is not None
+            if not changes and not is_revived:
                 unchanged_ids.append(existing.id)
                 continue
+            if is_revived:
+                revived[existing.id] = existing.deleted_at
 
             if "end_datetime" in changes and apple_source_ids:
                 changes["end_datetime"] = self._end_preserving_apple_precision(
@@ -679,7 +688,7 @@ class EventRecordRepository(
         )
         # NOTE: Caller should commit - allows batching multiple operations
 
-        return EventRecordUpsertResult(inserted_ids, updated_ids, unchanged_ids, id_map)
+        return EventRecordUpsertResult(inserted_ids, updated_ids, unchanged_ids, id_map, revived)
 
     def get_with_data_source(
         self,

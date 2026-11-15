@@ -568,6 +568,7 @@ class ImportService:
                 detail_type="workout",
                 existing_record_ids=existing_ids,
                 changed_record_ids=set(upsert.updated_ids),
+                revived_record_ids=upsert.revived,
             )
 
         if not time_series_samples:

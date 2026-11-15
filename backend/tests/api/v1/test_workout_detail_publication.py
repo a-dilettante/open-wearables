@@ -1,7 +1,7 @@
 """Generations, identity resolution and tombstones for workout-owned detail."""
 
 from collections.abc import Generator
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any
 from unittest.mock import patch
 
@@ -435,6 +435,23 @@ class TestTombstones:
         assert revived.deleted_at is None
         records.emit_workout_lifecycle_event.assert_called_once()
         assert records.emit_workout_lifecycle_event.call_args.args[1:] == (original_id, "updated")
+        restoration = records.emit_workout_lifecycle_event.call_args.kwargs["restoration"]
+        assert restoration.prior_deleted_at == WORKOUT_END + timedelta(hours=1)
+        assert restoration.restored_at > restoration.prior_deleted_at
+
+    def test_a_revival_sorts_after_a_tombstone_stamped_in_the_future(self, api: UploadApi, db: Session) -> None:
+        """The tombstone carries the device clock; the revival must still order after it."""
+        api.publish("upload-tomb-0007", build_upload(heart_rate_chunks=_hr()))
+        future = datetime.now(timezone.utc) + timedelta(days=2)
+        tombstone = self._tombstone()
+        tombstone["deleted_at"] = future.isoformat()
+        api.tombstone(tombstone)
+
+        with patch("app.services.workout_owned_detail.service.event_record_service") as records:
+            api.publish("upload-tomb-0008", build_upload(heart_rate_chunks=_hr()))
+
+        restoration = records.emit_workout_lifecycle_event.call_args.kwargs["restoration"]
+        assert restoration.restored_at > future
 
     def test_the_publication_event_survives_the_tombstone(self, api: UploadApi, db: Session) -> None:
         api.publish("upload-tomb-0002", build_upload(heart_rate_chunks=_hr()))

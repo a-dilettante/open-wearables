@@ -61,7 +61,7 @@ from app.schemas.workout_owned_detail import (
     WorkoutDetailTombstone,
 )
 from app.services.event_record_service import event_record_service
-from app.services.outgoing_webhooks.events import on_workout_deleted
+from app.services.outgoing_webhooks.events import WorkoutRestoration, on_workout_deleted
 from app.services.workout_owned_detail import identity as identity_rules
 from app.services.workout_owned_detail import publication
 from app.services.workout_owned_detail.hashing import identity_hash_prefix, manifest_hash
@@ -503,7 +503,11 @@ class WorkoutOwnedDetailService:
         resolved.identity_row = self.identities.for_event_record(db_session, locked_record.id, refresh=True)
 
         revived_record_id: UUID | None = None
+        restoration: WorkoutRestoration | None = None
         if resolved.event_record.deleted_at is not None:
+            # Stamped from the tombstone it clears, so consumers can order this
+            # revival against the deletion they were told about.
+            restoration = WorkoutRestoration.after(resolved.event_record.deleted_at, now)
             resolved.event_record.deleted_at = None
             db_session.flush()
             revived_record_id = resolved.event_record.id
@@ -592,7 +596,9 @@ class WorkoutOwnedDetailService:
         if revived_record_id is not None or outcome.parent_clock_changed:
             # Consumers need the same workout identity with its current dates,
             # both after a restore and after an exact end-precision refinement.
-            event_record_service.emit_workout_lifecycle_event(db_session, resolved.event_record.id, "updated")
+            event_record_service.emit_workout_lifecycle_event(
+                db_session, resolved.event_record.id, "updated", restoration=restoration
+            )
 
         self._log(
             "info",

@@ -242,6 +242,30 @@ class TestTombstonedWorkouts:
         assert webhooks.created.call_count == 0
         assert webhooks.updated_ids == [record_id]
 
+    def test_the_revival_names_the_tombstone_it_cleared(
+        self, db: Session, import_service: ImportService, user: User, webhooks: _Webhooks
+    ) -> None:
+        import_service.load_data(db, workout_payload(), user_id=str(user.id))
+        record_id = workouts(db)[0].id
+        self._tombstone(db, record_id)
+        webhooks.reset()
+
+        import_service.load_data(db, workout_payload(), user_id=str(user.id))
+
+        restoration = webhooks.updated.call_args.kwargs["restoration"]
+        assert restoration.prior_deleted_at == datetime(2025, 3, 26, tzinfo=timezone.utc)
+        assert restoration.restored_at > restoration.prior_deleted_at
+
+    def test_an_ordinary_correction_carries_no_restoration(
+        self, db: Session, import_service: ImportService, user: User, webhooks: _Webhooks
+    ) -> None:
+        import_service.load_data(db, workout_payload(), user_id=str(user.id))
+        webhooks.reset()
+
+        import_service.load_data(db, workout_payload(distance_meters=2999.0), user_id=str(user.id))
+
+        assert webhooks.updated.call_args.kwargs["restoration"] is None
+
 
 class TestWorkoutFailureIsolation:
     """One workout the store rejects must not cost the batch its sleep and samples.
