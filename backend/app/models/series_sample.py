@@ -1,7 +1,7 @@
 from uuid import UUID
 from datetime import datetime
 
-from sqlalchemy import UniqueConstraint, false
+from sqlalchemy import Index, UniqueConstraint, false
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database import BaseDbModel
@@ -20,6 +20,9 @@ class SeriesSample(BaseDbModel):
 
     __tablename__ = "series_sample"
     __table_args__ = (
+        # Fork: exact SDK metric replacement lookups (sdk_metric_identity_indexes, renamed by ow_0_11_0_fork_reconcile).
+        Index("ix_series_sample_parent_identity", "parent_external_id", "data_source_id", "series_type_definition_id"),
+        Index("ix_series_sample_external_identity", "external_id", "data_source_id", "series_type_definition_id"),
         UniqueConstraint(
             "data_source_id",
             "series_type_definition_id",
