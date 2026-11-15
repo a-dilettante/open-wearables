@@ -49,6 +49,16 @@ FORK_EXPECTED_FAILURES: tuple[ForkExpectation, ...] = (
         ),
         raises=AssertionError,
     ),
+    ForkExpectation(
+        node_id="tests/services/test_summaries_service.py::TestGetActivitySummaries::test_includes_days_with_only_a_workout",
+        reason=(
+            "The test's only workout is a Strava one. Fork Strava retention masking "
+            "(repositories/strava_served_reads.py, hooked into EventRecordRepository.get_daily_workout_aggregates) "
+            "keeps Strava workouts out of activity summaries, so the day it expects is absent. The fork's own "
+            "tests/repositories/test_strava_served_reads.py runs the same scenario with a Polar workout beside it."
+        ),
+        raises=AssertionError,
+    ),
 )
 
 

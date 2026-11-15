@@ -268,6 +268,14 @@ def create_celery() -> Celery:
             "args": (),
             "kwargs": {},
         },
+        # Strava retention: always on, independent of DATA_LIFECYCLE_ENABLED. Expired
+        # refresh receipts and Strava-owned generations must not outlive their deadline.
+        "strava-expiry-cleanup": {
+            "task": CeleryTask.CLEANUP_EXPIRED_STRAVA_MATERIAL,
+            "schedule": 60.0,
+            "args": (),
+            "kwargs": {},
+        },
     }
 
     # Summaries, day reads and our sleep and workout statistics are served from the rollup's rows,

@@ -39,6 +39,7 @@ from .refresh_dashboard_stats_task import refresh_dashboard_total_data_points
 from .renew_oura_webhooks_task import renew_oura_webhooks
 from .seed_data_task import generate_seed_data
 from .send_email_task import send_invitation_email_task
+from .strava_expiry_task import cleanup_expired_strava_material
 from .sync_vendor_data_task import sync_vendor_data
 from .telemetry_task import send_telemetry_ping
 from .webhook_push_task import process_webhook_push
@@ -90,4 +91,6 @@ __all__ = [
     # iOS workout-owned detail staging TTL
     "sweep_expired_workout_detail_uploads",
     "relay_workout_detail_revisions",
+    # Strava retention
+    "cleanup_expired_strava_material",
 ]

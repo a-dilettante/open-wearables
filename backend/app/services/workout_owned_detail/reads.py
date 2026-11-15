@@ -26,25 +26,32 @@ which is what lets the routes hand out a meaningful ETag.
 """
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from hashlib import sha256
 from typing import Any, cast
 from uuid import UUID
 
 from sqlalchemy import select
+from sqlalchemy.orm import defer
 
 from app.database import DbSession
 from app.models import (
     DataSource,
     EventRecord,
+    StravaActivityRefresh,
+    UserConnection,
     WorkoutDetailGeneration,
     WorkoutRouteManifest,
     WorkoutSourceIdentity,
     WorkoutStreamManifest,
 )
+from app.repositories.workout_analytics_evidence_repository import WorkoutAnalyticsEvidenceRepository
 from app.repositories.workout_detail_generation_repository import WorkoutDetailGenerationRepository
 from app.repositories.workout_source_identity_repository import WorkoutSourceIdentityRepository
-from app.schemas.enums import EventCategory
+from app.schemas.auth import ConnectionStatus
+from app.schemas.enums import EventCategory, ProviderName
 from app.schemas.responses.activity import Workout
 from app.schemas.utils import SourceMetadata
 from app.schemas.workout_owned_detail import (
@@ -81,8 +88,14 @@ from app.services.event_record_service import event_record_service
 from app.services.workout_owned_detail.downsampling import Gap, StreamSample, downsample
 from app.services.workout_owned_detail.hashing import activities_family_hash, events_family_hash
 from app.services.workout_owned_detail.polyline import RoutePoint, encode_polyline, simplify_parts
+from app.services.workout_owned_detail.strava_publication import (
+    AcceptedActivityClock,
+    clock_matches_event,
+    validated_activity_clock,
+)
 from app.services.workout_owned_detail.transport import decompress_bounded
 from app.utils.conversion import as_float, as_int
+from app.utils.dates import offset_to_iso
 
 # Apple's own guidance to apps *recording* routes is to discard locations worse
 # than 50 m horizontal accuracy. Points that bad are still stored - deleting a
@@ -101,21 +114,248 @@ ROUTE_FLAG_TELEPORT = "teleport"
 _AVAILABLE: AvailabilityState = "available"
 _ABSENT: AvailabilityState = "not_available_or_not_authorized"
 
+# Native reads bound both manifest references and their metadata-only receipts.
+NATIVE_STREAM_MANIFEST_CAP = 64
+
+
+class NativeStreamResolutionLimitError(Exception):
+    """Native authority references exceed the supported bounded inventory."""
+
+
+def _material_is_eligible(
+    source_provider: str | None,
+    source_fetched_at: datetime | None,
+    source_expires_at: datetime | None,
+    now: datetime,
+) -> bool:
+    """Whether one persisted component is still safe to include in a read."""
+    if source_provider == "strava" and (source_fetched_at is None or source_expires_at is None):
+        return False
+    if source_expires_at is None:
+        return True
+    return bool(
+        source_fetched_at is not None
+        and source_fetched_at < source_expires_at <= source_fetched_at + timedelta(days=7)
+        and source_expires_at > now
+    )
+
+
+def _provider_value(provider: object) -> str:
+    """Return a provider enum/string as its stable lowercase wire value."""
+    return str(getattr(provider, "value", provider)).lower()
+
 
 @dataclass(frozen=True)
 class ResolvedOwnedDetail:
     """One owner-scoped workout and the generation currently published for it."""
 
+    owner_id: UUID
     event_record: EventRecord
     data_source: DataSource
     generation: WorkoutDetailGeneration
+    read_at: datetime
+    strava_authorized: bool
+    strava_connection_revision: str | None
+    strava_authorization_state: str
+    strava_refreshes: tuple[StravaActivityRefresh, ...]
+    strava_detail_receipt: StravaActivityRefresh | None
+    strava_detail_clocks: dict[str, AcceptedActivityClock | None]
+    strava_clock_changed_at: datetime | None
 
     @property
     def event_record_id(self) -> str:
         return str(self.event_record.id)
 
+    @property
+    def is_strava_source(self) -> bool:
+        return _provider_value(self.data_source.provider) == ProviderName.STRAVA.value
 
-def build_etag(resolved: ResolvedOwnedDetail, endpoint: str, params: str) -> str:
+    def refresh_for(self, refresh_id: str | None) -> StravaActivityRefresh | None:
+        if refresh_id is None:
+            return None
+        return next((row for row in self.strava_refreshes if row.idempotency_key == refresh_id), None)
+
+
+def _receipt_component_is_eligible(
+    resolved: ResolvedOwnedDetail,
+    receipt: StravaActivityRefresh,
+    component: str,
+    now: datetime,
+    *,
+    fetched_at: datetime | None = None,
+    expires_at: datetime | None = None,
+) -> bool:
+    """Validate the receipt, connection epoch and original component deadline."""
+    if (
+        not resolved.strava_authorized
+        or resolved.strava_connection_revision is None
+        or receipt.status not in {"succeeded", "partial"}
+        or receipt.completed_at is None
+        or receipt.user_id != resolved.data_source.user_id
+        or receipt.event_record_id != resolved.event_record.id
+        or receipt.provider_activity_id != resolved.event_record.external_id
+        or receipt.user_connection_id != resolved.data_source.user_connection_id
+        or receipt.connection_revision != resolved.strava_connection_revision
+        or (resolved.strava_clock_changed_at is not None and receipt.completed_at <= resolved.strava_clock_changed_at)
+        or receipt.detail_status != "ready"
+        or receipt.detail_generation_id is None
+        or receipt.detail_content_hash is None
+        or not clock_matches_event(resolved.strava_detail_clocks.get(receipt.idempotency_key), resolved.event_record)
+    ):
+        return False
+
+    status = getattr(receipt, f"{component}_status")
+    component_fetched_at = getattr(receipt, f"{component}_fetched_at")
+    component_expires_at = getattr(receipt, f"{component}_expires_at")
+    component_generation_id = getattr(receipt, f"{component}_generation_id")
+    if status not in {"ready", "empty"} or component_generation_id is None:
+        return False
+    if not _material_is_eligible("strava", component_fetched_at, component_expires_at, now):
+        return False
+    return (fetched_at is None or component_fetched_at == fetched_at) and (
+        expires_at is None or component_expires_at == expires_at
+    )
+
+
+def _manifest_is_eligible(
+    resolved: ResolvedOwnedDetail,
+    manifest: WorkoutStreamManifest | WorkoutRouteManifest,
+    component: str,
+    now: datetime,
+) -> bool:
+    """One manifest is live only when its exact accepted refresh remains live."""
+    if not _material_is_eligible(
+        manifest.source_provider,
+        manifest.source_fetched_at,
+        manifest.source_expires_at,
+        now,
+    ):
+        return False
+    if manifest.source_provider != ProviderName.STRAVA.value:
+        return True
+    if manifest.source_connection_revision != resolved.strava_connection_revision:
+        return False
+    receipt = resolved.refresh_for(manifest.source_refresh_id)
+    return bool(
+        receipt is not None
+        and _receipt_component_is_eligible(
+            resolved,
+            receipt,
+            component,
+            now,
+            fetched_at=manifest.source_fetched_at,
+            expires_at=manifest.source_expires_at,
+        )
+    )
+
+
+def has_ineligible_strava_component(
+    db_session: DbSession,
+    resolved: ResolvedOwnedDetail,
+    component: str,
+    *,
+    metrics: set[str] | None = None,
+    source_provider: str | None = None,
+) -> bool:
+    """Whether a response family contains or previously depended on ineligible Strava bytes.
+
+    This is used only to avoid an incorrect conditional 304. The body builder
+    independently filters the same component. Detail includes the stream and
+    route manifests, while the other endpoints remain component-specific.
+    """
+    if not resolved.is_strava_source:
+        return False
+    if not resolved.strava_authorized:
+        return True
+
+    now = resolved.read_at
+    if component == "detail":
+        if resolved.strava_detail_receipt is None:
+            return True
+        streams = list(
+            db_session.execute(
+                select(WorkoutStreamManifest).where(
+                    WorkoutStreamManifest.generation_id == resolved.generation.id,
+                    WorkoutStreamManifest.source_provider == ProviderName.STRAVA.value,
+                )
+            ).scalars()
+        )
+        route = db_session.scalar(
+            select(WorkoutRouteManifest).where(
+                WorkoutRouteManifest.generation_id == resolved.generation.id,
+                WorkoutRouteManifest.source_provider == ProviderName.STRAVA.value,
+            )
+        )
+        if any(not _manifest_is_eligible(resolved, row, "streams", now) for row in streams) or bool(
+            route is not None and not _manifest_is_eligible(resolved, route, "streams", now)
+        ):
+            return True
+        accepted_stream_receipts = [
+            receipt for receipt in resolved.strava_refreshes if receipt.streams_status in {"ready", "empty"}
+        ]
+        latest_stream_receipt = max(
+            accepted_stream_receipts,
+            key=lambda receipt: receipt.streams_fetched_at or datetime.min.replace(tzinfo=timezone.utc),
+            default=None,
+        )
+        return bool(
+            latest_stream_receipt is not None
+            and not _receipt_component_is_eligible(resolved, latest_stream_receipt, "streams", now)
+        )
+
+    if component == "structure":
+        return False
+
+    if component == "streams":
+        manifests = list(
+            db_session.execute(
+                select(WorkoutStreamManifest).where(
+                    WorkoutStreamManifest.generation_id == resolved.generation.id,
+                    WorkoutStreamManifest.source_provider == ProviderName.STRAVA.value,
+                )
+            ).scalars()
+        )
+        manifests = [
+            row
+            for row in manifests
+            if (metrics is None or row.metric in metrics)
+            and (source_provider is None or row.source_provider == source_provider)
+        ]
+    elif component == "route":
+        route = db_session.scalar(
+            select(WorkoutRouteManifest).where(
+                WorkoutRouteManifest.generation_id == resolved.generation.id,
+                WorkoutRouteManifest.source_provider == ProviderName.STRAVA.value,
+            )
+        )
+        manifests = [route] if route is not None else []
+    else:
+        return False
+
+    if any(not _manifest_is_eligible(resolved, row, "streams", now) for row in manifests):
+        return True
+
+    # A previous generation may already have omitted an expired Strava family.
+    # If no accepted component receipt remains live, a wildcard validator must
+    # still revalidate instead of claiming that an expired representation is
+    # unchanged.
+    receipt_component = "streams" if component == "route" else component
+    accepted_receipts = [
+        receipt
+        for receipt in resolved.strava_refreshes
+        if getattr(receipt, f"{receipt_component}_status") in {"ready", "empty"}
+    ]
+    return bool(accepted_receipts) and not any(
+        _receipt_component_is_eligible(resolved, receipt, receipt_component, now) for receipt in accepted_receipts
+    )
+
+
+def build_etag(
+    resolved: ResolvedOwnedDetail,
+    endpoint: str,
+    params: str,
+    db_session: DbSession | None = None,
+) -> str:
     """A weak validator over everything that can change the response bytes.
 
     Weak rather than strong because the body is a rebuilt projection: two runs
@@ -129,9 +369,73 @@ def build_etag(resolved: ResolvedOwnedDetail, endpoint: str, params: str) -> str
     has several representations - a 100-point chart and a 600-point chart of the
     same stream must not share a validator.
     """
-    digest = resolved.generation.root_content_hash[:16]
+    # Parent clocks can change in place before a replacement generation. They
+    # must invalidate assembled bytes/304s even when the stored root is stable.
+    record = resolved.event_record
+    digest = sha256(
+        json.dumps(
+            [
+                resolved.generation.root_content_hash,
+                resolved.data_source.user_id.hex,
+                resolved.data_source.id.hex,
+                record.external_id,
+                record.start_datetime.isoformat(),
+                record.end_datetime.isoformat(),
+                record.duration_seconds,
+            ],
+            separators=(",", ":"),
+        ).encode()
+    ).hexdigest()[:16]
+    if db_session is not None:
+        streams = list(
+            db_session.execute(
+                select(WorkoutStreamManifest).where(WorkoutStreamManifest.generation_id == resolved.generation.id)
+            ).scalars()
+        )
+        route = db_session.scalar(
+            select(WorkoutRouteManifest).where(WorkoutRouteManifest.generation_id == resolved.generation.id)
+        )
+        resolved = completion_resolution(resolved)
+        eligible: list[tuple[str | None, ...]] = [
+            (
+                "stream",
+                row.metric,
+                row.source_key,
+                row.content_hash,
+                row.source_provider,
+                row.source_expires_at.isoformat() if row.source_expires_at else None,
+            )
+            for row in streams
+            if _manifest_is_eligible(resolved, row, "streams", resolved.read_at)
+        ]
+        if route is not None and _manifest_is_eligible(resolved, route, "streams", resolved.read_at):
+            eligible.append(
+                (
+                    "route",
+                    route.content_hash,
+                    route.source_provider,
+                    route.source_expires_at.isoformat() if route.source_expires_at else None,
+                )
+            )
+        detail_receipt = resolved.strava_detail_receipt
+        detail_identity = (
+            [
+                detail_receipt.idempotency_key,
+                detail_receipt.detail_content_hash,
+                detail_receipt.detail_expires_at.isoformat() if detail_receipt.detail_expires_at else None,
+            ]
+            if endpoint == "detail" and detail_receipt is not None
+            else None
+        )
+        digest = sha256(
+            json.dumps(
+                [digest, sorted(eligible), resolved.strava_authorization_state, detail_identity],
+                separators=(",", ":"),
+                ensure_ascii=True,
+            ).encode()
+        ).hexdigest()[:16]
     return (
-        f'W/"owd-read3-{resolved.event_record_id}-{resolved.generation.generation_number}-{digest}-{endpoint}-{params}"'
+        f'W/"owd-read4-{resolved.event_record_id}-{resolved.generation.generation_number}-{digest}-{endpoint}-{params}"'
     )
 
 
@@ -144,7 +448,14 @@ class OwnedDetailReadService:
 
     # --- resolution ------------------------------------------------------
 
-    def resolve(self, db_session: DbSession, user_id: UUID, event_record_id: UUID) -> ResolvedOwnedDetail | None:
+    def resolve(
+        self,
+        db_session: DbSession,
+        user_id: UUID,
+        event_record_id: UUID,
+        *,
+        native_streams_only: bool = False,
+    ) -> ResolvedOwnedDetail | None:
         """The published generation of a workout this user owns, or ``None``.
 
         One ``None`` covers every negative case on purpose - unknown workout,
@@ -160,6 +471,7 @@ class OwnedDetailReadService:
                 DataSource.user_id == user_id,
                 EventRecord.category == EventCategory.WORKOUT,
             )
+            .execution_options(populate_existing=True)
         )
         row = db_session.execute(statement).one_or_none()
         if row is None:
@@ -170,7 +482,144 @@ class OwnedDetailReadService:
         if generation is None:
             return None
 
-        return ResolvedOwnedDetail(event_record=event_record, data_source=data_source, generation=generation)
+        read_at = datetime.now(timezone.utc)
+        if _provider_value(data_source.provider) == ProviderName.STRAVA.value:
+            connection = (
+                db_session.scalar(
+                    select(UserConnection)
+                    .where(
+                        UserConnection.id == data_source.user_connection_id,
+                        UserConnection.user_id == user_id,
+                        UserConnection.provider == ProviderName.STRAVA.value,
+                    )
+                    .execution_options(populate_existing=True)
+                )
+                if data_source.user_connection_id is not None
+                else None
+            )
+            authorized = bool(
+                connection is not None
+                and connection.status == ConnectionStatus.ACTIVE
+                and connection.id == data_source.user_connection_id
+            )
+            connection_revision = f"{connection.id}:{connection.authorization_version}" if authorized else None
+            connection_state = (
+                f"{connection.id}:{connection.authorization_version}:{_provider_value(connection.status)}"
+                if connection is not None
+                else "missing"
+            )
+            refresh_statement = select(StravaActivityRefresh).where(
+                StravaActivityRefresh.user_id == user_id,
+                StravaActivityRefresh.event_record_id == event_record.id,
+                StravaActivityRefresh.provider_activity_id == event_record.external_id,
+            )
+            if native_streams_only:
+                # Read only exact refresh metadata referenced by this published
+                # generation. Historical provider JSON never enters a native
+                # read, even transiently or through a lazy attribute access.
+                references = list(
+                    db_session.scalars(
+                        select(WorkoutStreamManifest.source_refresh_id)
+                        .where(
+                            WorkoutStreamManifest.generation_id == generation.id,
+                            WorkoutStreamManifest.source_provider == ProviderName.STRAVA.value,
+                            WorkoutStreamManifest.source_refresh_id.is_not(None),
+                        )
+                        .distinct()
+                        .limit(NATIVE_STREAM_MANIFEST_CAP + 1)
+                    )
+                )
+                if len(references) > NATIVE_STREAM_MANIFEST_CAP:
+                    raise NativeStreamResolutionLimitError("native_stream_reference_limit")
+                refresh_statement = (
+                    refresh_statement.where(StravaActivityRefresh.idempotency_key.in_(references))
+                    .options(
+                        defer(StravaActivityRefresh.detail_payload, raiseload=True),
+                        defer(StravaActivityRefresh.streams_payload, raiseload=True),
+                    )
+                    .limit(NATIVE_STREAM_MANIFEST_CAP + 1)
+                    .execution_options(populate_existing=True)
+                )
+            refreshes = tuple(db_session.scalars(refresh_statement.execution_options(populate_existing=True)))
+            if native_streams_only and len(refreshes) > NATIVE_STREAM_MANIFEST_CAP:
+                raise NativeStreamResolutionLimitError("native_stream_reference_limit")
+            # These scalar JSON projections attest the original accepted clock
+            # without loading historical detail/stream bodies in native reads.
+            clock_rows = db_session.execute(
+                select(
+                    StravaActivityRefresh.idempotency_key,
+                    StravaActivityRefresh.detail_payload["start_date"],
+                    StravaActivityRefresh.detail_payload["elapsed_time"],
+                ).where(StravaActivityRefresh.id.in_([receipt.id for receipt in refreshes]))
+            )
+            detail_clocks = {key: validated_activity_clock(start, elapsed) for key, start, elapsed in clock_rows}
+            clock_changed_at = db_session.scalar(
+                select(StravaActivityRefresh.completed_at)
+                .where(
+                    StravaActivityRefresh.user_id == user_id,
+                    StravaActivityRefresh.event_record_id == event_record.id,
+                    StravaActivityRefresh.provider_activity_id == event_record.external_id,
+                    StravaActivityRefresh.reason_code == "source_clock_changed",
+                    StravaActivityRefresh.completed_at.is_not(None),
+                )
+                .order_by(StravaActivityRefresh.completed_at.desc(), StravaActivityRefresh.id.desc())
+                .limit(1)
+            )
+            read_at = datetime.now(timezone.utc)
+            base_resolution = ResolvedOwnedDetail(
+                owner_id=user_id,
+                event_record=event_record,
+                data_source=data_source,
+                generation=generation,
+                read_at=read_at,
+                strava_authorized=authorized,
+                strava_connection_revision=connection_revision,
+                strava_authorization_state=connection_state,
+                strava_refreshes=refreshes,
+                strava_detail_receipt=None,
+                strava_detail_clocks=detail_clocks,
+                strava_clock_changed_at=clock_changed_at,
+            )
+            eligible_details = (
+                []
+                if native_streams_only
+                else [
+                    receipt
+                    for receipt in refreshes
+                    if receipt.detail_payload is not None
+                    and _receipt_component_is_eligible(base_resolution, receipt, "detail", read_at)
+                ]
+            )
+            detail_receipt = max(eligible_details, key=lambda row: row.detail_fetched_at or read_at, default=None)
+            return ResolvedOwnedDetail(
+                owner_id=user_id,
+                event_record=event_record,
+                data_source=data_source,
+                generation=generation,
+                read_at=read_at,
+                strava_authorized=authorized,
+                strava_connection_revision=connection_revision,
+                strava_authorization_state=connection_state,
+                strava_refreshes=refreshes,
+                strava_detail_receipt=detail_receipt,
+                strava_detail_clocks=detail_clocks,
+                strava_clock_changed_at=clock_changed_at,
+            )
+
+        return ResolvedOwnedDetail(
+            owner_id=user_id,
+            event_record=event_record,
+            data_source=data_source,
+            generation=generation,
+            read_at=read_at,
+            strava_authorized=False,
+            strava_connection_revision=None,
+            strava_authorization_state="not_strava",
+            strava_refreshes=(),
+            strava_detail_receipt=None,
+            strava_detail_clocks={},
+            strava_clock_changed_at=None,
+        )
 
     # --- detail ----------------------------------------------------------
 
@@ -191,20 +640,35 @@ class OwnedDetailReadService:
             schema_version=generation.schema_version,
             published_at=generation.published_at,
             identity=_identity(resolved, identity_row),
-            aggregates=_workout_summary(db_session, resolved.event_record, resolved.data_source),
-            families=self._families(db_session, generation),
+            aggregates=_workout_summary(db_session, resolved),
+            families=self._families(db_session, resolved),
             source_detail=_source_detail(resolved, identity_row),
         )
 
-    def _families(self, db_session: DbSession, generation: WorkoutDetailGeneration) -> OwnedDetailFamilies:
+    def _families(self, db_session: DbSession, resolved: ResolvedOwnedDetail) -> OwnedDetailFamilies:
+        generation = resolved.generation
         route = self.generations.route_manifest(db_session, generation.id)
         streams = self.generations.stream_manifests(db_session, generation.id)
-        events = self.generations.event_entries(db_session, generation.id)
-        activities = self.generations.activity_entries(db_session, generation.id)
+        # Strava refresh owns only componentized detail/streams. Legacy or
+        # unreceipted structure copied onto a Strava generation has no expiry
+        # evidence and is never made fresh by a later stream refresh.
+        events = [] if resolved.is_strava_source else self.generations.event_entries(db_session, generation.id)
+        activities = [] if resolved.is_strava_source else self.generations.activity_entries(db_session, generation.id)
 
+        now = resolved.read_at
+        live_streams = [manifest for manifest in streams if _manifest_is_eligible(resolved, manifest, "streams", now)]
         return OwnedDetailFamilies(
-            route=_route_family(route),
-            heart_rate=_stream_family(_pick_stream(streams, "heart_rate")),
+            route=(
+                _route_family(route)
+                if route is not None and _manifest_is_eligible(resolved, route, "streams", now)
+                else None
+            ),
+            heart_rate=_stream_family(_pick_stream(live_streams, "heart_rate")),
+            streams_by_source={
+                f"{manifest.metric}:{manifest.source_key}": family
+                for manifest in live_streams
+                if (family := _stream_family(manifest)) is not None
+            },
             events=EventsFamilyManifest(
                 availability=_AVAILABLE,
                 content_hash=events_family_hash(entry.content_id for entry in events),
@@ -232,6 +696,7 @@ class OwnedDetailReadService:
         resolved: ResolvedOwnedDetail,
         metrics: list[str],
         max_points: int,
+        source_provider: str | None = None,
     ) -> WorkoutStreamsResponse:
         """The requested metrics, each downsampled to the display budget.
 
@@ -240,7 +705,13 @@ class OwnedDetailReadService:
         source key would read as a real measurement of nothing. ``/detail`` is
         where per-family availability is reported.
         """
-        manifests = self.generations.stream_manifests(db_session, resolved.generation.id)
+        now = resolved.read_at
+        manifests = [
+            manifest
+            for manifest in self.generations.stream_manifests(db_session, resolved.generation.id)
+            if _manifest_is_eligible(resolved, manifest, "streams", now)
+            and (source_provider is None or manifest.source_provider == source_provider)
+        ]
 
         served: dict[str, ServedStream] = {}
         for metric in metrics:
@@ -276,6 +747,9 @@ class OwnedDetailReadService:
             unit=manifest.canonical_unit,
             axis=cast(Any, manifest.axis),
             source_key=manifest.source_key,
+            source_provider=manifest.source_provider,
+            source_fetched_at=manifest.source_fetched_at,
+            source_expires_at=manifest.source_expires_at,
             sensor_source=SensorSource.model_validate(manifest.provenance) if manifest.provenance else None,
             sample_count_full=len(samples),
             downsampled=result.downsampled,
@@ -339,7 +813,7 @@ class OwnedDetailReadService:
             "root_content_hash": generation.root_content_hash,
         }
 
-        if manifest is None:
+        if manifest is None or not _manifest_is_eligible(resolved, manifest, "streams", resolved.read_at):
             return WorkoutRouteResponse(**base, availability=_ABSENT)
 
         parts, quality = self._decode_route(db_session, manifest)
@@ -444,8 +918,10 @@ class OwnedDetailReadService:
         their distinct native types, and a zero-duration legacy lap keeps its
         ``null`` end rather than being handed a synthetic one.
         """
-        events = self.generations.event_entries(db_session, resolved.generation.id)
-        activities = self.generations.activity_entries(db_session, resolved.generation.id)
+        events = [] if resolved.is_strava_source else self.generations.event_entries(db_session, resolved.generation.id)
+        activities = (
+            [] if resolved.is_strava_source else self.generations.activity_entries(db_session, resolved.generation.id)
+        )
 
         return WorkoutStructureResponse(
             event_record_id=resolved.event_record_id,
@@ -522,6 +998,9 @@ def _route_family(manifest: WorkoutRouteManifest | None) -> RouteFamilyManifest 
         point_count=manifest.point_count,
         gap_count=manifest.gap_count,
         bounds=RouteBounds.model_validate(manifest.bounds) if manifest.bounds else None,
+        source_provider=manifest.source_provider,
+        source_fetched_at=manifest.source_fetched_at,
+        source_expires_at=manifest.source_expires_at,
         observed_at=manifest.observed_at,
         received_at=manifest.received_at,
     )
@@ -540,6 +1019,9 @@ def _stream_family(manifest: WorkoutStreamManifest | None) -> StreamFamilyManife
         sensor_source=SensorSource.model_validate(manifest.provenance) if manifest.provenance else None,
         coverage=StreamCoverage.model_validate(manifest.coverage) if manifest.coverage else None,
         gaps=[StreamGap.model_validate(gap) for gap in (manifest.gaps or [])],
+        source_provider=manifest.source_provider,
+        source_fetched_at=manifest.source_fetched_at,
+        source_expires_at=manifest.source_expires_at,
         observed_at=manifest.observed_at,
     )
 
@@ -551,6 +1033,14 @@ def _identity(resolved: ResolvedOwnedDetail, row: WorkoutSourceIdentity | None) 
     still comes from the data source it arrived through, so the consumer gets an
     honest partial answer rather than a missing field.
     """
+    if resolved.is_strava_source:
+        return OwnedDetailIdentity(
+            provider=ProviderName.STRAVA.value,
+            source_name=resolved.data_source.original_source_name or resolved.data_source.source,
+            device_model=resolved.data_source.device_model,
+            original_timezone_offset=None,
+        )
+
     if row is None:
         return OwnedDetailIdentity(
             provider=str(resolved.data_source.provider),
@@ -603,12 +1093,71 @@ def _first_set(*values: Decimal | None) -> float | None:
     return next((float(value) for value in values if value is not None), None)
 
 
-def _workout_summary(db_session: DbSession, record: EventRecord, data_source: DataSource) -> Workout:
+def strava_receipt_calories(calories: float | None, kilojoules: float | None) -> float | None:
+    """Calories as upstream's Strava import takes them: ``calories`` when positive, else ``kilojoules`` 1:1
+    as kcal (the ~25 % efficiency of human work cancels the unit factor), else none."""
+    if calories is not None and calories > 0:
+        return float(calories)
+    return float(kilojoules) if kilojoules is not None else None
+
+
+def _strava_workout_summary(resolved: ResolvedOwnedDetail) -> Workout:
+    """A Strava workout's summary, from a live exact Strava detail receipt only.
+
+    EventRecord is still the workout identity and its time window is required by the shared response
+    schema. Every source-derived summary scalar is suppressed until a live receipt authorizes it;
+    WorkoutDetails, event_record_aggregate and samples are legacy copies never read on the Strava path.
+    """
+    record = resolved.event_record
+    receipt = resolved.strava_detail_receipt
+    payload = receipt.detail_payload if receipt is not None else None
+    source = event_record_service._map_source(resolved.data_source)
+    if not isinstance(payload, dict):
+        return Workout(
+            id=record.id,
+            type="unknown",
+            name=None,
+            start_time=record.start_datetime,
+            end_time=record.end_datetime,
+            zone_offset=None,
+            duration_seconds=None,
+            source=source,
+        )
+
+    from app.schemas.providers.strava.activity_import import ActivityJSON
+
+    activity = ActivityJSON.model_validate(payload)
+    start_time = _strava_start_time(activity.start_date, record.start_datetime)
+    duration = activity.elapsed_time
+    avg_speed = activity.average_speed
+    return Workout(
+        id=record.id,
+        type=activity.sport_type or activity.type or "unknown",
+        name=activity.name,
+        start_time=start_time,
+        end_time=start_time + timedelta(seconds=duration),
+        zone_offset=offset_to_iso(round(activity.utc_offset)) if activity.utc_offset is not None else None,
+        duration_seconds=duration,
+        source=source,
+        calories_kcal=strava_receipt_calories(activity.calories, activity.kilojoules),
+        distance_meters=activity.distance,
+        avg_heart_rate_bpm=round(activity.average_heartrate) if activity.average_heartrate is not None else None,
+        max_heart_rate_bpm=round(activity.max_heartrate) if activity.max_heartrate is not None else None,
+        avg_pace_sec_per_km=1000 / avg_speed if avg_speed is not None and avg_speed > 0 else None,
+        elevation_gain_meters=activity.total_elevation_gain,
+    )
+
+
+def _workout_summary(db_session: DbSession, resolved: ResolvedOwnedDetail) -> Workout:
     """Build the shared workout summary without coupling to list pagination.
 
     Summary statistics come from event_record_aggregate, as ``/events/workouts`` reads them on 0.11;
-    the field subset is the one the 0.10 fork served.
+    the field subset is the one the 0.10 fork served. Strava is served from its receipt only.
     """
+    if resolved.is_strava_source:
+        return _strava_workout_summary(resolved)
+    record = resolved.event_record
+    data_source = resolved.data_source
     details = record.workout_detail
     parts = _upstream_workout_parts(db_session, record, data_source)
     stats = parts.statistics
@@ -634,7 +1183,7 @@ def _workout_summary(db_session: DbSession, record: EventRecord, data_source: Da
 
 def _source_detail(resolved: ResolvedOwnedDetail, row: WorkoutSourceIdentity | None) -> WorkoutSourceDetail | None:
     """The bounded Apple allowlist, or ``None`` when no provenance was stored."""
-    if row is None:
+    if row is None or resolved.is_strava_source:
         return None
 
     workout_type = resolved.event_record.type
@@ -649,6 +1198,15 @@ def _source_detail(resolved: ResolvedOwnedDetail, row: WorkoutSourceIdentity | N
         device_product_type=row.device_product_type,
         original_timezone_offset=row.original_timezone_offset,
     )
+
+
+def _strava_start_time(start_date: str, fallback: datetime) -> datetime:
+    """Parse a validated provider timestamp; retain event identity on bad legacy payloads."""
+    try:
+        value = datetime.fromisoformat(start_date.replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return fallback
+    return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value
 
 
 def _inter_part_gaps(parts: list[list[RoutePoint]]) -> list[StreamGap]:
@@ -672,6 +1230,30 @@ def _inter_part_gaps(parts: list[list[RoutePoint]]) -> list[StreamGap]:
 
 
 owned_detail_read_service = OwnedDetailReadService()
+
+
+def completion_resolution(resolved: ResolvedOwnedDetail) -> ResolvedOwnedDetail:
+    """Recheck expiry after final facts/metadata reads using the same authority."""
+    now = datetime.now(timezone.utc)
+    detail = resolved.strava_detail_receipt
+    if detail is not None and not _receipt_component_is_eligible(resolved, detail, "detail", now):
+        detail = None
+    return replace(resolved, read_at=now, strava_detail_receipt=detail)
+
+
+def refresh_owned_resolution(
+    db_session: DbSession, resolved: ResolvedOwnedDetail, *, native_streams_only: bool = False
+) -> ResolvedOwnedDetail | None:
+    """Refresh loaded facts, then reapply the maintained owner/source authority."""
+    owner_id, event_id = resolved.owner_id, resolved.event_record.id
+    identity = owned_detail_read_service.identities.for_event_record(db_session, event_id)
+    WorkoutAnalyticsEvidenceRepository().expire_fence(
+        db_session,
+        [resolved.event_record, resolved.data_source, resolved.generation, *resolved.strava_refreshes]
+        + ([identity] if identity is not None else []),
+    )
+    return owned_detail_read_service.resolve(db_session, owner_id, event_id, native_streams_only=native_streams_only)
+
 
 __all__ = [
     "LOW_ACCURACY_HORIZONTAL_METRES",

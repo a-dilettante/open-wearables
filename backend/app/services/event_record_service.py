@@ -39,6 +39,7 @@ from app.repositories.data_type_coverage_repository import data_type_coverage_re
 from app.repositories.device_type_priority_repository import DeviceTypePriorityRepository
 from app.repositories.event_record_identity_repository import EventRecordUpsertResult
 from app.repositories.event_record_repository import local_days
+from app.repositories.strava_served_reads import is_masked_strava_source
 from app.schemas.enums import EventCategory, HealthScoreCategory, SeriesType, get_series_type_unit
 from app.schemas.model_crud.activities import (
     EventRecordCreate,
@@ -181,16 +182,18 @@ class EventRecordService(
         record: EventRecord,
         data_source: DataSource,
     ) -> EventRecordResponse:
+        # Circle fork: Strava retention masking
+        legacy_strava_workout = is_masked_strava_source(data_source) and record.category == EventCategory.WORKOUT
         return EventRecordResponse(
             id=record.id,
             external_id=record.external_id,
             category=record.category,
-            type=record.type,
+            type=None if legacy_strava_workout else record.type,
             source_name=record.source_name,
-            duration_seconds=record.duration_seconds,
+            duration_seconds=None if legacy_strava_workout else record.duration_seconds,
             start_datetime=record.start_datetime,
             end_datetime=record.end_datetime,
-            zone_offset=record.zone_offset,
+            zone_offset=None if legacy_strava_workout else record.zone_offset,
             data_source_id=record.data_source_id,
             user_id=data_source.user_id,
             source=data_source.source,
@@ -964,28 +967,30 @@ class EventRecordService(
                     previous_cursor = encode_cursor(first_record.start_datetime, first_record.id, "prev")
 
         statistics = self.crud.get_workout_statistics(db_session, [r.id for r, _ in records])
-        computed_hr = self._resolve_avg_hr(db_session, [r for r, _ in records], statistics)
+        # Circle fork: a Strava workout's statistics and heart rate are masked (Strava retention).
+        served = [r for r, data_source in records if not is_masked_strava_source(data_source)]
+        computed_hr = self._resolve_avg_hr(db_session, served, statistics)
 
         data = []
         for record, data_source in records:
-            details: WorkoutDetails | None = record.workout_detail
-            stats = statistics.get(record.id, {})
+            legacy_strava_workout = is_masked_strava_source(data_source)  # Circle fork: Strava retention masking
+            details: WorkoutDetails | None = None if legacy_strava_workout else record.workout_detail
+            duration_seconds = None if legacy_strava_workout else record.duration_seconds
+            stats = {} if legacy_strava_workout else statistics.get(record.id, {})
             calories = _first_number(
                 stats.get("provider_energy"), details.energy_burned if details else None, stats.get("own_energy")
             )
             moving_seconds = (
-                details.moving_time_seconds
-                if details and details.moving_time_seconds is not None
-                else record.duration_seconds
+                details.moving_time_seconds if details and details.moving_time_seconds is not None else duration_seconds
             )
             workout = Workout(
                 id=record.id,
-                type=record.type or "unknown",
+                type="unknown" if legacy_strava_workout else record.type or "unknown",
                 name=details.label if details else None,
                 start_time=record.start_datetime,
                 end_time=record.end_datetime,
-                zone_offset=record.zone_offset,
-                duration_seconds=record.duration_seconds,
+                zone_offset=None if legacy_strava_workout else record.zone_offset,
+                duration_seconds=duration_seconds,
                 source=self._map_source(data_source),
                 entry_source=details.entry_source if details else None,
                 intensity=details.intensity if details else None,

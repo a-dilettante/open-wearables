@@ -1,5 +1,5 @@
 ---
-title: Strava streams
+title: Strava streams, demand refresh and retention
 ---
 
 The fork asks Strava for more activity streams than upstream does. `STREAM_KEYS_PARAM` in
@@ -26,3 +26,33 @@ Upstream's generated matrix on `docs/providers/coverage.mdx` is not regenerated 
 does not show these rows; `/api/v1/meta/coverage` does. The pre-commit hook that runs
 `scripts/generate_coverage_docs.py` rewrites that page whenever a `coverage.py` changes; skip or
 revert it on fork commits.
+
+## Demand refresh and retention
+
+Strava's API terms bound how long fetched activity data may be kept and shown, so the fork serves
+Strava material only through receipts that expire:
+
+- **Demand refresh.** `POST /api/v1/providers/strava/users/{user_id}/workouts/{activity_id}/refresh`
+  (API key, `Idempotency-Key` header) fetches the activity's current detail and streams once, through
+  the bounded single-attempt client in `services/providers/api_client_fork.py` (20 s timeout, 32 MiB
+  body cap, no 429 sleep; a 429 is recorded with its `Retry-After`). The result is a
+  `strava_activity_refresh` receipt and, when the clock matches the workout, a Strava-owned workout
+  generation. Each component expires 7 days after its fetch at the latest.
+- **Masked reads.** Elsewhere a Strava workout is served with only its identity and window:
+  `/events/workouts` returns it with `type` `unknown` and every summary field null; totals count it
+  but leave it out of the sums; type and duration filters, sorts and groupings treat it as masked; it
+  adds no activity-summary day. Strava samples and day rows (none are written today) are left out of
+  `/timeseries` at every resolution, the summaries and the dashboard counts. The predicate lives in
+  `repositories/strava_served_reads.py`; each upstream reader carries a one-line call into it.
+- **Served reads.** `GET /events/workouts/{id}/detail` builds the Strava summary from a live detail
+  receipt only; streams and routes come from the Strava-owned generation while it is live.
+- **Cleanup.** The `strava-expiry-cleanup` beat entry runs `strava_expiry_task` every minute,
+  independently of upstream's archival settings, in bounded, rotating batches. It clears expired
+  receipt payloads and deletes expired Strava stream and route manifests (their chunks cascade). For
+  every Strava workout ingested more than 7 days ago it also deletes the raw copies upstream's Strava
+  import keeps (its `workout_details` row and all its `event_record_aggregate` session rows) and nulls
+  `type`, `duration_seconds` and `zone_offset`. The event record itself (id, external id, source,
+  window) and source identities are never deleted.
+- **Connection provenance.** Every Strava workout records the connection that imported it (the
+  refresh refuses one without), and `user_connection.authorization_version` fences an in-flight
+  refresh against a reconnect or revocation.

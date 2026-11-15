@@ -65,4 +65,5 @@ and records it), then upgrade; the upstream script then finds its `data_migratio
 - [Workout-owned detail](workout-owned-detail.mdx)
 - [Workout lifecycle webhooks](webhooks.mdx)
 - [SDK queue memory](sdk-queue-memory.mdx)
-- [Strava streams](strava.mdx)
+- [Strava streams, demand refresh and retention](strava.mdx)
+- [Internal native workout evidence](workout-analytics-evidence.mdx)

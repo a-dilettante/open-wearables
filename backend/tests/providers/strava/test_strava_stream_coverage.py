@@ -4,16 +4,24 @@ Covers the request contract (which keys OW asks Strava for when it fetches an ac
 streams), what OW declares as covered, and how the route series aggregate.
 """
 
+from datetime import datetime, timezone
+from unittest.mock import MagicMock, patch
+from uuid import uuid4
+
 import pytest
 
 from app.schemas.enums import SeriesType
 from app.schemas.enums.aggregation_method import AggregationMethod, get_aggregation_method
+from app.services.providers.api_client_fork import AuthenticatedJsonResponse
 from app.services.providers.strava.coverage import (
     STREAM_KEY_SERIES_TYPE,
     STREAM_KEY_SERIES_TYPE_PAIR,
     STREAM_KEYS_PARAM,
     TIMESERIES,
 )
+from app.services.providers.strava.refresh_fetch import StravaRefreshFetcher
+
+_ACTIVITY_ID = "20050372779"
 
 
 class TestStreamRequestContract:
@@ -71,3 +79,25 @@ class TestStreamRequestContract:
         odometer, so adding samples together inside a bucket is meaningless for all of them.
         """
         assert get_aggregation_method(series_type) is not AggregationMethod.SUM
+
+
+class TestRefreshStreamsRequest:
+    """The demand refresh asks Strava for every modelled stream key, for the exact activity."""
+
+    def test_refresh_streams_requests_the_full_key_set(self) -> None:
+        # Arrange
+        response = AuthenticatedJsonResponse(payload={}, received_at=datetime.now(timezone.utc))
+        fetcher = StravaRefreshFetcher(MagicMock(provider_name="strava", api_base_url="https://www.strava.com"))
+
+        # Act
+        with patch(
+            "app.services.providers.strava.refresh_fetch.make_bounded_authenticated_request", return_value=response
+        ) as mock_request:
+            result = fetcher.fetch_refresh_streams(MagicMock(), uuid4(), _ACTIVITY_ID)
+
+        # Assert
+        assert result is response
+        kwargs = mock_request.call_args.kwargs
+        assert kwargs["endpoint"] == f"/api/v3/activities/{_ACTIVITY_ID}/streams"
+        assert kwargs["params"] == {"keys": STREAM_KEYS_PARAM, "key_by_type": "true"}
+        assert kwargs["provider_name"] == "strava"

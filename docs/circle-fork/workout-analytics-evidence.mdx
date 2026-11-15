@@ -1,0 +1,230 @@
+---
+title: "Internal native workout evidence"
+description: "API-key-only reads of immutable native chunks from an owned published workout generation."
+---
+
+## Scope and authorization
+
+`workout-analytics-evidence-v1`, version `1.0.0`, is an internal service contract.
+Both reads require `X-Open-Wearables-API-Key`; dashboard bearer tokens alone do
+not authorize them. The existing workout-owned-detail read switch hides both
+routes with `404` while disabled. Successful responses use
+`Cache-Control: private, no-store`.
+
+These reads use maintained published generations, manifests and immutable
+chunks. They never contact a provider. Every request checks workout ownership,
+publication, deletion, original source retention and current connection/refresh
+eligibility. Provider component generation IDs can precede the serving
+generation when a stream was carried forward; its original expiry stays fixed.
+
+Strava native eligibility also requires the original accepted detail clock:
+an explicit aware start instant and strict integer elapsed duration must match
+the current owned workout start/end exactly. The reader projects only those two
+existing receipt JSON scalars; it does not load historical provider bodies.
+Unknown or mismatched historical clock proof is ineligible. A later known clock
+correction invalidates older native proof, including copied components. There
+is no reanchoring, resampling or second proof store. Publication checks the same
+clock under the existing owner/connection/lease locks before accepting native
+components; streams alone cannot establish their origin.
+
+Authority is refreshed after assembly and before returning the selected native
+page or inventory. Source loss, expiry or an identity/generation change discards
+the response. Canonical wire fixtures keep the same schemas and hashes; the
+separate synthetic router test source models accepted clock metadata and
+historical correction barriers. Runtime verification remains deferred.
+
+A dedicated 60-second cleanup schedule is prepared to improve cleanup
+availability and report capped passes with remaining backlog. Read eligibility
+expires independently of physical cleanup. A timer does not guarantee a hard
+physical deadline during worker outages, lock contention or backlog; rollout
+and activation remain separate approved operations.
+
+OW read eligibility does not grant coaching or derivation rights. The consumer
+must independently enforce its source policy, safety, method and acceptance
+rules. No threshold, confidence, cadence convention or sensor modality is
+inferred here. The bounded `/streams` display endpoint keeps its existing
+400-point default and 600-point cap.
+
+## Manifest operation
+
+`GET /api/v1/users/{user_id}/events/workouts/{event_record_id}/analytics/manifest`
+
+Both path IDs are UUIDs. The response contains `contract`, `version`, owned
+`recording` identity, published `generation`, native `manifests` and explicit
+`exclusions`. It contains no sample values. The committed
+`backend/contracts/workout-analytics-evidence-v1.openapi.json` defines every
+field; the neighboring `.fixtures.json` contains deterministic synthetic
+success and refusal examples with exact native bytes.
+
+Each eligible manifest preserves its metric, source key, unit, axis, schema,
+provenance, sample count, ordered chunk descriptors, original source fetch/expiry
+and connection/refresh identity. `coverage: null` or `gaps: null` means the
+declaration is unavailable. Neither proves uninterrupted capture; even an
+explicit empty gap list is only the stored declaration.
+
+Version 1 accepts only recognized current per-stream provenance under its
+provider/schema mapping, using `hash_recipe: "owd1_stream_provenance"`.
+Apple provenance must match the complete materialized `StreamProvenance`
+schema; Strava uses its maintained exact per-stream provenance dictionary.
+Legacy Apple envelope fallback, unknown provenance shapes, unsupported metric
+or schema are excluded explicitly. A manifest with no eligible entries is valid
+unavailable evidence; an excluded source's chunk read returns `404`.
+
+Point axes report `value_semantics: "point_observation"`; interval axes report
+`"unknown"` because storage does not attest whether values are constants or
+means. `cadence_convention` is `"unknown"`. Native ordinal ties and reported
+ends survive transport. The consumer must refuse unsupported method semantics,
+including unequal point ends or duplicate elapsed clocks when no reviewed
+reduction rule exists.
+
+## Native chunk operation
+
+`GET /api/v1/users/{user_id}/events/workouts/{event_record_id}/analytics/manifests/{manifest_id}/chunks`
+
+`manifest_id` is the exact UUID from the inventory. Required query parameters
+are `generation_id` (UUID), `root_content_hash` and `manifest_receipt_hash`
+(lowercase 64-character SHA-256 hex). Optional `start_chunk` defaults to `0`;
+`max_chunks` defaults to `1` and must be between `1` and `4`. Follow the returned
+`next_chunk` exactly. There is no cursor that silently switches generations.
+
+Each page repeats recording, generation, selected manifest and receipt identity,
+total counts, start/next index and native chunks. Each chunk has its descriptor
+and a single `raw_json` string: the exact stored uncompressed JSON decoded as
+strict UTF-8. Compute byte count and SHA-256 over `raw_json.encode("utf-8")`
+**before parsing**. Hashing parsed and reserialized JSON does not verify the
+stored checksum. No duplicate parsed array representation is returned.
+
+The producer validates gzip transport, compressed/uncompressed size, checksum,
+aligned finite native arrays, metric, sample counts, exact indices, stored span
+and strictly increasing `(elapsed_us, ordinal)` order, including the preceding
+chunk at page boundaries. Bounds are 4 MiB compressed, 16 MiB uncompressed,
+16,384 points per chunk, 4,096 chunks per manifest and 64 manifests per response.
+At most four chunks are returned; one additional boundary chunk may be checked
+internally. The client should use one chunk per request and impose its own
+explicit whole-read resource ceiling. No dedicated request-per-minute limit is
+defined by this seam; page bounds do not establish a rate-limit allowance.
+
+## Integrity and complete-read proof
+
+The existing stream family hash binds metric, source key, sample count, ordered
+chunk checksums and exact provenance. Its schema-1 recipe is SHA-256 over the
+UTF-8 string formed by joining these parts with `|`:
+
+1. `owd1:stream`
+2. Metric
+3. Source key
+4. Decimal sample count
+5. Chunk checksums joined by `:` in index order
+6. Exact provenance serialized with Python `json.dumps(sort_keys=True, separators=(",", ":"), ensure_ascii=False)`
+
+Publication roots do not bind every unit/axis/coverage/gap fact. The additional
+analytics receipt seals all selected metadata. Build the exact wire object
+`{"contract": ..., "version": ..., "recording": ..., "generation": ..., "manifest": ...}`,
+removing only `manifest.manifest_receipt_hash`. Serialize with Python
+`json.dumps(sort_keys=True, separators=(",", ":"), ensure_ascii=True)` and hash
+its UTF-8 bytes. Preserve wire timestamp strings and null-versus-empty metadata
+before typed normalization. All receipt metadata uses strings, integers,
+booleans or null; no sample floats are included.
+
+`complete: true` marks a terminal page. It does not prove the client received
+earlier chunks. Complete-read proof requires every expected contiguous chunk,
+matching exact byte/checksum/count receipts, strict native ordering across all
+boundaries and the recomputed family hash. Re-read the manifest after the last
+page and require the exact same selected receipt and generation. Discard the
+entire partial read on drift or missing material. This proves complete **stored
+content**, never gap-free capture, field quality or clinical accuracy.
+
+## Runnable internal client example
+
+The following uses synthetic example UUIDs and prints only verified counts.
+Supply the actual owned IDs and a server-side API key through environment
+variables. Keep native JSON out of logs, telemetry, public artifacts and LLM
+inputs. This example verifies page identity and native bytes; a production
+consumer must also perform the full strict schema, metadata-receipt and family
+hash validation described above before admitting evidence.
+
+```python native_evidence_read.py
+import hashlib
+import json
+import os
+import urllib.error
+import urllib.parse
+import urllib.request
+
+base = os.environ.get("OW_BASE_URL", "http://localhost:8000").rstrip("/")
+owner = os.environ.get("OW_OWNER_ID", "00000000-0000-4000-8000-000000000001")
+event = os.environ.get("OW_EVENT_ID", "00000000-0000-4000-8000-000000000002")
+key = os.environ["OW_API_KEY"]
+path = f"/api/v1/users/{owner}/events/workouts/{event}/analytics"
+
+def get(suffix, params=None):
+    url = base + path + suffix
+    if params:
+        url += "?" + urllib.parse.urlencode(params)
+    request = urllib.request.Request(url, headers={"X-Open-Wearables-API-Key": key})
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return json.load(response)
+    except urllib.error.HTTPError as error:
+        raise RuntimeError(f"native evidence unavailable: HTTP {error.code}") from None
+
+manifest = get("/manifest")
+if not manifest["manifests"]:
+    raise RuntimeError("no eligible native source")
+entry = manifest["manifests"][0]  # Replace with an explicit reviewed source choice.
+generation = manifest["generation"]
+index = 0
+points = 0
+while True:
+    page = get(f"/manifests/{entry['manifest_id']}/chunks", {
+        "generation_id": generation["generation_id"],
+        "root_content_hash": generation["root_content_hash"],
+        "manifest_receipt_hash": entry["manifest_receipt_hash"],
+        "start_chunk": index,
+        "max_chunks": 1,
+    })
+    if (page["recording"] != manifest["recording"] or page["generation"] != generation
+            or page["manifest_id"] != entry["manifest_id"]
+            or page["manifest_receipt_hash"] != entry["manifest_receipt_hash"]
+            or page["start_chunk"] != index):
+        raise RuntimeError("native generation changed")
+    for chunk in page["chunks"]:
+        expected = entry["chunks"][index]
+        raw = chunk["raw_json"].encode("utf-8")
+        if (chunk["descriptor"] != expected or len(raw) != expected["uncompressed_bytes"]
+                or hashlib.sha256(raw).hexdigest() != expected["checksum"]):
+            raise RuntimeError("native integrity failed")
+        points += expected["point_count"]
+        index += 1
+    if page["next_chunk"] is None:
+        if not page["complete"]:
+            raise RuntimeError("incomplete native page")
+        break
+    if page["next_chunk"] != index:
+        raise RuntimeError("native chunk sequence changed")
+if index != entry["chunk_count"] or points != entry["sample_count"]:
+    raise RuntimeError("incomplete native inventory")
+final = get("/manifest")
+current = next((row for row in final["manifests"] if row["manifest_id"] == entry["manifest_id"]), None)
+if final["recording"] != manifest["recording"] or final["generation"] != generation or current != entry:
+    raise RuntimeError("native source changed at completion")
+print(f"Verified stored inventory: {index} chunks, {points} samples")
+```
+
+For the canonical complete synthetic fixture, the count output is
+`Verified stored inventory: 2 chunks, 5 samples`. The fixture is not a live
+workout and is never seeded by the exporter.
+
+## Refusal responses
+
+| Status | Meaning and handling |
+| --- | --- |
+| `200` | Inventory or bounded native page; validate the complete proof before use. |
+| `400` | Malformed UUID/query input under the application's validation handler. Correct the request. |
+| `401` | Missing/invalid API key, including bearer-only authentication. |
+| `404` | Disabled seam, unknown/foreign/deleted workout, no published generation or ineligible requested source. These share `{"detail":"no_owned_detail"}`. |
+| `409` | `{"detail":"evidence_generation_changed"}` or `{"detail":"evidence_integrity_failed"}`. Discard partial evidence; a fresh manifest may be requested. |
+| `422` | `{"detail":"chunk_page_out_of_range"}`. Correct page size/index. |
+
+Transport and programming failures remain failures; they are not converted into
+empty successful evidence or display-cache fallbacks.

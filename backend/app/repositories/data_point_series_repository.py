@@ -61,6 +61,7 @@ from app.repositories.repositories import (
     utc_bucket_start,
 )
 from app.repositories.series_aggregate_repository import LOCAL_DAY
+from app.repositories.strava_served_reads import exclude_unreceipted_strava_source
 from app.schemas.data_type_coverage import CoverageSpan
 from app.schemas.enums import (
     BUCKET_SIZES,
@@ -748,6 +749,7 @@ class DataPointSeriesRepository(
         source_by_type: dict[int, UUID] | None = None,
     ) -> Query:
         """Filters shared by every sample read. Assumes DataSource is already joined."""
+        query = query.filter(exclude_unreceipted_strava_source())  # Circle fork: Strava retention masking
         if types:
             query = query.filter(self.model.series_type_definition_id.in_([get_series_type_id(t) for t in types]))
         query = query.filter(*source_filter_conditions(params, self.model.data_source_id))
@@ -847,6 +849,7 @@ class DataPointSeriesRepository(
         winner from what the request actually asked for rather than from everything owned."""
         query = db_session.query(DataSource).filter(
             DataSource.user_id == user_id,
+            exclude_unreceipted_strava_source(),
             *source_filter_conditions(params, DataSource.id),
         )
         return sorted(
@@ -1005,7 +1008,7 @@ class DataPointSeriesRepository(
             .select_from(self.model)
             .join(DataSource, self.model.data_source_id == DataSource.id)
             .join(SeriesTypeDefinition, self.model.series_type_definition_id == SeriesTypeDefinition.id)
-            .filter(DataSource.user_id == user_id)
+            .filter(DataSource.user_id == user_id, exclude_unreceipted_strava_source())
         )
         if start_datetime is not None:
             query = query.filter(self.model.recorded_at >= start_datetime)
@@ -1043,7 +1046,7 @@ class DataPointSeriesRepository(
         )
         if group_by is TimelineGroupBy.SERIES_TYPE:
             query = query.join(SeriesTypeDefinition, self.model.series_type_definition_id == SeriesTypeDefinition.id)
-        query = query.filter(DataSource.user_id == user_id)
+        query = query.filter(DataSource.user_id == user_id, exclude_unreceipted_strava_source())
         if provider is not None:
             query = query.filter(DataSource.provider == provider)
         if start_datetime is not None:
@@ -1198,6 +1201,7 @@ class DataPointSeriesRepository(
             .join(DataSource, self.model.data_source_id == DataSource.id)
             .filter(
                 DataSource.user_id == user_id,
+                exclude_unreceipted_strava_source(),
                 *self._local_day_window(local_date, start_date, end_date),
                 self.model.series_type_definition_id == steps_id,
                 self.model.is_daily_total.isnot(True),
@@ -1299,6 +1303,7 @@ class DataPointSeriesRepository(
             .join(DataSource, self.model.data_source_id == DataSource.id)
             .filter(
                 DataSource.user_id == user_id,
+                exclude_unreceipted_strava_source(),
                 *self._local_day_window(local_date, start_date, end_date),
                 self.model.series_type_definition_id == hr_id,
             )
@@ -1406,6 +1411,7 @@ class DataPointSeriesRepository(
             .join(DataSource, self.model.data_source_id == DataSource.id)
             .filter(
                 DataSource.user_id == user_id,
+                exclude_unreceipted_strava_source(),
                 self.model.recorded_at < before_date,
                 self.model.series_type_definition_id.in_(type_ids),
             )
@@ -1437,7 +1443,7 @@ class DataPointSeriesRepository(
                 (self.model.series_type_definition_id == latest_subq.c.series_type_definition_id)
                 & (self.model.recorded_at == latest_subq.c.max_recorded_at),
             )
-            .filter(DataSource.user_id == user_id)
+            .filter(DataSource.user_id == user_id, exclude_unreceipted_strava_source())
             # DISTINCT ON (PostgreSQL) ensures exactly one result per series type
             # Order by priorities (lower number = higher priority), then id desc as tiebreaker
             .distinct(self.model.series_type_definition_id)

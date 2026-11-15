@@ -199,10 +199,16 @@ class StravaWorkouts(BaseWorkoutsTemplate):
 
         return metrics
 
+    def _active_connection_id(self, db: DbSession, user_id: UUID) -> UUID | None:
+        """The connection that authorized this import; the demand refresh requires it."""
+        connection = self.connection_repo.get_active_connection(db, user_id, self.provider_name)
+        return connection.id if connection is not None and isinstance(connection.id, UUID) else None
+
     def _normalize_workout(
         self,
         raw_workout: StravaActivityJSON,
         user_id: UUID,
+        user_connection_id: UUID | None = None,
     ) -> tuple[EventRecordCreate, EventRecordDetailCreate]:
         """Normalize Strava activity to EventRecordCreate and EventRecordDetailCreate."""
         workout_id = uuid4()
@@ -237,6 +243,7 @@ class StravaWorkouts(BaseWorkoutsTemplate):
             external_id=str(raw_workout.id),
             source="strava",
             user_id=user_id,
+            user_connection_id=user_connection_id,
         )
 
         detail = EventRecordDetailCreate(
@@ -410,8 +417,9 @@ class StravaWorkouts(BaseWorkoutsTemplate):
                 )
 
         count = 0
+        user_connection_id = self._active_connection_id(db, user_id)
         for activity in parsed_activities:
-            record, detail = self._normalize_workout(activity, user_id)
+            record, detail = self._normalize_workout(activity, user_id, user_connection_id)
             created_record = event_record_service.create(db, record)
             detail_for_record = detail.model_copy(update={"record_id": created_record.id})
             event_record_service.create_detail(db, detail_for_record)
@@ -438,7 +446,7 @@ class StravaWorkouts(BaseWorkoutsTemplate):
         """
         created_ids: list[UUID] = []
 
-        record, detail = self._normalize_workout(activity, user_id)
+        record, detail = self._normalize_workout(activity, user_id, self._active_connection_id(db, user_id))
         created_record = event_record_service.create(db, record)
         detail_for_record = detail.model_copy(update={"record_id": created_record.id})
         event_record_service.create_detail(db, detail_for_record)

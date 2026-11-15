@@ -15,6 +15,7 @@ from app.models import DataSource, SeriesAggregate
 from app.models.series_type_definition import SeriesTypeDefinition
 from app.repositories.local_day import OFFSET_REACH, sample_day_sql, utc_midnight
 from app.repositories.repositories import source_filter_conditions, timeline_key_column, utc_bucket_start
+from app.repositories.strava_served_reads import exclude_unreceipted_strava_source
 from app.schemas.enums import (
     ComputedBy,
     PeriodKind,
@@ -219,7 +220,11 @@ class SeriesAggregateRepository:
             return list(source_by_type.items())
         sources = (
             db_session.query(DataSource.id)
-            .filter(DataSource.user_id == user_id, *source_filter_conditions(params, DataSource.id))
+            .filter(
+                DataSource.user_id == user_id,
+                exclude_unreceipted_strava_source(),  # Circle fork: Strava retention masking
+                *source_filter_conditions(params, DataSource.id),
+            )
             .all()
         )
         type_ids = [get_series_type_id(t) for t in types] if types else _ALL_TYPE_IDS
@@ -327,6 +332,7 @@ class SeriesAggregateRepository:
             .join(DataSource, SeriesAggregate.data_source_id == DataSource.id)
             .filter(
                 DataSource.user_id == user_id,
+                exclude_unreceipted_strava_source(),  # Circle fork: Strava retention masking
                 SeriesAggregate.period_kind == PeriodKind.DAY,
                 # The bounds keep the index in play; the local day decides.
                 SeriesAggregate.period_start >= utc_midnight(first_day) - OFFSET_REACH,
@@ -385,6 +391,7 @@ def _provider_days(db_session: DbSession, user_id: UUID, start: datetime | None,
         .join(SeriesTypeDefinition, SeriesAggregate.series_type_definition_id == SeriesTypeDefinition.id)
         .filter(
             DataSource.user_id == user_id,
+            exclude_unreceipted_strava_source(),  # Circle fork: Strava retention masking
             SeriesAggregate.computed_by == ComputedBy.PROVIDER,
             SeriesAggregate.period_kind == PeriodKind.DAY,
         )

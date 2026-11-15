@@ -1,7 +1,7 @@
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import UniqueConstraint
+from sqlalchemy import CheckConstraint, Index, UniqueConstraint, text
 from sqlalchemy.orm import Mapped
 
 from app.database import BaseDbModel
@@ -42,6 +42,26 @@ class WorkoutStreamManifest(BaseDbModel):
 
     __tablename__ = "workout_stream_manifest"
     __table_args__ = (
+        CheckConstraint(
+            "source_expires_at IS NULL OR source_fetched_at IS NOT NULL",
+            name="ck_workout_stream_manifest_expiry_evidence",
+        ),
+        CheckConstraint(
+            "source_expires_at IS NULL OR (source_expires_at > source_fetched_at "
+            "AND source_expires_at <= source_fetched_at + interval '7 days')",
+            name="ck_workout_stream_manifest_retention",
+        ),
+        CheckConstraint(
+            "source_provider IS DISTINCT FROM 'strava' OR "
+            "(source_fetched_at IS NOT NULL AND source_expires_at IS NOT NULL "
+            "AND source_refresh_id IS NOT NULL AND source_connection_revision IS NOT NULL)",
+            name="ck_workout_stream_manifest_strava_expiry_required",
+        ),
+        Index(
+            "ix_workout_stream_manifest_source_expiry",
+            "source_expires_at",
+            postgresql_where=text("source_expires_at IS NOT NULL"),
+        ),
         UniqueConstraint(
             "generation_id",
             "metric",
@@ -72,6 +92,15 @@ class WorkoutStreamManifest(BaseDbModel):
     gaps: Mapped[json_binary | None]
     # Bounded writer/device provenance only - never points or coordinates.
     provenance: Mapped[json_object | None]
+
+    # Provider data can expire independently by fetched component. Apple uploads
+    # leave these null (their source material is device owned); provider refresh
+    # writers set all three so a later response cannot extend an older stream.
+    source_provider: Mapped[str_50 | None]
+    source_fetched_at: Mapped[datetime | None]
+    source_expires_at: Mapped[datetime | None]
+    source_refresh_id: Mapped[str_255 | None]
+    source_connection_revision: Mapped[str_255 | None]
 
     content_hash: Mapped[str_64]
     schema_version: Mapped[int]

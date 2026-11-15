@@ -293,6 +293,7 @@ class UserConnectionRepository(CrudRepository[UserConnection, UserConnectionCrea
                     refresh_token=None,
                     token_expires_at=None,
                     updated_at=datetime.now(timezone.utc),
+                    authorization_version=UserConnection.authorization_version + 1,
                 ),
             ),
         )
@@ -314,6 +315,7 @@ class UserConnectionRepository(CrudRepository[UserConnection, UserConnectionCrea
         """Mark connection as revoked (when refresh token fails)."""
         connection.status = ConnectionStatus.REVOKED
         connection.updated_at = datetime.now(timezone.utc)
+        connection.authorization_version = UserConnection.authorization_version + 1
         db_session.add(connection)
         db_session.commit()
         db_session.refresh(connection)
@@ -323,6 +325,7 @@ class UserConnectionRepository(CrudRepository[UserConnection, UserConnectionCrea
         """Update connection scope (e.g. when user changes permissions on Garmin Connect)."""
         connection.scope = scope
         connection.updated_at = datetime.now(timezone.utc)
+        connection.authorization_version = UserConnection.authorization_version + 1
         db_session.add(connection)
         db_session.commit()
         db_session.refresh(connection)
@@ -360,14 +363,18 @@ class UserConnectionRepository(CrudRepository[UserConnection, UserConnectionCrea
         scope: str | None = None,
     ) -> UserConnection:
         """Update connection with new tokens and user info."""
+        # This method is used by an OAuth authorization-code exchange, not by
+        # routine access-token refresh. Bump even when the provider returns the
+        # same athlete and scopes: a reconnect is a new authorization epoch.
+        connection.authorization_version = UserConnection.authorization_version + 1
         connection.access_token = access_token
         if refresh_token:
             connection.refresh_token = refresh_token
         connection.token_expires_at = datetime.now(timezone.utc) + timedelta(seconds=expires_in)
 
-        if provider_user_id and not connection.provider_user_id:
+        if provider_user_id and connection.provider_user_id != provider_user_id:
             connection.provider_user_id = provider_user_id
-        if provider_username and not connection.provider_username:
+        if provider_username and connection.provider_username != provider_username:
             connection.provider_username = provider_username
         if scope and connection.scope != scope:
             connection.scope = scope
@@ -442,6 +449,7 @@ class UserConnectionRepository(CrudRepository[UserConnection, UserConnectionCrea
         if existing:
             # Reactivate if revoked
             if existing.status != ConnectionStatus.ACTIVE:
+                existing.authorization_version = UserConnection.authorization_version + 1
                 existing.status = ConnectionStatus.ACTIVE
                 existing.updated_at = datetime.now(timezone.utc)
                 db_session.add(existing)

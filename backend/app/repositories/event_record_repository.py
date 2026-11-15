@@ -46,6 +46,13 @@ from app.repositories.repositories import (
     source_priority_order,
     utc_bucket_start,
 )
+from app.repositories.strava_served_reads import (
+    STRAVA_MASKED_SORT_COLUMNS,
+    exclude_unreceipted_strava_source,
+    filters_on_masked_columns,
+    served_event_column,
+    strava_excluded_sql,
+)
 from app.schemas.data_type_coverage import CoverageSpan
 from app.schemas.enums import (
     ComputedBy,
@@ -79,7 +86,7 @@ def _nap_condition(is_nap: bool) -> ColumnElement[bool]:
 # Only the (sleep, series) pairs the sleep lacks: the sleep's own device's readings inside it (rolled up within
 # 15 minutes, until then only samples), else the user's other devices'. Scalar subqueries, so the second is read
 # only where the first is empty, each one index range: joined plainly, the planner hashes the whole sample table.
-_NIGHT_FROM_SAMPLES = text("""
+_NIGHT_FROM_SAMPLES = text(f"""
     SELECT m.record_id, m.type_id, coalesce(
         (SELECT avg(s.value) FROM series_sample s
          WHERE s.data_source_id = er.data_source_id AND s.series_type_definition_id = m.type_id
@@ -95,7 +102,8 @@ _NIGHT_FROM_SAMPLES = text("""
          JOIN series_sample s ON s.data_source_id = other.id AND s.series_type_definition_id = m.type_id
             AND s.recorded_at >= er.start_datetime AND s.recorded_at <= er.end_datetime
             AND s.is_daily_total IS NOT TRUE
-         WHERE other.user_id = own.user_id AND other.id <> own.id)
+         WHERE other.user_id = own.user_id AND other.id <> own.id
+            AND {strava_excluded_sql("other")})  -- Circle fork: Strava retention masking
     ) AS avg
     FROM unnest(CAST(:record_ids AS uuid[]), CAST(:type_ids AS integer[])) AS m(record_id, type_id)
     JOIN event_record er ON er.id = m.record_id
@@ -520,6 +528,8 @@ class EventRecordRepository(
 
         if query_params.max_duration is not None:
             filters.append(EventRecord.duration_seconds <= query_params.max_duration)
+        if filters_on_masked_columns(query_params):  # Circle fork: Strava retention masking
+            filters.append(exclude_unreceipted_strava_source())
         return filters
 
     def get_records_with_filters(
@@ -546,6 +556,8 @@ class EventRecordRepository(
         # Determine sort column and direction
         sort_by = query_params.sort_by or "start_datetime"
         sort_column = getattr(EventRecord, sort_by)
+        if sort_by in STRAVA_MASKED_SORT_COLUMNS:  # Circle fork: Strava retention masking
+            sort_column = served_event_column(sort_column)
         is_asc = query_params.sort_order == "asc"
 
         # Calculate total count BEFORE applying cursor filters
@@ -611,12 +623,15 @@ class EventRecordRepository(
     ) -> tuple[int, int, Decimal | None, Decimal | None]:
         """Count, duration, energy and distance of the matching workouts, in one aggregate."""
         filters = self._record_filters(query_params.model_copy(update={"category": EventCategory.WORKOUT}), user_id)
+        # Circle fork: Strava workouts count, as the list returns them, but their duration and statistics are
+        # masked there and so are left out of the sums.
+        served = exclude_unreceipted_strava_source()
         row = (
             db_session.query(
                 func.count(EventRecord.id),
-                func.coalesce(func.sum(EventRecord.duration_seconds), 0),
-                func.sum(workout_energy()),
-                func.sum(_session_sum(SeriesType.distance)),
+                func.coalesce(func.sum(EventRecord.duration_seconds).filter(served), 0),
+                func.sum(workout_energy()).filter(served),
+                func.sum(_session_sum(SeriesType.distance)).filter(served),
             )
             .select_from(EventRecord)
             .join(DataSource, EventRecord.data_source_id == DataSource.id)
@@ -769,11 +784,12 @@ class EventRecordRepository(
 
         Returns list of (provider, category, type, count) tuples ordered by provider, then count descending.
         """
+        event_type = served_event_column(self.model.type).label("type")  # Circle fork: Strava masking
         query = (
             db_session.query(
                 DataSource.provider,
                 self.model.category,
-                self.model.type,
+                event_type,
                 func.count(self.model.id).label("count"),
             )
             .join(DataSource, self.model.data_source_id == DataSource.id)
@@ -785,7 +801,7 @@ class EventRecordRepository(
             query = query.filter(self.model.start_datetime < end_datetime)
 
         results = (
-            query.group_by(DataSource.provider, self.model.category, self.model.type)
+            query.group_by(DataSource.provider, self.model.category, event_type)
             .order_by(DataSource.provider, func.count(self.model.id).desc())
             .all()
         )
@@ -807,7 +823,7 @@ class EventRecordRepository(
         buckets only.
         """
         bucket_start = utc_bucket_start(bucket, self.model.start_datetime)
-        key_column = func.coalesce(self.model.type, "unknown")
+        key_column = func.coalesce(served_event_column(self.model.type), "unknown")  # Circle fork: Strava masking
 
         query = (
             db_session.query(key_column, bucket_start, func.count(self.model.id).label("count"))
@@ -848,6 +864,7 @@ class EventRecordRepository(
             .join(DataSource, self.model.data_source_id == DataSource.id)
             .filter(
                 DataSource.user_id == user_id,
+                exclude_unreceipted_strava_source(),  # Circle fork: Strava types are served masked
                 self.model.category == EventCategory.WORKOUT,
                 self.model.type.isnot(None),
             )
@@ -1373,6 +1390,9 @@ class EventRecordRepository(
             .outerjoin(WorkoutDetails, self.model.id == WorkoutDetails.record_id)
             .filter(
                 DataSource.user_id == user_id,
+                # Circle fork: Strava workout statistics are masked on every workout read, so they do not feed
+                # daily activity summaries or add workout-only days either.
+                exclude_unreceipted_strava_source(),
                 self.model.category == EventCategory.WORKOUT,
                 self.model.end_datetime >= start_date - timedelta(days=1),
                 local_workout_date >= cast(start_date, Date),
