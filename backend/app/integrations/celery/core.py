@@ -267,6 +267,10 @@ def create_celery() -> Celery:
             "args": (),
             "kwargs": {},
         },
+        "relay-workout-changes": {
+            "task": CeleryTask.RELAY_WORKOUT_CHANGES,
+            "schedule": 15.0,
+        },
         "relay-workout-detail-revisions": {
             "task": CeleryTask.RELAY_WORKOUT_DETAIL_REVISIONS,
             "schedule": 30.0,

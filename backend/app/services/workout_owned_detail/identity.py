@@ -254,21 +254,38 @@ def upsert_identity_row(
             updated_at=now,
         )
 
-    row.healthkit_workout_uuid = envelope.healthkit_workout_uuid or row.healthkit_workout_uuid
-    row.source_bundle_id = envelope.source_bundle_id or row.source_bundle_id
-    row.healthkit_sync_identifier = envelope.healthkit_sync_identifier or row.healthkit_sync_identifier
-    if envelope.healthkit_sync_version is not None:
-        row.healthkit_sync_version = envelope.healthkit_sync_version
-    row.external_uuid = envelope.external_uuid or row.external_uuid
-    row.source_name = envelope.source_name or row.source_name
-    row.source_version = envelope.source_version or row.source_version
-    row.device_manufacturer = envelope.device_manufacturer or row.device_manufacturer
-    row.device_model = envelope.device_model or row.device_model
-    row.device_product_type = envelope.device_product_type or row.device_product_type
-    row.original_timezone_offset = envelope.original_timezone_offset or row.original_timezone_offset
-    row.updated_at = now
+    changed = {
+        field: value for field, value in _merged_provenance(row, envelope).items() if getattr(row, field) != value
+    }
+    for field, value in changed.items():
+        setattr(row, field, value)
+    # updated_at is the provenance's last change, not its last sighting: an identical re-upload or SDK retry
+    # leaves the row untouched, so it neither moves the analytics-evidence fence nor appends a workout change.
+    if changed or row.updated_at is None:
+        row.updated_at = now
 
     return repository.add(db_session, row)
+
+
+def _merged_provenance(row: WorkoutSourceIdentity, envelope: IdentityEnvelope) -> dict[str, object]:
+    """The provenance after this upload: a value the envelope carries wins, a missing one keeps the stored one."""
+    return {
+        "healthkit_workout_uuid": envelope.healthkit_workout_uuid or row.healthkit_workout_uuid,
+        "source_bundle_id": envelope.source_bundle_id or row.source_bundle_id,
+        "healthkit_sync_identifier": envelope.healthkit_sync_identifier or row.healthkit_sync_identifier,
+        "healthkit_sync_version": (
+            envelope.healthkit_sync_version
+            if envelope.healthkit_sync_version is not None
+            else row.healthkit_sync_version
+        ),
+        "external_uuid": envelope.external_uuid or row.external_uuid,
+        "source_name": envelope.source_name or row.source_name,
+        "source_version": envelope.source_version or row.source_version,
+        "device_manufacturer": envelope.device_manufacturer or row.device_manufacturer,
+        "device_model": envelope.device_model or row.device_model,
+        "device_product_type": envelope.device_product_type or row.device_product_type,
+        "original_timezone_offset": envelope.original_timezone_offset or row.original_timezone_offset,
+    }
 
 
 def check_sync_version(

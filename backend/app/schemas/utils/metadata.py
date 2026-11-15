@@ -18,6 +18,10 @@ class SourceMetadata(BaseModel):
     # Provider device identifier where one is reported (Samsung, Polar); tells same-model devices apart
     device_id: str | None = Field(None, example="R9ZW30ABC12")
 
+    # Circle fork: the writer identity a workout change payload carries, so reads match the feed.
+    source_app_id: str | None = Field(None, example="com.garmin.connect.mobile")
+    device_manufacturer: str | None = Field(None, example="Garmin")
+
     @computed_field
     @property
     def device_name(self) -> str | None:

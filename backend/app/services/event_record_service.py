@@ -905,6 +905,8 @@ class EventRecordService(
             device=data_source.device_model,
             device_type=data_source.device_type,
             device_id=data_source.device_id,
+            source_app_id=data_source.source_app_id,
+            device_manufacturer=data_source.device_manufacturer,
         )
 
     @handle_exceptions

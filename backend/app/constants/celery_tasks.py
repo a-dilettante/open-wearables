@@ -40,6 +40,7 @@ class CeleryTask(StrEnum):
     RELAY_WORKOUT_DETAIL_REVISIONS = f"{_PREFIX}.workout_detail_revision_relay_task.relay_workout_detail_revisions"
     SWEEP_EXPIRED_WORKOUT_DETAIL_UPLOADS = f"{_PREFIX}.workout_detail_sweep_task.sweep_expired_workout_detail_uploads"
     CLEANUP_EXPIRED_STRAVA_MATERIAL = f"{_PREFIX}.strava_expiry_task.cleanup_expired_strava_material"
+    RELAY_WORKOUT_CHANGES = f"{_PREFIX}.workout_change_relay_task.relay_workout_changes"
 
 
 class CeleryQueue(StrEnum):

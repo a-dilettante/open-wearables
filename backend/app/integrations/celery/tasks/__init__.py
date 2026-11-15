@@ -45,6 +45,7 @@ from .sync_vendor_data_task import sync_vendor_data
 from .telemetry_task import send_telemetry_ping
 from .webhook_push_task import process_webhook_push
 from .withings.notify_sync_task import sync_user_subscriptions as sync_withings_user_subscriptions
+from .workout_change_relay_task import relay_workout_changes
 from .workout_detail_revision_relay_task import relay_workout_detail_revisions
 from .workout_detail_sweep_task import sweep_expired_workout_detail_uploads
 
@@ -94,6 +95,8 @@ __all__ = [
     # iOS workout-owned detail staging TTL
     "sweep_expired_workout_detail_uploads",
     "relay_workout_detail_revisions",
+    # Workout change feed
+    "relay_workout_changes",
     # Strava retention
     "cleanup_expired_strava_material",
 ]
