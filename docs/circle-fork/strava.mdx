@@ -1,0 +1,28 @@
+---
+title: Strava streams
+---
+
+The fork asks Strava for more activity streams than upstream does. `STREAM_KEYS_PARAM` in
+`backend/app/services/providers/strava/coverage.py` requests `time`, `heartrate`,
+`velocity_smooth`, `cadence` and `watts`, as upstream does, plus:
+
+| Strava stream | Series | Unit | Aggregation |
+|---------------|--------|------|-------------|
+| `altitude` | `elevation` | meters | avg |
+| `latlng` (a `[lat, lng]` pair) | `latitude`, `longitude` | degrees | avg |
+| `distance` | `distance_cumulative` (fork id 9002) | meters | max |
+| `grade_smooth` | `grade` (fork id 9001) | percent | avg |
+
+Strava's `distance` stream is an odometer: each point is the distance covered so far. It maps to
+the fork series `distance_cumulative`, not to upstream's `distance` (185), which is a whole-workout
+total that OW sums. Summing an odometer would give meaningless totals, so the fork series take
+`max` (and `grade` takes `avg`), set in `backend/app/schemas/enums/series_types_fork.py`.
+
+The fork never writes Strava streams as samples at ingest: `_ingest_workout_streams` in
+`strava/workouts.py` is a no-op whatever `INGEST_WORKOUT_SAMPLES` says. The streams reach readers
+as [workout-owned detail](workout-owned-detail.mdx) instead.
+
+Upstream's generated matrix on `docs/providers/coverage.mdx` is not regenerated in the fork, so it
+does not show these rows; `/api/v1/meta/coverage` does. The pre-commit hook that runs
+`scripts/generate_coverage_docs.py` rewrites that page whenever a `coverage.py` changes; skip or
+revert it on fork commits.

@@ -232,6 +232,12 @@ class SeriesType(str, Enum):
     nike_fuel = "nike_fuel"
     hydration = "hydration"
 
+    # =========================================================================
+    # CIRCLE FORK (IDs 9000+): fork-only series, metadata in series_types_fork.py
+    # =========================================================================
+    grade = "grade"  # Terrain gradient along an activity track
+    distance_cumulative = "distance_cumulative"  # Distance covered so far within one activity
+
     # TEMPORARY until 1.0: lookup only, so `.value` stays current and responses carry the new name.
     @classmethod
     def _missing_(cls, value: object) -> "SeriesType | None":
@@ -433,6 +439,11 @@ SERIES_TYPE_DEFINITIONS: list[tuple[int, SeriesType, str]] = [
     (505, SeriesType.number_of_alcoholic_beverages, "count"),
     (506, SeriesType.nike_fuel, "count"),
     (507, SeriesType.hydration, "mL"),
+    # -------------------------------------------------------------------------
+    # CIRCLE FORK (IDs 9000+). Upstream never uses these ids; fork-only series stay here.
+    # -------------------------------------------------------------------------
+    (9001, SeriesType.grade, "percent"),
+    (9002, SeriesType.distance_cumulative, "meters"),
 ]
 
 
@@ -503,6 +514,15 @@ for _type_id, _enum, _ in SERIES_TYPE_DEFINITIONS:
         if _type_id in _range:
             SERIES_TYPE_CATEGORY_BY_ENUM[_enum] = _cat
             break
+
+# Circle fork: category and description of the fork-only series (ids >= 9000, outside every range above).
+from app.schemas.enums.series_types_fork import (  # noqa: E402
+    FORK_SERIES_TYPE_CATEGORY_BY_ENUM,
+    FORK_SERIES_TYPE_DESCRIPTION_BY_ENUM,
+)
+
+SERIES_TYPE_CATEGORY_BY_ENUM = {**SERIES_TYPE_CATEGORY_BY_ENUM, **FORK_SERIES_TYPE_CATEGORY_BY_ENUM}
+SERIES_TYPE_DESCRIPTION_BY_ENUM = {**SERIES_TYPE_DESCRIPTION_BY_ENUM, **FORK_SERIES_TYPE_DESCRIPTION_BY_ENUM}
 
 
 # =============================================================================

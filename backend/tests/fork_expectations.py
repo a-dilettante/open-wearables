@@ -32,6 +32,23 @@ FORK_EXPECTED_FAILURES: tuple[ForkExpectation, ...] = (
         ),
         raises=IntegrityError,
     ),
+    ForkExpectation(
+        node_id="tests/providers/strava/test_strava_workout_samples.py::TestBuildWorkoutSamples::test_distance_not_in_samples",
+        reason=(
+            "Fork maps Strava's cumulative 'distance' stream to SeriesType.distance_cumulative (id 9002) in "
+            "strava/coverage.py::STREAM_KEY_SERIES_TYPE, so _build_workout_samples returns distance_cumulative "
+            "samples next to heart_rate and the test's 'only heart_rate' assertion fails."
+        ),
+        raises=AssertionError,
+    ),
+    ForkExpectation(
+        node_id="tests/providers/strava/test_strava_workout_samples.py::TestIngestionWiring::test_flag_on_calls_bulk_create_samples",
+        reason=(
+            "Fork makes StravaWorkouts._ingest_workout_streams return 0 before the ingest_workout_samples check "
+            "(Strava samples are never stored), so bulk_create_samples is never called even with the flag on."
+        ),
+        raises=AssertionError,
+    ),
 )
 
 

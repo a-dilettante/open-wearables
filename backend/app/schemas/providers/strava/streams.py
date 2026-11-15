@@ -32,3 +32,8 @@ class StravaStreamSet(BaseModel):
     velocity_smooth: StravaStream | None = None
     cadence: StravaStream | None = None
     watts: StravaStream | None = None
+    altitude: StravaStream | None = None
+    distance: StravaStream | None = None
+    grade_smooth: StravaStream | None = None
+    # ``latlng.data`` holds ``[latitude, longitude]`` pairs, not scalars.
+    latlng: StravaStream | None = None

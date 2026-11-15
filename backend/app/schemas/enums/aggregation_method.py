@@ -166,6 +166,11 @@ AGGREGATION_METHOD_BY_TYPE: dict[SeriesType, AggregationMethod] = {
     SeriesType.hydration: AggregationMethod.SUM,
 }
 
+# Circle fork: aggregation methods of the fork-only series (ids >= 9000).
+from app.schemas.enums.series_types_fork import fork_aggregation_methods  # noqa: E402
+
+AGGREGATION_METHOD_BY_TYPE = {**AGGREGATION_METHOD_BY_TYPE, **fork_aggregation_methods()}
+
 
 def get_aggregation_method(series_type: SeriesType) -> AggregationMethod:
     """Get the aggregation method for a series type.
