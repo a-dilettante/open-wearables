@@ -14,6 +14,7 @@ import fitdecode
 from app.schemas.enums.series_types import SeriesType
 from app.schemas.model_crud.activities.data_point_series import TimeSeriesSampleCreate
 from app.schemas.model_crud.activities.zones import HRZone, HRZones, PowerZone, PowerZones
+from app.services import fit_parser_fork
 
 logger = logging.getLogger(__name__)
 
@@ -70,6 +71,7 @@ _RECORD_FIELD_MAP: tuple[_FieldMapping, ...] = (
 class FitParseResult:
     samples: list[TimeSeriesSampleCreate] = field(default_factory=list)
     segments: list[dict] = field(default_factory=list)
+    sessions: list[dict] = field(default_factory=list)  # Circle fork: a multisport file's recorded legs
     developer_fields_found: list[str] = field(default_factory=list)
     hr_zones: HRZones | None = None
     power_zones: PowerZones | None = None
@@ -129,6 +131,7 @@ def parse_fit_file(
                     result.segments.append(seg)
                 _seg_counters[frame.name] = idx + 1
 
+    fit_parser_fork.finish_segments(result, _seg_counters["session"])  # Circle fork
     result.developer_fields_found = sorted(dev_fields_seen)
     logger.debug(
         "FIT parsed: %d samples, %d segments, dev_fields=%s",
@@ -189,6 +192,7 @@ _SEGMENT_KINDS: dict[str, tuple] = {
     "lap": (_LAP_NUMERIC, ()),
     "split": (_SPLIT_NUMERIC, _SPLIT_ENUMS),
     "length": (_LENGTH_NUMERIC, _LENGTH_ENUMS),
+    **fit_parser_fork.segment_kinds(_LAP_NUMERIC),  # Circle fork: strength sets and multisport sessions
 }
 
 
@@ -226,7 +230,9 @@ def _extract_segment(
         "kind": kind,
         "index": index,
         "start_time": _iso(_field_val(frame, "start_time")),
-        "elapsed_seconds": _r2(_field_val(frame, "total_elapsed_time")),
+        "elapsed_seconds": _r2(
+            _field_val(frame, fit_parser_fork.SET_ELAPSED_FIELD if kind == "set" else "total_elapsed_time")
+        ),
     }
     for fit_name, out_name, scale in numeric:
         v = _field_val(frame, fit_name)
@@ -236,6 +242,7 @@ def _extract_segment(
         v = _field_val(frame, fit_name)
         if v is not None:
             seg[out_name] = str(v)
+    seg.update(fit_parser_fork.set_list_fields(frame, kind))  # Circle fork
     return {k: v for k, v in seg.items() if v is not None}
 
 

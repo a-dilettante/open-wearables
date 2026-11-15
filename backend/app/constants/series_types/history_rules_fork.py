@@ -5,13 +5,21 @@ The fork stored SDK workout statistics with ``sample_kind = 'summary'``, the wor
 (``external_id IS NULL``) does not match them. This rule moves them the same way: onto the workout ending at
 ``recorded_at``, as that workout's session value.
 
+The fork's Garmin Personal path wrote each day value as a ``sample_kind = 'summary'`` row at noon UTC of
+Garmin's ``calendarDate`` (fitness age at 00:00 UTC of its date), ``zone_offset`` NULL and
+``external_id = 'personal:<series>:<instant>'``. Upstream's Garmin rules already move its dailies,
+``resting_heart_rate`` and ``garmin_fitness_age`` to the right day; its nightly-HRV rule wants an id without
+``:``, and it has no Garmin rule for hydration, respiratory rate or the daily SpO2 average. The Personal rule
+moves those to the UTC date of the stamp (the noon row's own date), at ``+00:00``, as the Personal path now writes
+them. Its per-reading HRV and SpO2 rows are ``continuous`` and stay samples.
+
 Built by a function rather than at import: ``history_rules`` appends these at its end, and the deferred import
 keeps either module importable first.
 """
 
 from typing import TYPE_CHECKING
 
-from app.schemas.enums import SeriesType
+from app.schemas.enums import ProviderName, SeriesType
 
 if TYPE_CHECKING:
     from app.constants.series_types.history_rules import HistoryRule
@@ -37,8 +45,18 @@ _FORK_WORKOUT_STATISTIC = """s.sample_kind = 'summary' AND s.parent_external_id 
         SELECT 1 FROM data_source d WHERE d.id = s.data_source_id AND d.source = 'apple_health_xml')"""
 
 
+# Garmin Personal day values no upstream Garmin rule matches.
+_GARMIN_PERSONAL_DAY_SERIES = (
+    SeriesType.heart_rate_variability_rmssd,
+    SeriesType.hydration,
+    SeriesType.respiratory_rate,
+    SeriesType.oxygen_saturation,
+)
+_GARMIN_PERSONAL_DAY_VALUE = "s.sample_kind = 'summary' AND s.external_id LIKE 'personal:%'"
+
+
 def fork_history_rules() -> tuple["HistoryRule", ...]:
-    from app.constants.series_types.history_rules import _SDK, HistoryRule, SessionMatch
+    from app.constants.series_types.history_rules import _SDK, DayAnchor, HistoryRule, SessionMatch
 
     return (
         HistoryRule(
@@ -46,5 +64,11 @@ def fork_history_rules() -> tuple["HistoryRule", ...]:
             tuple((series_type, None) for series_type in _SDK_WORKOUT_STATISTIC_SERIES),
             where=_FORK_WORKOUT_STATISTIC,
             session=SessionMatch.WORKOUT_ENDING,
+        ),
+        HistoryRule(
+            frozenset({ProviderName.GARMIN}),
+            tuple((series_type, None) for series_type in _GARMIN_PERSONAL_DAY_SERIES),
+            where=_GARMIN_PERSONAL_DAY_VALUE,
+            day=DayAnchor.UTC_DATE,
         ),
     )

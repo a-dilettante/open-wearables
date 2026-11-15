@@ -215,6 +215,11 @@ def create_celery() -> Celery:
     )
 
     celery_app.conf.beat_schedule = {
+        "garmin-personal-periodic": {
+            "task": CeleryTask.GARMIN_PERSONAL_PERIODIC,
+            "schedule": 300.0,
+            "options": {"queue": CeleryQueue.GARMIN_SYNC},
+        },
         "sync-all-users-periodic": {
             "task": CeleryTask.SYNC_ALL_USERS,
             "schedule": float(settings.sync_interval_seconds),

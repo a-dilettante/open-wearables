@@ -49,6 +49,10 @@ the new tag rather than merging, so the rules below exist to keep that rebuild s
   [SDK queue memory](sdk-queue-memory.mdx)). Upstream's long-running aggregate backfill and
   rollup tasks share that queue, so raise the concurrency while a backfill is running.
 
+- **FIT parsing** (`services/fit_parser.py`, all providers): strength `set` segments, pool-length distances,
+  and `session` segments only for multisport files (a lone session is dropped). See
+  [Garmin Personal API](garmin-personal.mdx).
+
 ## Caveat: duplicate data-source merge
 
 Upstream's `scripts/data_migrations/merge_duplicate_data_sources.py` is carried verbatim. It
@@ -67,3 +71,4 @@ and records it), then upgrade; the upstream script then finds its `data_migratio
 - [SDK queue memory](sdk-queue-memory.mdx)
 - [Strava streams, demand refresh and retention](strava.mdx)
 - [Internal native workout evidence](workout-analytics-evidence.mdx)
+- [Garmin Personal API](garmin-personal.mdx)

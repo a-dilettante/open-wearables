@@ -6,7 +6,7 @@ aggregates returns nulls. Each case writes one workout through a real ingest pat
 through ``GET /events/workouts``.
 
 Cases are rows of ``INGEST_PATHS``: a path is a function that writes the workout for a user and
-returns the values it wrote. The Garmin Personal path joins here when its topic commit lands.
+returns the values it wrote.
 
 Strava is not a row of ``INGEST_PATHS``: under Strava's retention terms ``/events/workouts`` serves a
 Strava workout masked, and its summary fields are served from a live demand-refresh receipt through
@@ -30,6 +30,7 @@ from app.schemas.enums import ProviderName
 from app.schemas.providers.strava import ActivityJSON as StravaActivityJSON
 from app.services.event_record_service import event_record_service
 from app.services.providers.api_client_fork import AuthenticatedJsonResponse
+from app.services.providers.garmin.personal_normalizer import normalize_personal_page
 from app.services.sdk.import_service import ImportService
 from app.services.strava_activity_refresh_service import strava_activity_refresh_service
 from tests.factories import ApiKeyFactory, UserConnectionFactory, UserFactory
@@ -102,9 +103,44 @@ def apple_sdk_rewrite(ctx: IngestContext) -> WrittenSummary:
     return written
 
 
+def _garmin_personal_activity(written: WrittenSummary) -> dict[str, object]:
+    """One activity as the Personal API's activity endpoints send it (metric SummaryDTO names)."""
+    return {
+        "activityId": 22446688,
+        "activityName": "H5 Personal run",
+        "activityType": {"typeKey": "running"},
+        "startTimeGMT": "2025-03-11T06:30:00",
+        "startTimeLocal": "2025-03-11T07:30:00",
+        "duration": 3000,
+        "distance": written.distance_meters,
+        "maxHR": written.max_heart_rate_bpm,
+        "averageHR": 148,
+        "elevationGain": written.elevation_gain_meters,
+        "calories": written.calories_kcal,
+    }
+
+
+def garmin_personal(ctx: IngestContext) -> WrittenSummary:
+    written = WrittenSummary(8042.5, 177, 61.0, 702.0)
+    normalize_personal_page(ctx.db, ctx.user.id, "activities", [_garmin_personal_activity(written)])
+    ctx.db.commit()
+    return written
+
+
+def garmin_personal_correction(ctx: IngestContext) -> WrittenSummary:
+    """The same activity polled again with Garmin's corrected values: the correction is served."""
+    garmin_personal(ctx)
+    written = WrittenSummary(8100.0, 179, 63.5, 715.5)
+    normalize_personal_page(ctx.db, ctx.user.id, "activities", [_garmin_personal_activity(written)])
+    ctx.db.commit()
+    return written
+
+
 INGEST_PATHS: dict[str, IngestPath] = {
     "apple_sdk_create": apple_sdk_create,
     "apple_sdk_rewrite": apple_sdk_rewrite,
+    "garmin_personal": garmin_personal,
+    "garmin_personal_correction": garmin_personal_correction,
 }
 
 

@@ -11,8 +11,10 @@ from app.repositories.user_connection_repository import UserConnectionRepository
 from app.schemas.enums import ProviderName, SdkConnectionOutcome
 from app.schemas.model_crud.user_management import UserConnectionCreate, UserConnectionUpdate
 from app.schemas.responses.upload import ConnectionsCoverage, ProviderConnectionCount
+from app.services import garmin_personal_connection
 from app.services.outgoing_webhooks.events import on_connection_created, on_connection_revoked
 from app.services.providers.api_client import get_valid_token
+from app.services.providers.api_client_personal import is_personal_connection
 from app.services.providers.templates.base_oauth import BaseOAuthTemplate
 from app.services.services import AppService
 from app.utils.exceptions import ResourceNotFoundError, handle_exceptions
@@ -110,6 +112,19 @@ class UserConnectionService(
         oauth: BaseOAuthTemplate | None = None,
         reason: str = "user_disconnected",
     ) -> None:
+        # Circle fork: a Garmin Personal disconnect waits out its sync and bearer renewal.
+        connection = self.crud.get_by_user_and_provider(db_session, user_id, provider)
+        with garmin_personal_connection.disconnect_locks(connection, user_id):
+            self._disconnect(db_session, user_id, provider, oauth, reason)
+
+    def _disconnect(
+        self,
+        db_session: DbSession,
+        user_id: UUID,
+        provider: str,
+        oauth: BaseOAuthTemplate | None = None,
+        reason: str = "user_disconnected",
+    ) -> None:
         """Disconnect a user from a provider. Raises 404 if connection not found.
 
         If oauth is provided, calls the provider's deregistration API before clearing tokens.
@@ -123,6 +138,7 @@ class UserConnectionService(
         updated = self.crud.disconnect(db_session, user_id, provider)
         if updated:
             connection = self.crud.get_by_user_and_provider(db_session, user_id, provider)
+            garmin_personal_connection.after_disconnect(db_session, connection, user_id)  # Circle fork
             log_structured(
                 self.logger,
                 "info",
@@ -160,6 +176,7 @@ class UserConnectionService(
         data_source rows deleted. Safe to call on an already-revoked connection.
         """
         self.disconnect(db_session, user_id, provider, oauth=oauth)
+        garmin_personal_connection.purge(db_session, user_id, provider)  # Circle fork
         deleted = self.data_source_crud.delete_user_provider_data(db_session, user_id, ProviderName(provider))
         self.logger.info("Purged %s data sources for user %s from provider %s", deleted, user_id, provider)
         return deleted
@@ -212,7 +229,8 @@ class UserConnectionService(
         by the time the user disconnects.
         """
         connection = self.crud.get_by_user_and_provider(db_session, user_id, provider)
-        if not connection or not connection.access_token:
+        # Circle fork: a Garmin Personal bearer is not a business grant to deregister.
+        if not connection or not connection.access_token or is_personal_connection(connection):
             return
 
         try:

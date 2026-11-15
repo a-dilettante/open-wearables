@@ -1,0 +1,212 @@
+---
+title: Garmin Personal API
+---
+
+Garmin offers a [Personal API](https://developer.garmin.com/gc-developer-program/personal/personal-api/)
+alongside its business developer APIs. It reads the key owner's own account; Garmin's
+[Personal FAQ](https://developer.garmin.com/gc-developer-program/personal/personal-faq/) says it is not
+meant for commercial applications serving many end users. The fork supports **one** configured Personal
+owner and keeps upstream's business OAuth integration (see upstream's Garmin page) for everyone else.
+
+Code: `backend/app/services/providers/garmin/personal_*.py`, `repositories/garmin_personal_repository.py`,
+`models/garmin_personal.py`, `api/routes/v1/garmin_personal.py`,
+`integrations/celery/tasks/garmin_personal_task.py`, and the hooks into upstream listed at the end.
+
+## Configure the owner
+
+1. Create or identify the owner's Open Wearables user UUID, bound to the Garmin account that issued the key.
+   Never reuse one Personal key across athletes.
+2. Put the key only in the backend's private configuration. Mobile apps and Circle receive connection
+   state and data, never the key.
+3. Apply the `garmin_personal` migration, then restart the API, the Celery workers and beat with the same
+   configuration.
+
+```bash
+# backend/config/.env - private local configuration; never commit this file.
+GARMIN_PERSONAL_API_KEY=replace-with-your-personal-key
+GARMIN_PERSONAL_OWNER_ID=00000000-0000-0000-0000-000000000001
+GARMIN_PERSONAL_HISTORY_START=2025-01-01
+GARMIN_PERSONAL_SYNC_ENABLED=true
+```
+
+`POST /api/v1/users/{user_id}/garmin/personal/connect` (with `X-Open-Wearables-API-Key`) obtains a bearer,
+creates or reconnects the owner's `garmin` connection with `auth_mode = "personal_api"` and queues recent
+data, then history. An active business OAuth connection must be disconnected first; activating Personal
+clears the business `provider_user_id`, so business webhooks and deregistration pings can no longer reach the
+connection. Any other user UUID gets 404.
+
+## The bearer, and why upstream never revokes it
+
+The backend exchanges the key for a bearer at Garmin's token service. A bearer lasts up to 24 hours and
+there is **no refresh token**. OW reissues it from the key before expiry, or once after an unauthorized
+response. Garmin refusing the key itself (401/403 on the token request), or a data request still refused
+after a reissue, **expires** the connection (`status = expired`, tokens cleared, pending work stopped).
+Rotate the key, restart, and reconnect to resume failed checkpoints.
+
+A Personal connection looks exactly like what 0.11's revocation rules in
+`services/providers/api_client.py` look for: an access token, no refresh token and a real expiry
+(`no_refresh_token`), and an endpoint that can refuse requests for a day while the key is fine
+(`auth_failing`). A false revoke emits `connection.revoked` and Circle marks Garmin disconnected. So
+(`services/providers/api_client_personal.py`):
+
+- `get_valid_token` returns the Personal bearer (`personal_auth.personal_access_token`) right after
+  loading the connection, ahead of upstream's token checks, its `token_refresh_lock:{provider}:{user}`
+  lock and its session token cache. `personal_access_token` takes that same Redis key, and Redis locks are
+  not re-entrant. The bearer is never put into upstream's cache.
+- `_reload_token_after_401` returns no retry token for a Personal connection (no lock, no cache).
+- `_note_auth_failure` keeps no `auth_failing` clock for a Personal connection. Every upstream caller
+  (`make_authenticated_request`, `download_binary_content`) and the fork's bounded client go through it.
+- Upstream's deregistration call on disconnect is skipped for a Personal connection.
+- Garmin's business lifecycle pings (`handlers/lifecycle.py`: deregistrations and permission changes) skip a
+  Personal connection even if it still carried a business `provider_user_id`, so they never revoke it, change its
+  scope or bump its `authorization_version`.
+
+The only `connection.revoked` a Personal connection emits is the user's own disconnect. The Personal
+service itself never uses upstream's client; these guards cover a business Garmin path (a backfill, a FIT
+download) that reaches a connection the owner has switched to Personal.
+
+## Data and history
+
+The adapter covers all 26 GET endpoints in Garmin's published Personal API specification. Availability
+depends on the account, the device and Garmin's response; a completed scan does not mean every metric
+exists for the owner.
+
+| Domain | Endpoint keys | History |
+| --- | --- | --- |
+| Activities and detail | `activities`, `activity`, `activity_workouts`, `activity_files` | Activity search paged to exhaustion, independent of the dated floor; each activity's detail, workout structure and original archive |
+| Profile and heart-rate zones | `profile`, `heart_rate_zones` | Current snapshots |
+| Fitness age and weight goals | `fitness_age`, `weight_goals` | Dated scans |
+| HRV | `hrv`, `hrv_summaries` | Daily detail and range summaries |
+| Nutrition | `nutrition` | Daily food logs |
+| Reproductive health | `menstrual_cycle_summary`, `menstrual_cycle_day` | Daily summaries and day views |
+| Sleep | `sleep`, `sleep_summaries` | Daily detail and range summaries |
+| Hydration and movement | `hydration`, `steps`, `wellness_activity` | Range summaries |
+| Stress and Body Battery | `stress`, `body_battery` | Range summaries |
+| Daily summaries | `daily_summary`, `daily_summaries` | Daily detail and range summaries |
+| Weight and body composition | `weight`, `weight_all` | Range detail and summaries |
+| Heart rate and oxygen saturation | `heart_rate`, `spo2` | Daily detail |
+
+Dated history starts at `GARMIN_PERSONAL_HISTORY_START` (default 1 January 2025). Requests follow the
+published limits: steps and stress at most 28 days; sleep summaries, hydration and Body Battery at most 31;
+daily summaries at most 365; other range endpoints 30-day batches; daily endpoints one day. A durable
+endpoint checkpoint keeps the next date or pagination cursor, and durable window outcomes tell successful,
+empty, unavailable and failed reads apart. Empty periods and missing dates do not end the scan.
+
+Every returned JSON resource is archived privately with its stable upstream identity, and original activity
+ZIP bytes are stored before FIT projection. Supported measurements, sleep, activities and health scores also
+populate OW's normalized APIs. FIT projection writes streams, running dynamics, segments (laps, splits,
+lengths, strength sets, multisport legs) and HR/power zones. Fields without an exact canonical mapping stay
+in the private archive only.
+
+### How values are stored (0.11)
+
+- **Day values are aggregates, not samples.** Daily totals (`steps`, `distance_walking_running`,
+  `flights_climbed`, `active_energy`, `basal_energy`), nightly averages (`resting_heart_rate`,
+  `heart_rate_variability_rmssd` from `lastNightAvg`, `respiratory_rate`, the daily `oxygen_saturation`
+  average), `hydration`, `garmin_fitness_age` and an activity's `vo2_max` are written with
+  `period=CalendarPeriod.of_date(<date>)`, as upstream's Garmin dailies are. They land in
+  `series_aggregate` as `computed_by = provider` rows at 00:00 of the date with `zone_offset = +00:00`
+  (Garmin sends no offset with a `calendarDate`), and `/timeseries?resolution=1day` serves them on that
+  date. The date is `calendarDate` for daily items, the UTC date of `lastUpdated` for fitness age and the
+  UTC date of the activity's start for its VO2 max (the day upstream's Garmin history rule gives older rows).
+- **Readings stay samples**: per-reading HRV, heart rate, Body Battery, SpO2 readings, weight and body
+  composition, and FIT streams.
+- **Rows written before 0.11** (summary samples at noon UTC, fitness age at 00:00 UTC) are moved by the
+  aggregate backfill: upstream's Garmin rules move the dailies, resting heart rate and fitness age; the
+  fork rule in `constants/series_types/history_rules_fork.py` moves nightly HRV, hydration, respiratory
+  rate and the daily SpO2 average (`sample_kind = 'summary' AND external_id LIKE 'personal:%'`, UTC date of
+  the stamp). Continuous per-reading rows are not touched.
+- **Workout summaries** go through `EventRecordDetailRepository.bulk_create`, which mirrors them into
+  `event_record_aggregate` on every write, a re-poll's corrections included, so `/events/workouts` serves
+  distance, heart rate, elevation gain and calories (`energy_series = total_energy`, as upstream's Garmin).
+  The FIT pass patches only `segments`, `hr_zones` and `power_zones`, none of which is a mirrored statistic.
+  A re-poll announces only new workouts and real corrections (see [webhooks](webhooks.mdx)).
+
+### Projection receipts and local replay
+
+Archived responses keep a private projection receipt: the normalized raw hash, the normalizer version and
+the UTC completion time. Identical responses with a current receipt skip normalization; failed or
+older-version projections stay eligible for replay, and a raw revision clears the old receipt. Receipts
+publish nothing to subscribers.
+
+For `activity_files`, record reads also expose `source_revision` (`garmin-personal:3:<raw-sha256>`),
+`source_revision_at` and `source_activity_ids`: only the direct activity or the child legs actually
+projected, so an ambiguous multisport match cannot claim fresh child detail.
+
+Operators can reprocess stored originals after a parser change without downloading from Garmin again:
+
+```python
+from uuid import UUID
+from app.database import SessionLocal
+from app.services.providers.garmin.personal_service import personal_service
+
+owner_id = UUID("00000000-0000-0000-0000-000000000001")
+with SessionLocal() as db:
+    result = personal_service.replay_saved_files(db, owner_id, limit=100, after_id=None)
+    print(result.model_dump_json())  # Counts, safe failure codes and the next cursor only.
+```
+
+Replay holds the owner mutex ingestion and connection changes use. Continue with
+`after_id=result.next_cursor` while `has_more` is true; a call handles at most 100 files and yields after a
+bounded time budget. No Garmin token or download request is made. A busy worker returns 409.
+
+## Sync, status and failures
+
+Dedicated Celery jobs: each bounded batch holds the owner's sync mutex, and one queued chain per owner and
+lane prevents duplicate scheduling. The five-minute live schedule scans a three-day overlap and fetches
+activity children only for that window; historical activity paging and children are separate. Personal
+connections are filtered out of upstream's `sync_vendor_data`, so they never use the business webhook or
+backfill path.
+
+Connect, disconnect and sync share the owner mutex; a busy connection change returns 409. Disconnect also
+waits for the bearer lock, stops pending work and drops the queued chains; a Garmin provider-data purge
+also deletes the private archive and scan outcomes.
+
+All routes require `X-Open-Wearables-API-Key`, are limited to the configured owner and send
+`Cache-Control: private, no-store`.
+
+| Method | Route under `/api/v1/users/{user_id}/garmin/personal` | Response |
+| --- | --- | --- |
+| GET | `/status` | Configuration, connection mode, connected flag and historical floor; no credentials |
+| POST | `/connect` | Connection state; queues live and historical work |
+| POST | `/sync` | 202 with `task_id`; `{"historical": true}` resumes history, `false` requests a recent sync |
+| GET | `/coverage` | Per-endpoint and lane checkpoints, record counts and date bounds, window outcome counts |
+| GET | `/records` | Paginated private records; optional `endpoint`, `domain`, `start_date`, `end_date`, `limit`, `offset` |
+| GET | `/records/{record_id}` | One archived JSON resource and whether its original binary is stored |
+
+To retry chosen failed endpoints after fixing an integration issue, `POST /sync` with
+`{"historical": true, "retry_endpoints": ["steps", "stress"]}`. Completed work and other failures are kept;
+the earlier failed attempts stay in the audit as `superseded`. Scheduled syncs do not retry known failures
+forever.
+
+`/coverage` reports checkpoint statuses `pending`, `running`, `complete`, `unavailable` and `failed`, and
+window counts (`successful_windows`, `empty_windows`, `unavailable_windows`, `failed_windows`) that keep gaps
+visible after the scan moves on. `complete` means the scan finished; read the counts for availability.
+`active` means pending or running checkpoints remain. Missing credentials or owner binding return 404, a
+sync on a disconnected owner 409, invalid connect credentials 400.
+
+OW honours Garmin's `Retry-After` on 429 and keeps transient 5xx work for retry; no fixed request quota is
+assumed. A 429 or 5xx on a **live** window whose day has already passed fails that endpoint (keeping its
+HTTP code) so the live chain can end instead of freezing every other live endpoint; the next live reset
+re-arms such transient failures. Current-day windows still retry, and permanent failures (for example
+`http_400`) stay failed. A failed projection leaves the response archived and its checkpoint retryable.
+
+## FIT parsing also changes for business Garmin
+
+The fork's hook in upstream's `fit_parser.py` is not Personal-only: every FIT file it parses, business Garmin
+downloads included, now yields strength `set` segments (repetitions, weight in kg, set type, exercise
+categories) and pool-length distances on active lengths (0 on idle ones), and a file's `session` messages
+become segments only when there are two or more (multisport legs); a lone session, which repeats the whole
+activity, is dropped. `FitParseResult.sessions` always lists the sessions. This is the 0.10 fork's behaviour.
+
+## Hooks in upstream files
+
+| File | Hook |
+| --- | --- |
+| `services/providers/api_client.py` | Personal early return in `get_valid_token`; Personal exits in `_reload_token_after_401` and `_note_auth_failure` |
+| `services/user_connection_service.py` | `disconnect` runs under the Personal locks; `after_disconnect`, Garmin `purge`, no deregistration for Personal |
+| `integrations/celery/tasks/sync_vendor_data_task.py` | Personal connections filtered out |
+| `services/fit_parser.py` | Strength sets, multisport sessions and pool lengths via `fit_parser_fork.py` |
+| `services/providers/garmin/handlers/lifecycle.py` | Deregistration and permission pings skip Personal connections |
+| `models/user_connection.py`, schema, repository | `auth_mode` column (`oauth` default; an OAuth reconnect resets it) |
+| `config.py`, `.env.example`, Celery task names, beat, routes, model registry | Registration lines |

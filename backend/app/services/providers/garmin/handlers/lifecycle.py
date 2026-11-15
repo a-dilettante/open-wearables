@@ -14,6 +14,7 @@ from app.repositories import UserConnectionRepository
 from app.schemas.auth import ConnectionStatus
 from app.services.outgoing_webhooks.events import on_connection_revoked
 from app.services.providers.api_client import get_valid_token, invalidate_cached_token
+from app.services.providers.api_client_personal import is_personal_connection
 from app.services.providers.garmin.oauth import GarminOAuth
 from app.utils.structured_logging import log_structured
 
@@ -91,6 +92,8 @@ def process_user_permissions(
                 garmin_user_id=garmin_user_id,
             )
             continue
+        if is_personal_connection(connection):  # Circle fork: business pings never touch a Personal connection
+            continue
 
         permissions = entry.get("permissions", [])
         new_scope = " ".join(sorted(permissions)) if permissions else None
@@ -150,6 +153,8 @@ def process_deregistrations(
 
         # E.g. revoked by our own disconnect; revoking again would emit a second connection.revoked.
         if connection.status == ConnectionStatus.REVOKED:
+            continue
+        if is_personal_connection(connection):  # Circle fork: business pings never touch a Personal connection
             continue
 
         if _current_grant_is_active(db, connection_repo, oauth, connection, garmin_user_id, trace_id):

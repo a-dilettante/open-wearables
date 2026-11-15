@@ -13,6 +13,7 @@ from app.config import settings
 from app.database import DbSession
 from app.integrations.redis_client import get_redis_client
 from app.repositories import UserConnectionRepository
+from app.services.providers import api_client_personal
 from app.services.providers.templates.base_oauth import BaseOAuthTemplate
 from app.utils.exceptions import ReauthRequiredError
 from app.utils.structured_logging import log_structured
@@ -96,6 +97,10 @@ def get_valid_token(
         )
     connection_repo.reload_tokens(db, connection)
 
+    # Circle fork: a Garmin Personal bearer is renewed from the owner's key, never refreshed or revoked here.
+    if api_client_personal.is_personal_connection(connection):
+        return api_client_personal.personal_access_token(db, user_id)
+
     # SDK-based providers don't have access tokens
     if not connection.access_token:
         raise HTTPException(
@@ -163,6 +168,8 @@ def _note_auth_success(db: DbSession, user_id: UUID, provider_name: str) -> None
 
 def _note_auth_failure(db: DbSession, user_id: UUID, provider_name: str, oauth: BaseOAuthTemplate) -> None:
     """Revoke the grant and raise ReauthRequiredError once it has failed without a success for DEAD_GRANT_AFTER."""
+    if api_client_personal.is_personal_grant(db, user_id, provider_name):  # Circle fork: never auth_failing
+        return
     db.info.setdefault(_AUTH_OK_KEY, set()).discard((user_id, provider_name))
     redis_client = get_redis_client()
     key = _failing_since_key(provider_name, user_id)
@@ -199,6 +206,8 @@ def _reload_token_after_401(
     rejects its refresh token as well, which revokes the connection and raises ReauthRequiredError.
     """
     invalidate_cached_token(db, user_id, provider_name)
+    if api_client_personal.is_personal_grant(db, user_id, provider_name):  # Circle fork: no retry token, no lock
+        return None
     cache_key = (user_id, provider_name)
     with _refresh_lock(provider_name, user_id):
         connection = connection_repo.get_by_user_and_provider(db, user_id, provider_name)

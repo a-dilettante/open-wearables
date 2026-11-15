@@ -1,0 +1,94 @@
+"""Owner-scoped Garmin Personal API responses; never include credentials."""
+
+from datetime import date, datetime
+from typing import Literal
+from uuid import UUID
+
+from pydantic import AwareDatetime, BaseModel, Field, JsonValue
+
+
+class PersonalStatus(BaseModel):
+    configured: bool
+    connected: bool
+    auth_mode: str | None = None
+    key_configured: bool
+    history_start: date
+    token_expires_at: datetime | None = None
+
+
+class PersonalEndpointCoverage(BaseModel):
+    endpoint: str
+    lane: Literal["historical", "live"]
+    status: str
+    next_date: date | None = None
+    cursor: str | None = None
+    error_code: str | None = None
+    updated_at: datetime
+    record_count: int = 0
+    earliest_date: date | None = None
+    latest_date: date | None = None
+    successful_windows: int = 0
+    empty_windows: int = 0
+    unavailable_windows: int = 0
+    failed_windows: int = 0
+
+
+class PersonalCoverage(BaseModel):
+    endpoints: list[PersonalEndpointCoverage]
+    records: int
+    active: bool
+
+
+class PersonalProjectionReceipt(BaseModel):
+    normalized_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
+    normalizer_version: str
+    normalized_at: AwareDatetime
+    source_activity_ids: list[str] = Field(default_factory=list)
+
+
+class PersonalReplayFailure(BaseModel):
+    record_id: UUID
+    error_code: str
+
+
+class PersonalReplayResult(BaseModel):
+    processed: int = 0
+    skipped: int = 0
+    failed: int = 0
+    next_cursor: UUID | None = None
+    has_more: bool = False
+    failures: list[PersonalReplayFailure] = Field(default_factory=list)
+
+
+class PersonalRecordRead(BaseModel):
+    id: UUID
+    endpoint: str
+    request_key: str
+    observed_date: date
+    fetched_at: datetime
+    has_binary: bool
+    payload: JsonValue
+    source_revision: str | None = None
+    source_revision_at: datetime | None = None
+    source_activity_ids: list[str] = Field(default_factory=list)
+
+
+class PersonalRecordsRead(BaseModel):
+    records: list[PersonalRecordRead]
+    total: int
+
+
+class PersonalSyncRequest(BaseModel):
+    historical: bool = True
+    retry_endpoints: list[str] | None = Field(default=None, min_length=1, max_length=26)
+
+
+class PersonalSyncQueued(BaseModel):
+    task_id: str
+    status: Literal["queued"] = "queued"
+
+
+class PersonalBatchResult(BaseModel):
+    processed: int = 0
+    pending: bool = False
+    retry_after: int = Field(default=5, ge=1)

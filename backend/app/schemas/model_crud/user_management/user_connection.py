@@ -11,6 +11,7 @@ class UserConnectionBase(BaseModel):
 
     user_id: UUID
     provider: str
+    auth_mode: str = "oauth"
     provider_user_id: str | None = None
     provider_username: str | None = None
     scope: str | None = None
