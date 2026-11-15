@@ -2,6 +2,7 @@
 
 from datetime import date, datetime, timedelta, timezone
 from logging import getLogger
+from math import isfinite
 from time import monotonic
 from uuid import UUID, uuid4
 
@@ -36,11 +37,15 @@ from app.services.providers.garmin.personal_client import (
     PERSONAL_ENDPOINTS,
     GarminPersonalError,
 )
+from app.services.providers.garmin.personal_errors import UnsupportedPersonalOriginalError
 from app.services.providers.garmin.personal_normalizer import (
     NORMALIZER_VERSION,
     normalize_personal_fit,
     normalize_personal_page,
+    personal_original_input_fingerprint,
+    refresh_personal_activity_generations,
 )
+from app.utils.sentry_helpers import log_and_capture_error
 
 logger = getLogger(__name__)
 
@@ -161,7 +166,7 @@ class GarminPersonalService:
     @staticmethod
     def _record(row: GarminPersonalRecord) -> PersonalRecordRead:
         receipt = personal_repository.projection_receipt(row) if row.endpoint == "activity_files" else None
-        if receipt and receipt.normalizer_version != NORMALIZER_VERSION:
+        if receipt and (receipt.normalizer_version != NORMALIZER_VERSION or not receipt.source_activity_ids):
             receipt = None
         return PersonalRecordRead(
             id=row.id,
@@ -227,6 +232,7 @@ class GarminPersonalService:
                     empty_windows=windows.get("empty", 0),
                     unavailable_windows=windows.get("unavailable", 0),
                     failed_windows=windows.get("failed", 0),
+                    unsupported_windows=windows.get("unsupported", 0),
                 )
             )
         return PersonalCoverage(
@@ -328,8 +334,25 @@ class GarminPersonalService:
         if connection.authorization_version != authorization_version:
             raise HTTPException(409, "Garmin authorization changed during sync")
 
-    def _project_rows(self, db: Session, user_id: UUID, endpoint: str, rows: list[GarminPersonalRecord]) -> int:
-        pending = [row for row in rows if personal_repository.needs_projection(row, NORMALIZER_VERSION)]
+    def _project_rows(
+        self,
+        db: Session,
+        user_id: UUID,
+        endpoint: str,
+        rows: list[GarminPersonalRecord],
+        *,
+        parse_timeout_seconds: float = 30,
+    ) -> int:
+        pending = []
+        for row in rows:
+            receipt = personal_repository.projection_receipt(row)
+            stale = endpoint == "activity_files" and (
+                receipt is None
+                or not receipt.source_activity_ids
+                or receipt.input_fingerprint != personal_original_input_fingerprint(db, user_id, row)
+            )
+            if stale or personal_repository.needs_projection(row, NORMALIZER_VERSION):
+                pending.append(row)
         if not pending:
             return 0
         if endpoint == "activity_files":
@@ -343,8 +366,17 @@ class GarminPersonalService:
                     str(row.activity_id),
                     row.binary_payload,
                     projected_activity_ids=targets,
+                    parse_timeout_seconds=parse_timeout_seconds,
                 )
-                personal_repository.mark_projected(db, [row], NORMALIZER_VERSION, source_activity_ids=targets)
+                if not targets:
+                    raise UnsupportedPersonalOriginalError("Garmin original has no exact owned workout target")
+                personal_repository.mark_projected(
+                    db,
+                    [row],
+                    NORMALIZER_VERSION,
+                    source_activity_ids=targets,
+                    input_fingerprint=personal_original_input_fingerprint(db, user_id, row),
+                )
         else:
             normalize_personal_page(
                 db,
@@ -352,6 +384,10 @@ class GarminPersonalService:
                 endpoint,
                 [row.payload.get("data") for row in pending],
             )
+            if endpoint in {"activity", "activity_workouts"}:
+                refresh_personal_activity_generations(
+                    db, user_id, [str(row.activity_id) for row in pending if row.activity_id]
+                )
             personal_repository.mark_projected(db, pending, NORMALIZER_VERSION)
         return len(pending)
 
@@ -361,35 +397,203 @@ class GarminPersonalService:
         user_id: UUID,
         limit: int = 100,
         after_id: UUID | None = None,
+        *,
+        retry_failed: bool = False,
+        parse_timeout_seconds: float = 30,
     ) -> PersonalReplayResult:
-        """Operator-only bounded replay of private originals, without a Garmin fetch."""
+        """Latest-first durable replay, yielding to queued foreground ingestion.
+
+        No cursor is necessary to resume: terminal outcomes bind the exact saved
+        bytes to the normalizer version. A cursor only narrows an explicit scan.
+        Failed files remain visible and require an explicit operator retry.
+        """
         self._connected(db, user_id)
         if not 1 <= limit <= 100:
             raise HTTPException(422, "Replay limit must be between 1 and 100")
+        if not isfinite(parse_timeout_seconds) or not 1 <= parse_timeout_seconds <= 300:
+            raise HTTPException(422, "Per-file parse timeout must be between 1 and 300 seconds")
         redis = get_redis_client()
+        if redis.exists(f"garmin_personal_queued:{user_id}:live"):
+            return PersonalReplayResult(deferred=True, has_more=True, retry_after=5)
         try:
-            with redis.lock(f"garmin_personal_sync:{user_id}", timeout=900, blocking_timeout=10):
+            with redis.lock(
+                f"garmin_personal_sync:{user_id}", timeout=max(120, int(parse_timeout_seconds) + 90), blocking_timeout=1
+            ):
                 self._connected(db, user_id)
                 rows = personal_repository.saved_files(db, user_id, limit + 1, after_id)
                 result = PersonalReplayResult(next_cursor=after_id)
                 deadline = monotonic() + 45
                 for row in rows[:limit]:
-                    if monotonic() >= deadline:
+                    if monotonic() >= deadline or redis.exists(f"garmin_personal_queued:{user_id}:live"):
                         break
+                    record_id, observed = row.id, row.observed_date
+                    input_fingerprint = personal_original_input_fingerprint(db, user_id, row)
+                    fingerprint = personal_repository.replay_key(row, NORMALIZER_VERSION, input_fingerprint)
+                    prior = personal_repository.replay_outcome(db, user_id, fingerprint)
+                    if prior is not None and (not retry_failed or prior.status in {"processed", "skipped"}):
+                        if prior.status in {"processed", "skipped"}:
+                            result.skipped += 1
+                            result.oldest_processed_date = min(result.oldest_processed_date or observed, observed)
+                        else:
+                            result.unsupported += int(prior.status == "unsupported")
+                            result.failed += int(prior.status != "unsupported")
+                            result.failures.append(
+                                PersonalReplayFailure(
+                                    record_id=record_id,
+                                    error_code=prior.error_code or prior.status,
+                                )
+                            )
+                        result.next_cursor = record_id
+                        continue
+                    status, error_code = "processed", None
                     try:
-                        projected = self._project_rows(db, user_id, "activity_files", [row])
+                        projected = self._project_rows(
+                            db, user_id, "activity_files", [row], parse_timeout_seconds=parse_timeout_seconds
+                        )
                         result.processed += projected
                         result.skipped += int(projected == 0)
+                        status = "processed" if projected else "skipped"
+                        result.oldest_processed_date = min(result.oldest_processed_date or observed, observed)
+                    except UnsupportedPersonalOriginalError:
+                        db.rollback()
+                        result.unsupported += 1
+                        status, error_code = "unsupported", "UnsupportedPersonalOriginalError"
+                        result.failures.append(PersonalReplayFailure(record_id=record_id, error_code=error_code))
                     except Exception as error:
                         db.rollback()
                         result.failed += 1
-                        result.failures.append(PersonalReplayFailure(record_id=row.id, error_code=type(error).__name__))
-                    result.next_cursor = row.id
-                handled = result.processed + result.skipped + result.failed
+                        error_code = type(error).__name__
+                        status = (
+                            "timed_out"
+                            if isinstance(error, TimeoutError)
+                            else "malformed"
+                            if isinstance(error, ValueError)
+                            else "failed"
+                        )
+                        result.failures.append(PersonalReplayFailure(record_id=record_id, error_code=error_code))
+                    if error_code and status != "unsupported":
+                        # Unexpected validation errors can include provider
+                        # measurements. Report category/identity without raw input.
+                        log_and_capture_error(
+                            RuntimeError("Garmin saved original replay failed"),
+                            logger,
+                            "Garmin saved original replay failed",
+                            extra={"user_id": str(user_id), "record_id": str(record_id), "error_code": error_code},
+                        )
+                    personal_repository.outcome(
+                        db,
+                        user_id,
+                        "activity_files",
+                        "replay",
+                        fingerprint,
+                        status,
+                        observed,
+                        observed,
+                        error_code=error_code,
+                        record_count=int(status in {"processed", "skipped"}),
+                    )
+                    # Release the large private archive and parsed receipt before
+                    # loading the next file. Metadata batches never contain bytes.
+                    db.expire(row, ["binary_payload", "payload"])
+                    result.next_cursor = record_id
+                handled = result.processed + result.skipped + result.failed + result.unsupported
                 result.has_more = len(rows) > handled
                 return result
         except LockError:
-            raise HTTPException(409, "Garmin sync is busy; retry replay shortly") from None
+            return PersonalReplayResult(deferred=True, has_more=True, retry_after=5)
+
+    def fetch_missing_originals(self, db: Session, user_id: UUID, limit: int = 5) -> PersonalReplayResult:
+        """Fill missing private originals from the existing all-history activity inventory.
+
+        Archive first; replay handles projection separately. A missing Garmin
+        original is a per-activity outcome and never ends the older-history scan.
+        """
+        self._connected(db, user_id)
+        if not 1 <= limit <= 100:
+            raise HTTPException(422, "Original fetch limit must be between 1 and 100")
+        redis = get_redis_client()
+        result = PersonalReplayResult()
+        if redis.exists(f"garmin_personal_queued:{user_id}:live"):
+            return PersonalReplayResult(deferred=True, has_more=True, retry_after=5)
+        try:
+            with redis.lock(f"garmin_personal_sync:{user_id}", timeout=120, blocking_timeout=1):
+                self._connected(db, user_id)
+                connection = personal_repository.connection(db, user_id)
+                authorization_version = connection.authorization_version
+                rows = personal_repository.missing_originals(db, user_id, NORMALIZER_VERSION, limit + 1)
+                deadline = monotonic() + 45
+                handled = 0
+                for row in rows[:limit]:
+                    if monotonic() >= deadline or redis.exists(f"garmin_personal_queued:{user_id}:live"):
+                        break
+                    activity_id, observed, record_id = str(row.activity_id), row.observed_date, row.id
+                    key = f"{activity_id}:{NORMALIZER_VERSION}"
+                    try:
+                        binary = personal_client(user_id).download_activity(
+                            activity_id, personal_access_token(db, user_id)
+                        )
+                        self._fence(db, user_id, authorization_version)
+                        archived = personal_repository.archive(
+                            db,
+                            user_id,
+                            "activity_files",
+                            activity_id,
+                            [{"activityId": activity_id, "format": "original_zip"}],
+                            observed,
+                            binary,
+                        )
+                        for original in archived:
+                            db.expire(original, ["binary_payload", "payload"])
+                        del binary, archived
+                        result.downloaded += 1
+                        status, code = "success", None
+                    except GarminPersonalError as error:
+                        db.rollback()
+                        if error.status_code == 429 or error.status_code >= 500:
+                            try:
+                                result.retry_after = min(max(int(error.retry_after or 60), 5), 3600)
+                            except ValueError:
+                                result.retry_after = 60
+                            break  # transient failures remain pending, without a terminal receipt
+                        if error.status_code == 401:
+                            personal_repository.expire(db, user_id)
+                            raise HTTPException(409, "Garmin Personal authorization expired") from None
+                        code = f"http_{error.status_code}"
+                        status = "unavailable" if error.status_code in {403, 404, 410} else "failed"
+                        result.unavailable += int(status == "unavailable")
+                        result.failed += int(status == "failed")
+                        result.failures.append(PersonalReplayFailure(record_id=record_id, error_code=code))
+                    except HTTPException:
+                        raise
+                    except Exception as error:
+                        db.rollback()
+                        status, code = "failed", type(error).__name__
+                        result.failed += 1
+                        result.failures.append(PersonalReplayFailure(record_id=record_id, error_code=code))
+                    if status == "failed":
+                        log_and_capture_error(
+                            RuntimeError("Garmin original download failed"),
+                            logger,
+                            "Garmin original download failed",
+                            extra={"user_id": str(user_id), "record_id": str(record_id), "error_code": code},
+                        )
+                    personal_repository.outcome(
+                        db,
+                        user_id,
+                        "activity_files",
+                        "originals",
+                        key,
+                        status,
+                        observed,
+                        observed,
+                        error_code=code,
+                        record_count=int(status == "success"),
+                    )
+                    handled += 1
+                result.has_more = len(rows) > handled
+                return result
+        except LockError:
+            return PersonalReplayResult(deferred=True, has_more=True, retry_after=5)
 
     def _step(self, db: Session, user_id: UUID, row: GarminPersonalCheckpoint) -> None:
         endpoint = PERSONAL_ENDPOINT_BY_KEY[row.endpoint]
@@ -453,6 +657,22 @@ class GarminPersonalService:
                 self._project_rows(db, user_id, endpoint.key, archived)
                 next_cursor = page.next_cursor
                 record_count = len(page.records)
+        except UnsupportedPersonalOriginalError:
+            db.rollback()
+            personal_repository.outcome(
+                db,
+                user_id,
+                row.endpoint,
+                row.lane,
+                request_key,
+                "unsupported",
+                start,
+                end,
+                error_code="UnsupportedPersonalOriginalError",
+            )
+            row.cursor, row.status, row.error_code = cursor, "pending", None
+            personal_repository.save_checkpoint(db, row)
+            return
         except GarminPersonalError as error:
             if error.status_code == 401 and row.error_code != "token_renewed":
                 personal_access_token(db, user_id, force=True)

@@ -31,6 +31,7 @@ class PersonalEndpointCoverage(BaseModel):
     empty_windows: int = 0
     unavailable_windows: int = 0
     failed_windows: int = 0
+    unsupported_windows: int = 0
 
 
 class PersonalCoverage(BaseModel):
@@ -44,6 +45,7 @@ class PersonalProjectionReceipt(BaseModel):
     normalizer_version: str
     normalized_at: AwareDatetime
     source_activity_ids: list[str] = Field(default_factory=list)
+    input_fingerprint: str | None = Field(None, pattern=r"^[0-9a-f]{64}$")
 
 
 class PersonalReplayFailure(BaseModel):
@@ -55,9 +57,37 @@ class PersonalReplayResult(BaseModel):
     processed: int = 0
     skipped: int = 0
     failed: int = 0
+    unsupported: int = 0
     next_cursor: UUID | None = None
     has_more: bool = False
     failures: list[PersonalReplayFailure] = Field(default_factory=list)
+    downloaded: int = 0
+    unavailable: int = 0
+    deferred: bool = False
+    retry_after: int = 0
+    oldest_processed_date: date | None = None
+
+
+class PersonalReplayProgress(BaseModel):
+    """Current-version durable totals; records and failures survive operator restarts."""
+
+    normalizer_version: str
+    saved_originals: int = 0
+    remaining_originals: int = Field(
+        0,
+        description="Raw originals without a current-version attempt; composite freshness is checked during the scan",
+    )
+    missing_originals: int = 0
+    unavailable_originals: int = 0
+    failed_originals: int = 0
+    processed: int = 0
+    skipped: int = 0
+    failed: int = 0
+    unavailable: int = 0
+    timed_out: int = 0
+    malformed: int = 0
+    unsupported: int = 0
+    oldest_processed_date: date | None = None
 
 
 class PersonalRecordRead(BaseModel):

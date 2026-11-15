@@ -52,6 +52,7 @@ the new tag rather than merging, so the rules below exist to keep that rebuild s
 - **FIT parsing** (`services/fit_parser.py`, all providers): strength `set` segments, pool-length distances,
   and `session` segments only for multisport files (a lone session is dropped). See
   [Garmin Personal API](garmin-personal.mdx).
+- **Workout responses carry `external_id`**, the provider-native workout id (masked for legacy Strava).
 
 ## Caveat: duplicate data-source merge
 
@@ -72,3 +73,4 @@ and records it), then upgrade; the upstream script then finds its `data_migratio
 - [Strava streams, demand refresh and retention](strava.mdx)
 - [Internal native workout evidence](workout-analytics-evidence.mdx)
 - [Garmin Personal API](garmin-personal.mdx)
+- [Garmin FIT recorder and history replay](garmin-fit-recorder.mdx)

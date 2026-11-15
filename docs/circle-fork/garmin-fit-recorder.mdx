@@ -1,0 +1,136 @@
+---
+title: Garmin FIT recorder and history replay
+---
+
+How the fork turns a Garmin Personal activity original (the FIT inside Garmin's download ZIP) into an
+immutable recorder generation, and how an operator replays the whole archived history. The read side of a
+generation is described in [workout-owned detail](workout-owned-detail.mdx) and
+[native workout evidence](workout-analytics-evidence.mdx); connecting and syncing Garmin Personal in
+[Garmin Personal API](garmin-personal.mdx).
+
+Code: `services/fit_recording.py` (parser), `services/workout_owned_detail/garmin_publication.py`
+(spool and publication), `services/providers/garmin/personal_normalizer.py::normalize_personal_fit`,
+`utils/garmin_original.py`, `models/workout_recorder.py`, `schemas/workout_owned_detail/recorder*.py`,
+`scripts/replay_garmin_personal_history.py`, `scripts/repair_garmin_recorder_hashes.py`. Migration
+`garmin_recorder_generation` adds `workout_recorder_snapshot` and `workout_recorder_entry`.
+
+## The recording parser
+
+Upstream's `services/fit_parser.py::parse_fit_file` stays the generic parser that upstream's business Garmin
+path uses (with the fork's small set/session hook, see [Garmin Personal API](garmin-personal.mdx)). The
+Personal path parses with the fork's `fit_recording.parse_fit_recording`, built on upstream's field helpers
+and the same set and session tables. Upstream's business-API Garmin path (`garmin/data_247.py`) keeps running
+upstream's `parse_fit_file` without the fixes below (zone missing-value guard, enhanced speeds, `cadence256`,
+`max_cadence`); they live only in `parse_fit_recording`, which Garmin Personal uses:
+
+- samples go to a sink in bounded batches (a private temporary SQLite spool), under a cooperative per-file
+  deadline and a metadata budget (20 000 entries, 16 MiB); exceeding either fails the file, nothing is
+  truncated;
+- every segment keeps its native `message_index`, its decoded `fields` with units, `end_time`, timer,
+  moving and elapsed seconds; laps and lengths are linked to their session and lap by native index ranges
+  first, by time containment only when the file declares none;
+- timer events (chronological, simultaneous stop/start order kept), workout definitions and steps (by
+  physical file; an ambiguous workout definition or step identity is `UnsupportedFitStructureError`), and
+  the device inventory (which does not claim which sensor produced a metric);
+- time-in-zone evidence attaches only to the session it references; FIT invalid sentinels are missing
+  values, not zero, and never reject the file;
+- enhanced speeds win over the 16-bit fields, `cadence256` or cadence plus `fractional_cadence` keeps
+  fractional cycles per minute, and running step length stays `running_stride_length` (never doubled).
+
+### Distance is a cumulative stream
+
+A FIT record's `distance` is the distance covered so far. The parser stores it as
+`SeriesType.distance_cumulative` (fork id **9002**, aggregated as `MAX`), never as upstream's `distance`
+(185), a whole-workout total that OW's rollup **sums**. The spool rejects a `distance` (185) sample
+outright. The owned-detail stream keeps its own metric name, `distance` (`FIT:record:distance`): stream
+metric names are a separate namespace from series types, mapped in
+`garmin_publication.stream_series`. A stored sample's external id keeps the `distance` token
+(`personal:fit:<activity>:distance:<µs>`), as rows written before the rename carry it.
+
+## Publication
+
+`normalize_personal_fit` parses each archived original once into the spool, picks its exact targets (the
+direct activity; for a multisport parent, only explicitly linked child legs matched by start time and
+sport; for a child whose download holds the whole multisport file, its own native session), and for each
+target `publish_garmin_generation`:
+
+- locks the event record and the active Personal connection, and refines the workout clock to the FIT
+  session's when it is within one second of the native start;
+- writes every stream and the route in bounded chunks, the recorder entries (sessions, laps, lengths,
+  splits, sets, timer events clipped to the leg, workouts, steps, devices) and a snapshot whose
+  aggregates freeze the session's summary;
+- promotes the generation and adds a `published` revision outbox row, in the caller's transaction, with
+  the private archive's projection receipt.
+
+The source revision binds the original's hash, the contributing `activity` / `activity_workouts` records,
+the clock and the recorder hash version; an identical revision on the same authorization republishes
+nothing. A parser failure leaves the previous generation published.
+
+The generic projection stays secondary: the leg's samples are written to `series_sample` (distance as
+9002), and the workout row's `segments`, `hr_zones` and `power_zones` are patched. Those are JSONB columns,
+none a workout statistic, so `event_record_aggregate` has nothing to mirror; the statistics come from the
+activity summary, which goes through `EventRecordDetailRepository.bulk_create`.
+
+Normalized workout responses expose `external_id`, the provider-native identity, so consumers reconcile
+archived FIT revisions without matching by timestamps; legacy Strava responses keep it masked.
+
+## History replay
+
+Run the durable all-history upgrade in the foreground after verifying source and schema changes. From
+`backend/`, first inspect the inventory, then run a bounded upgrade:
+
+```bash
+uv run python -m scripts.replay_garmin_personal_history --user-id "$GARMIN_PERSONAL_OWNER_ID" --dry-run
+uv run python -m scripts.replay_garmin_personal_history --user-id "$GARMIN_PERSONAL_OWNER_ID" --max-seconds 300
+```
+
+The command fills missing originals from the existing Personal activity inventory, including activities
+before the wellness history floor, and replays saved originals latest first. `--saved-only` avoids Garmin
+downloads. It runs one parser call at a time, scans metadata without loading batches of binary archives,
+and yields to queued live ingestion. A throttle ends the command with Garmin's `retry_after` so it can be
+resumed later.
+
+FIT parsing has a cooperative 30-second deadline per file. For a known valid long recording, admit up to
+300 seconds with `--per-file-timeout 120`; combine it with `--retry-failed` to retry an earlier timeout.
+`--max-seconds` is checked between batches; an in-flight file finishes or reaches its own deadline first.
+
+Rerun the same command to resume. Durable per-file outcomes bind the original record id, its raw SHA-256,
+the contributing archive/mapping fingerprint and the normalizer version; identical successful fingerprints
+are skipped, and a metadata change reopens a file whose FIT bytes are unchanged. Failed, malformed,
+timed-out and unsupported files keep separate terminal outcomes without a successful projection receipt.
+An original with no exact owned workout target is `unsupported`, never a successful publication, so an
+ambiguous multisport mapping cannot earn a success receipt. An unavailable original is recorded per
+activity and does not end older history. `--retry-failed` retries current-version terminal errors.
+
+An atomic owner/version checkpoint defaults to `/tmp/garmin-personal-history-<owner>-<version>.json`; pass
+`--checkpoint /persistent/path/replay.json` when the cursor must survive container replacement. It keeps
+the download/replay phase and the latest-first scan cursor. `--rescan` starts a new scan and keeps every
+fingerprint outcome; a completed checkpoint also starts a fresh scan next time. The final JSON report
+gives saved and never-attempted original counts, missing or unavailable downloads, the latest terminal
+replay counts, the oldest successful date and the checkpoint phase.
+
+For one bounded saved-file replay from Python:
+
+```python
+from uuid import UUID
+from app.database import SessionLocal
+from app.services.providers.garmin.personal_service import personal_service
+
+owner_id = UUID("00000000-0000-0000-0000-000000000001")
+with SessionLocal() as db:
+    result = personal_service.replay_saved_files(db, owner_id, limit=100)
+    print(result.model_dump_json())  # Counts, safe failure codes and the next cursor only.
+```
+
+Replay holds the owner mutex ingestion and connection changes use. Call again while `has_more` is true;
+durable outcomes make a cursor unnecessary (`after_id=result.next_cursor` only narrows a scan). A call
+handles at most 100 archived files and yields after a bounded time budget, and the saved-file method makes
+no Garmin token or download request. A busy worker or a queued live sync returns `deferred=true` with
+`retry_after`.
+
+During a live sync an `activity_files` window whose original is unsupported is recorded as `unsupported`:
+it advances the scan, appears in `/coverage` as `unsupported_windows`, and never counts as a successful
+window.
+
+Recorder hash repair (`scripts/repair_garmin_recorder_hashes.py`) is described with the hash versions in
+[native workout evidence](workout-analytics-evidence.mdx).

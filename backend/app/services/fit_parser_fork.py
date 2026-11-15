@@ -2,7 +2,8 @@
 
 Strength ``set`` messages, multisport ``session`` legs and the pool length of a swim's lengths. Called from
 upstream's ``fit_parser``: these are the segment tables it dispatches on, the list fields of a set, and the pass
-that finishes the segments once every frame is read.
+that finishes the segments once every frame is read. The fork's recording parser (``fit_recording``) uses the
+same tables, so a set or a session is read one way on both paths.
 """
 
 from datetime import datetime, timedelta

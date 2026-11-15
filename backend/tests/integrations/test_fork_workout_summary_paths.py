@@ -30,10 +30,11 @@ from app.schemas.enums import ProviderName
 from app.schemas.providers.strava import ActivityJSON as StravaActivityJSON
 from app.services.event_record_service import event_record_service
 from app.services.providers.api_client_fork import AuthenticatedJsonResponse
-from app.services.providers.garmin.personal_normalizer import normalize_personal_page
+from app.services.providers.garmin.personal_normalizer import normalize_personal_fit, normalize_personal_page
 from app.services.sdk.import_service import ImportService
 from app.services.strava_activity_refresh_service import strava_activity_refresh_service
 from tests.factories import ApiKeyFactory, UserConnectionFactory, UserFactory
+from tests.fixtures.fit_builder_fork import make_distance_fit
 from tests.integrations.fork_sdk_workouts import (
     listed_workouts,
     new_import_service,
@@ -103,13 +104,17 @@ def apple_sdk_rewrite(ctx: IngestContext) -> WrittenSummary:
     return written
 
 
+GARMIN_ACTIVITY_ID = 22446688
+GARMIN_START = datetime(2025, 3, 11, 6, 30, tzinfo=timezone.utc)
+
+
 def _garmin_personal_activity(written: WrittenSummary) -> dict[str, object]:
     """One activity as the Personal API's activity endpoints send it (metric SummaryDTO names)."""
     return {
-        "activityId": 22446688,
+        "activityId": GARMIN_ACTIVITY_ID,
         "activityName": "H5 Personal run",
         "activityType": {"typeKey": "running"},
-        "startTimeGMT": "2025-03-11T06:30:00",
+        "startTimeGMT": GARMIN_START.strftime("%Y-%m-%dT%H:%M:%S"),
         "startTimeLocal": "2025-03-11T07:30:00",
         "duration": 3000,
         "distance": written.distance_meters,
@@ -136,11 +141,25 @@ def garmin_personal_correction(ctx: IngestContext) -> WrittenSummary:
     return written
 
 
+def garmin_personal_fit_original(ctx: IngestContext) -> WrittenSummary:
+    """The activity, then its FIT original published as a recorder generation: the summary is still served.
+
+    The original's record distance is a cumulative stream (series 9002); none of it may become a workout total.
+    """
+    written = garmin_personal(ctx)
+    UserConnectionFactory(user=ctx.user, provider="garmin", auth_mode="personal_api", status=ConnectionStatus.ACTIVE)
+    original = make_distance_fit(start_at=GARMIN_START)
+    normalize_personal_fit(ctx.db, ctx.user.id, str(GARMIN_ACTIVITY_ID), original)
+    ctx.db.commit()
+    return written
+
+
 INGEST_PATHS: dict[str, IngestPath] = {
     "apple_sdk_create": apple_sdk_create,
     "apple_sdk_rewrite": apple_sdk_rewrite,
     "garmin_personal": garmin_personal,
     "garmin_personal_correction": garmin_personal_correction,
+    "garmin_personal_fit_original": garmin_personal_fit_original,
 }
 
 

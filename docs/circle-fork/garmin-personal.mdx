@@ -110,7 +110,8 @@ in the private archive only.
   date. The date is `calendarDate` for daily items, the UTC date of `lastUpdated` for fitness age and the
   UTC date of the activity's start for its VO2 max (the day upstream's Garmin history rule gives older rows).
 - **Readings stay samples**: per-reading HRV, heart rate, Body Battery, SpO2 readings, weight and body
-  composition, and FIT streams.
+  composition, and FIT streams. A FIT record's cumulative distance is `distance_cumulative` (9002), never
+  upstream's whole-workout `distance` (185); see [FIT recorder](garmin-fit-recorder.mdx).
 - **Rows written before 0.11** (summary samples at noon UTC, fitness age at 00:00 UTC) are moved by the
   aggregate backfill: upstream's Garmin rules move the dailies, resting heart rate and fitness age; the
   fork rule in `constants/series_types/history_rules_fork.py` moves nightly HRV, hydration, respiratory
@@ -131,24 +132,13 @@ publish nothing to subscribers.
 
 For `activity_files`, record reads also expose `source_revision` (`garmin-personal:3:<raw-sha256>`),
 `source_revision_at` and `source_activity_ids`: only the direct activity or the child legs actually
-projected, so an ambiguous multisport match cannot claim fresh child detail.
+projected, so an ambiguous multisport match cannot claim fresh child detail. A receipt without target ids,
+or from another normalizer version, is not served.
 
-Operators can reprocess stored originals after a parser change without downloading from Garmin again:
-
-```python
-from uuid import UUID
-from app.database import SessionLocal
-from app.services.providers.garmin.personal_service import personal_service
-
-owner_id = UUID("00000000-0000-0000-0000-000000000001")
-with SessionLocal() as db:
-    result = personal_service.replay_saved_files(db, owner_id, limit=100, after_id=None)
-    print(result.model_dump_json())  # Counts, safe failure codes and the next cursor only.
-```
-
-Replay holds the owner mutex ingestion and connection changes use. Continue with
-`after_id=result.next_cursor` while `has_more` is true; a call handles at most 100 files and yields after a
-bounded time budget. No Garmin token or download request is made. A busy worker returns 409.
+Each activity original is published as an immutable recorder generation; reprocessing stored originals
+after a parser change (the all-history replay command and `replay_saved_files`) is described in
+[FIT recorder and history replay](garmin-fit-recorder.mdx). A changed `activity` or `activity_workouts`
+record republishes the saved originals it contributes to, without downloading from Garmin.
 
 ## Sync, status and failures
 
@@ -180,8 +170,9 @@ the earlier failed attempts stay in the audit as `superseded`. Scheduled syncs d
 forever.
 
 `/coverage` reports checkpoint statuses `pending`, `running`, `complete`, `unavailable` and `failed`, and
-window counts (`successful_windows`, `empty_windows`, `unavailable_windows`, `failed_windows`) that keep gaps
-visible after the scan moves on. `complete` means the scan finished; read the counts for availability.
+window counts (`successful_windows`, `empty_windows`, `unavailable_windows`, `failed_windows`,
+`unsupported_windows`) that keep gaps visible after the scan moves on. An unsupported original advances the
+activity scan without counting a successful window. `complete` means the scan finished; read the counts for availability.
 `active` means pending or running checkpoints remain. Missing credentials or owner binding return 404, a
 sync on a disconnected owner 409, invalid connect credentials 400.
 
@@ -207,6 +198,7 @@ activity, is dropped. `FitParseResult.sessions` always lists the sessions. This 
 | `services/user_connection_service.py` | `disconnect` runs under the Personal locks; `after_disconnect`, Garmin `purge`, no deregistration for Personal |
 | `integrations/celery/tasks/sync_vendor_data_task.py` | Personal connections filtered out |
 | `services/fit_parser.py` | Strength sets, multisport sessions and pool lengths via `fit_parser_fork.py` |
+| `schemas/responses/activity/events.py`, `services/event_record_service.py` | `Workout.external_id`, the native workout id (masked for legacy Strava) |
 | `services/providers/garmin/handlers/lifecycle.py` | Deregistration and permission pings skip Personal connections |
 | `models/user_connection.py`, schema, repository | `auth_mode` column (`oauth` default; an OAuth reconnect resets it) |
 | `config.py`, `.env.example`, Celery task names, beat, routes, model registry | Registration lines |

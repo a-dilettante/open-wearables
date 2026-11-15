@@ -4,7 +4,9 @@ Unmapped provider fields stay in the owner-scoped archive. They must not be
 interpreted as generic measurements or silently become coaching preferences.
 """
 
+import hashlib
 import io
+from bisect import bisect_right
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal, InvalidOperation
@@ -13,10 +15,20 @@ from uuid import UUID, uuid4
 from zipfile import ZipFile, is_zipfile
 
 from pydantic import JsonValue
+from sqlalchemy import select
+from sqlalchemy.orm import defer
 
 from app.constants.workout_types.garmin import get_unified_workout_type
 from app.database import DbSession
-from app.models import EventRecord, EventRecordDetail, SeriesSample
+from app.models import (
+    DataSource,
+    EventRecord,
+    EventRecordDetail,
+    GarminPersonalRecord,
+    SeriesSample,
+    WorkoutDetailGeneration,
+    WorkoutRecorderSnapshot,
+)
 from app.repositories.data_point_series_repository import DataPointSeriesRepository, WriteCounts
 from app.repositories.event_record_detail_repository import EventRecordDetailRepository
 from app.repositories.event_record_repository import EventRecordRepository
@@ -32,17 +44,26 @@ from app.schemas.model_crud.activities import (
     TimeSeriesSampleCreate,
 )
 from app.schemas.model_crud.activities.zones import HRZone, HRZones, PowerZone, PowerZones
+from app.schemas.workout_owned_detail.recorder import RecorderEntry
 from app.services.event_record_service import event_record_service
-from app.services.fit_parser import FitParseResult, parse_fit_file
+from app.services.fit_recording import FitRecording, FitSegment, UnsupportedFitStructureError, parse_fit_recording
 from app.services.health_score_service import health_score_service
 from app.services.providers.garmin.coverage import WORKOUT_ENERGY_SERIES
+from app.services.providers.garmin.personal_errors import UnsupportedPersonalOriginalError
 from app.services.workout_lifecycle import announce_after_commit, collect_announcements
+from app.services.workout_owned_detail.garmin_publication import (
+    PUBLISHER_VERSION,
+    GarminFitSpool,
+    digest,
+    input_content_hash,
+    publish_garmin_generation,
+    recorder_entries,
+    validate_numeric_recorder_repair,
+)
 from app.utils.dates import offset_to_iso
+from app.utils.garmin_original import MAX_ARCHIVE_MEMBERS, MAX_EXTRACTED_BYTES, iter_personal_fit_files
 
-NORMALIZER_VERSION = "3"
-
-MAX_EXTRACTED_BYTES = 128 * 1024 * 1024
-MAX_ARCHIVE_MEMBERS = 64
+NORMALIZER_VERSION = "4"
 
 
 @dataclass
@@ -635,6 +656,8 @@ def normalize_personal_page(db: DbSession, user_id: UUID, endpoint_key: str, rec
                 continue
             record.data_source_id = previous.data_source_id
             record.source_name = previous.source_name
+            if endpoint_key in {"activity", "activities"} and record.start_datetime == previous.start_datetime:
+                record.end_datetime = previous.end_datetime
             if record.id in details_by_id:
                 detail = details_by_id[record.id]
                 old_detail = detail_repo.get_by_record_id(db, previous.id, EventCategory.WORKOUT)
@@ -703,16 +726,112 @@ class PersonalFitLeg:
 
 def _sport_family(value: JsonValue) -> str:
     sport = str(value or "").lower()
+    if "transition" in sport:
+        return "transition"
     if "swim" in sport:
         return "swimming"
-    if "cycl" in sport or "bik" in sport or sport == "virtual_ride":
+    if "cycl" in sport or "bik" in sport or sport in {"virtual_ride", "cyclocross"}:
         return "cycling"
-    if "run" in sport:
+    if "run" in sport or sport == "treadmill":
         return "running"
     return sport
 
 
-def personal_fit_legs(parsed: FitParseResult, parent_id: str, children: list[JsonValue]) -> list[PersonalFitLeg]:
+def _fit_session_segments(parsed: FitRecording, session: FitSegment) -> list[FitSegment]:
+    """Keep only complete segments owned by the exact native session."""
+    start = _timestamp(session.get("start_time"))
+    elapsed = _number(session.get("elapsed_seconds"))
+    if start is None or elapsed is None or elapsed < 0:
+        raise UnsupportedPersonalOriginalError("Garmin native session has no valid clock")
+    end = start + timedelta(seconds=float(elapsed))
+    native_index = session.get("message_index", session.get("index"))
+    # Prepare once, rather than reparsing every session clock for every segment.
+    # Sorted starts and prefix maximum ends prune earlier disjoint intervals.
+    intervals = sorted(
+        (candidate_start, candidate_start + timedelta(seconds=float(candidate_elapsed)))
+        for candidate in parsed.sessions
+        if (candidate_start := _timestamp(candidate.get("start_time"))) is not None
+        and (candidate_elapsed := _number(candidate.get("elapsed_seconds"))) is not None
+        and candidate_elapsed >= 0
+    )
+    interval_starts = [left for left, _ in intervals]
+    max_ends: list[datetime] = []
+    for _, right in intervals:
+        max_ends.append(max(right, max_ends[-1]) if max_ends else right)
+    segments = [session.copy()]
+    for segment in parsed.segments:
+        if segment.get("kind") == "session":
+            continue
+        # Parser-resolved native session/lap ownership outranks overlapping
+        # timestamps. Older files without references still need full containment.
+        if "session_index" in segment and segment["session_index"] != native_index:
+            continue
+        segment_start = _timestamp(segment.get("start_time"))
+        segment_duration = _number(segment.get("elapsed_seconds"))
+        if (
+            segment_start is not None
+            and segment_duration is not None
+            and segment_duration >= 0
+            and start <= segment_start < end
+            and segment_start + timedelta(seconds=float(segment_duration)) <= end
+        ):
+            if "session_index" not in segment:
+                owner_count = 0
+                segment_end = segment_start + timedelta(seconds=float(segment_duration))
+                cursor = bisect_right(interval_starts, segment_start) - 1
+                while cursor >= 0:
+                    if max_ends[cursor] < segment_end or max_ends[cursor] <= segment_start:
+                        break
+                    _, candidate_end = intervals[cursor]
+                    if candidate_end > segment_start and candidate_end >= segment_end:
+                        owner_count += 1
+                        if owner_count == 2:
+                            break
+                    cursor -= 1
+                if parsed.sessions and owner_count != 1:
+                    continue
+            segments.append(segment.copy())
+    return segments
+
+
+def _session_timer_event(entry: RecorderEntry, session: FitSegment | None, start: datetime, end: datetime) -> bool:
+    """Keep native boundary stops without importing the next leg's start."""
+    if not entry.data.get("timestamp"):
+        return False
+    at = datetime.fromisoformat(str(entry.data["timestamp"]))
+    event_type = str(entry.data.get("event_type", ""))
+    if not (
+        start < at < end or (at == start and event_type == "start") or (at == end and event_type.startswith("stop"))
+    ):
+        return False
+    group = next(
+        (field["value"] for field in (session or {}).get("fields", []) if field["name"] == "event_group"), None
+    )
+    # Matching groups alone do not establish ownership: many files use group 0
+    # throughout. A declared conflicting group can still exclude an event.
+    return group is None or entry.data.get("event_group") in (None, group)
+
+
+def _direct_multisport_session(parsed: FitRecording, record: EventRecord) -> FitSegment:
+    """A child activity download can contain the entire parent multisport FIT.
+
+    The archived activity ID already identifies an owned workout. Resolve its
+    session using both native clock and sport; never choose the first session or
+    accept an ambiguous time-only match.
+    """
+    matches = [
+        session
+        for session in parsed.sessions
+        if (start := _timestamp(session.get("start_time"))) is not None
+        and abs((start - record.start_datetime).total_seconds()) <= 1
+        and _sport_family(session.get("sport")) == _sport_family(record.type)
+    ]
+    if len(matches) != 1:
+        raise UnsupportedPersonalOriginalError("Garmin original has no unique native session for its owned workout")
+    return matches[0]
+
+
+def personal_fit_legs(parsed: FitRecording, parent_id: str, children: list[JsonValue]) -> list[PersonalFitLeg]:
     """Attach exact recorded sport sessions to explicitly linked child activities.
 
     A time-only match is insufficient: enforce parent identity and sport, and
@@ -745,19 +864,8 @@ def personal_fit_legs(parsed: FitParseResult, parent_id: str, children: list[Jso
         if child_id in claimed:
             continue
         claimed.add(child_id)
-        segments = [{**session, "parent_activity_id": parent_id, "child_activity_id": child_id}]
-        for segment in parsed.segments:
-            if segment.get("kind") == "session":
-                continue
-            segment_start = _timestamp(segment.get("start_time"))
-            segment_duration = _number(segment.get("elapsed_seconds"))
-            if (
-                segment_start is not None
-                and segment_duration is not None
-                and start <= segment_start < end
-                and segment_start + timedelta(seconds=float(segment_duration)) <= end
-            ):
-                segments.append(segment.copy())
+        segments = _fit_session_segments(parsed, session)
+        segments[0] = {**segments[0], "parent_activity_id": parent_id, "child_activity_id": child_id}
         samples = [
             sample.model_copy(update={"parent_external_id": child_id})
             for sample in parsed.samples
@@ -773,7 +881,7 @@ def _save_personal_fit_leg(
     activity_id: str,
     samples: list[TimeSeriesSampleCreate],
     segments: list[dict[str, JsonValue]],
-    parsed: FitParseResult | None = None,
+    parsed: FitRecording | None = None,
 ) -> WriteCounts:
     counts = WriteCounts(0, 0)
     for sample in samples:
@@ -783,10 +891,17 @@ def _save_personal_fit_leg(
     if samples:
         counts += DataPointSeriesRepository(SeriesSample).bulk_create(db, samples)
     fields: dict[str, JsonValue] = {"segments": segments}
+    selected_session = next((segment for segment in segments if segment.get("kind") == "session"), None)
+    if selected_session is not None:
+        # Session zones must not inherit an earlier whole-file projection.
+        fields["hr_zones"] = selected_session.get("hr_zones")
+        fields["power_zones"] = selected_session.get("power_zones")
     if parsed and parsed.hr_zones:
         fields["hr_zones"] = parsed.hr_zones.model_dump(mode="json")
     if parsed and parsed.power_zones:
         fields["power_zones"] = parsed.power_zones.model_dump(mode="json")
+    # JSONB columns only: none is a workout statistic, so event_record_aggregate has nothing to mirror. The
+    # statistics come from the activity summary, written through EventRecordDetailRepository.bulk_create.
     EventRecordDetailRepository(EventRecordDetail).update_workout_fields(db, record.id, fields)
     return counts
 
@@ -798,24 +913,170 @@ def normalize_personal_fit(
     content: bytes,
     *,
     projected_activity_ids: list[str] | None = None,
+    parse_timeout_seconds: float = 30,
+    recorder_hash_repair_generation: UUID | None = None,
 ) -> WriteCounts:
+    """Publish complete exact-workout generations from private original bytes.
+
+    The archive is already durable. Every generation and its revision outbox are
+    committed with the caller's successful archive receipt; a parser failure
+    leaves the previous published generation intact.
+    """
     counts = WriteCounts(0, 0)
     repository = EventRecordRepository(EventRecord)
     record = repository.get_by_external_id(db, user_id, activity_id, provider="garmin")
     children = personal_repository.activity_children(db, user_id, activity_id) if record is None else []
-    for fit in extract_personal_fit_files(content):
-        parsed = parse_fit_file(fit, user_id, source="garmin")
-        if record is not None:
-            counts += _save_personal_fit_leg(db, record, activity_id, parsed.samples, parsed.segments, parsed)
-            if projected_activity_ids is not None and activity_id not in projected_activity_ids:
-                projected_activity_ids.append(activity_id)
-            continue
-        # Parent totals remain archival-only. Publish bounded evidence solely
-        # onto existing explicitly linked child records, avoiding double load.
-        for leg in personal_fit_legs(parsed, activity_id, children):
-            child = repository.get_by_external_id(db, user_id, leg.activity_id, provider="garmin")
-            if child is not None:
-                counts += _save_personal_fit_leg(db, child, leg.activity_id, leg.samples, leg.segments)
-                if projected_activity_ids is not None and leg.activity_id not in projected_activity_ids:
-                    projected_activity_ids.append(leg.activity_id)
+    fit_hash = hashlib.sha256(content).hexdigest()
+    for fit in iter_personal_fit_files(content):
+        with GarminFitSpool(parse_timeout_seconds) as spool:
+            try:
+                parsed = parse_fit_recording(
+                    fit, user_id, source="garmin", sample_sink=spool.ingest, deadline_monotonic=spool.deadline
+                )
+            except UnsupportedFitStructureError as error:
+                raise UnsupportedPersonalOriginalError("Garmin original recorder structure is unsupported") from error
+            spool.finish()
+            if not parsed.sessions and not parsed.segments and spool.sample_count == 0:
+                raise ValueError("Garmin original contains no recorded activity evidence")
+            targets: list[tuple[EventRecord, list[FitSegment], FitSegment | None, bool]] = []
+            if record is not None:
+                if len(parsed.sessions) > 1:
+                    selected = _direct_multisport_session(parsed, record)
+                    targets.append((record, _fit_session_segments(parsed, selected), selected, False))
+                else:
+                    targets.append((record, parsed.segments, None, True))
+            else:
+                for leg in personal_fit_legs(parsed, activity_id, children):
+                    child = repository.get_by_external_id(db, user_id, leg.activity_id, provider="garmin")
+                    if child is not None:
+                        session = next((row for row in leg.segments if row.get("kind") == "session"), None)
+                        targets.append((child, leg.segments, session, False))
+            if not targets:
+                raise UnsupportedPersonalOriginalError("Garmin original has no exact owned workout target")
+            for target, segments, session, include_end in targets:
+                entries = recorder_entries(parsed, segments, session=session)
+                # A parent original's timer events are clipped to the proven
+                # child session. Definitions and device inventory describe the
+                # file, without asserting per-sensor sample attribution.
+                if not include_end:
+                    child_start, child_end = target.start_datetime, target.end_datetime
+                    if session and session.get("start_time") and session.get("elapsed_seconds") is not None:
+                        child_start = datetime.fromisoformat(session["start_time"])
+                        child_end = child_start + timedelta(seconds=float(session["elapsed_seconds"]))
+                    entries = [
+                        entry
+                        for entry in entries
+                        if entry.section != "timer_event"
+                        or _session_timer_event(entry, session, child_start, child_end)
+                    ]
+                if recorder_hash_repair_generation is not None:
+                    validate_numeric_recorder_repair(db, recorder_hash_repair_generation, target, entries)
+                publish_garmin_generation(
+                    db,
+                    target,
+                    spool,
+                    entries,
+                    user_id=user_id,
+                    source_activity_id=activity_id,
+                    fit_hash=fit_hash,
+                    normalizer_version=NORMALIZER_VERSION,
+                    include_end=include_end,
+                )
+                # Maintain the existing summary/biometric API as a secondary
+                # projection; exact readers use generation chunks exclusively.
+                counts += _save_personal_fit_leg(
+                    db, target, str(target.external_id), [], segments, parsed if include_end else None
+                )
+                source = db.get(DataSource, target.data_source_id)
+                if source is None:
+                    raise ValueError("Garmin source disappeared during publication")
+                for batch in spool.sample_batches(target, user_id, source=source, include_end=include_end):
+                    counts += DataPointSeriesRepository(SeriesSample).bulk_create(db, batch)
+                if projected_activity_ids is not None and str(target.external_id) not in projected_activity_ids:
+                    projected_activity_ids.append(str(target.external_id))
     return counts
+
+
+def refresh_personal_activity_generations(db: DbSession, user_id: UUID, activity_ids: list[str]) -> int:
+    """Rebuild saved originals whose contributing detail changed, without Garmin I/O."""
+    ids = {int(value) for value in activity_ids if value.isascii() and value.isdecimal()}
+    if not ids:
+        return 0
+    # A child detail can change while its source FIT belongs to the multisport
+    # parent. Resolve only explicit provider linkage from archived activity DTOs.
+    for payload in db.scalars(
+        select(GarminPersonalRecord.payload).where(
+            GarminPersonalRecord.user_id == user_id,
+            GarminPersonalRecord.activity_id.in_(ids),
+            GarminPersonalRecord.endpoint.in_(("activities", "activity")),
+        )
+    ):
+        parent = _object(payload.get("data")).get("parentId")
+        if isinstance(parent, (int, str)) and str(parent).isascii() and str(parent).isdecimal():
+            ids.add(int(parent))
+    query = (
+        select(GarminPersonalRecord)
+        .where(
+            GarminPersonalRecord.user_id == user_id,
+            GarminPersonalRecord.endpoint == "activity_files",
+            GarminPersonalRecord.activity_id.in_(ids),
+            GarminPersonalRecord.binary_payload.is_not(None),
+        )
+        .options(defer(GarminPersonalRecord.binary_payload))
+    )
+    processed = 0
+    for original in db.scalars(query).yield_per(1):
+        snapshots = list(
+            db.scalars(
+                select(WorkoutRecorderSnapshot)
+                .join(WorkoutDetailGeneration, WorkoutRecorderSnapshot.generation_id == WorkoutDetailGeneration.id)
+                .join(EventRecord, WorkoutDetailGeneration.event_record_id == EventRecord.id)
+                .join(DataSource, EventRecord.data_source_id == DataSource.id)
+                .where(
+                    WorkoutRecorderSnapshot.provider == "garmin",
+                    WorkoutRecorderSnapshot.source_activity_id == str(original.activity_id),
+                    WorkoutDetailGeneration.is_published.is_(True),
+                    DataSource.user_id == user_id,
+                )
+            )
+        )
+        if snapshots and all(
+            snapshot.source_content_hash
+            == input_content_hash(
+                db, user_id, str(original.activity_id), snapshot.provider_resource_id, original.content_hash
+            )
+            for snapshot in snapshots
+        ):
+            continue
+        normalize_personal_fit(db, user_id, str(original.activity_id), original.binary_payload)
+        processed += 1
+    return processed
+
+
+def personal_original_input_fingerprint(db: DbSession, user_id: UUID, row: GarminPersonalRecord) -> str:
+    """Small archive-only replay identity; never loads original binary bytes."""
+    if row.user_id != user_id or row.endpoint != "activity_files" or row.activity_id is None:
+        raise ValueError("Garmin original fingerprint identity is invalid")
+    native_ids = {row.activity_id}
+    for child in personal_repository.activity_children(db, user_id, str(row.activity_id)):
+        child_id = _object(child).get("activityId")
+        if isinstance(child_id, (int, str)) and str(child_id).isascii() and str(child_id).isdecimal():
+            native_ids.add(int(child_id))
+    components = db.execute(
+        select(GarminPersonalRecord.endpoint, GarminPersonalRecord.resource_key, GarminPersonalRecord.content_hash)
+        .where(
+            GarminPersonalRecord.user_id == user_id,
+            GarminPersonalRecord.activity_id.in_(native_ids),
+            GarminPersonalRecord.endpoint.in_(("activities", "activity", "activity_workouts")),
+        )
+        .order_by(GarminPersonalRecord.endpoint, GarminPersonalRecord.resource_key)
+    ).all()
+    return digest(
+        {
+            "original_id": str(row.id),
+            "fit": row.content_hash,
+            "components": [list(item) for item in components],
+            "normalizer": NORMALIZER_VERSION,
+            "publisher": PUBLISHER_VERSION,
+        }
+    )

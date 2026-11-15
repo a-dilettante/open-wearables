@@ -14,7 +14,7 @@ import pytest
 from app.repositories.data_point_series_repository import WriteCounts
 from app.schemas.enums import SeriesType
 from app.schemas.model_crud.activities import TimeSeriesSampleCreate
-from app.services.fit_parser import FitParseResult
+from app.services.fit_recording import FitRecording
 from app.services.providers.garmin import personal_normalizer
 from app.services.providers.garmin.personal_client import (
     PAGE_SIZE,
@@ -330,7 +330,7 @@ def test_parent_fit_associates_explicit_child_sport_and_time_without_sample_dupl
     owner = uuid4()
     start = datetime(2025, 1, 2, 8, tzinfo=timezone.utc)
     boundary = start + timedelta(minutes=10)
-    parsed = FitParseResult(
+    parsed = FitRecording(
         samples=[
             TimeSeriesSampleCreate(
                 id=uuid4(), user_id=owner, source="garmin", recorded_at=at, series_type=SeriesType.heart_rate, value=120
@@ -407,16 +407,22 @@ def test_fit_receipt_collects_successful_writes_and_excludes_failure_or_missing_
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     repository = MagicMock()
-    record = MagicMock()
+    record = MagicMock(external_id="10")
     repository.get_by_external_id.return_value = record
     monkeypatch.setattr(personal_normalizer, "EventRecordRepository", MagicMock(return_value=repository))
-    monkeypatch.setattr(personal_normalizer, "extract_personal_fit_files", MagicMock(return_value=[b"fit", b"fit"]))
-    monkeypatch.setattr(personal_normalizer, "parse_fit_file", MagicMock(return_value=FitParseResult()))
+    monkeypatch.setattr(personal_normalizer, "iter_personal_fit_files", MagicMock(return_value=[b"fit", b"fit"]))
+    session = {"kind": "session", "index": 0, "elapsed_seconds": 30}
+    monkeypatch.setattr(
+        personal_normalizer, "parse_fit_recording", MagicMock(return_value=FitRecording(sessions=[session]))
+    )
+    publish = MagicMock()
+    monkeypatch.setattr(personal_normalizer, "publish_garmin_generation", publish)
     save = MagicMock(return_value=WriteCounts(0, 0))
     monkeypatch.setattr(personal_normalizer, "_save_personal_fit_leg", save)
     collector = []
     personal_normalizer.normalize_personal_fit(MagicMock(), uuid4(), "10", b"archive", projected_activity_ids=collector)
     assert collector == ["10"]
+    assert publish.call_count == 2
     save.side_effect = ValueError("projection failed")
     collector.clear()
     with pytest.raises(ValueError, match="projection failed"):
@@ -425,8 +431,9 @@ def test_fit_receipt_collects_successful_writes_and_excludes_failure_or_missing_
         )
     assert collector == []
     save.side_effect = None
+    record.external_id = "11"
     repository.get_by_external_id.side_effect = [None, record, None]
-    monkeypatch.setattr(personal_normalizer, "extract_personal_fit_files", MagicMock(return_value=[b"fit"]))
+    monkeypatch.setattr(personal_normalizer, "iter_personal_fit_files", MagicMock(return_value=[b"fit"]))
     monkeypatch.setattr(personal_normalizer.personal_repository, "activity_children", MagicMock(return_value=[]))
     monkeypatch.setattr(
         personal_normalizer,
@@ -440,3 +447,25 @@ def test_fit_receipt_collects_successful_writes_and_excludes_failure_or_missing_
     )
     personal_normalizer.normalize_personal_fit(MagicMock(), uuid4(), "10", b"archive", projected_activity_ids=collector)
     assert collector == ["11"]
+
+
+def test_fit_without_exact_targets_is_unsupported_and_never_published(monkeypatch: pytest.MonkeyPatch) -> None:
+    repository = MagicMock()
+    repository.get_by_external_id.return_value = None
+    monkeypatch.setattr(personal_normalizer, "EventRecordRepository", MagicMock(return_value=repository))
+    monkeypatch.setattr(personal_normalizer, "iter_personal_fit_files", MagicMock(return_value=[b"fit"]))
+    monkeypatch.setattr(
+        personal_normalizer,
+        "parse_fit_recording",
+        MagicMock(return_value=FitRecording(sessions=[{"kind": "session", "index": 0, "elapsed_seconds": 30}])),
+    )
+    monkeypatch.setattr(personal_normalizer.personal_repository, "activity_children", MagicMock(return_value=[]))
+    publish = MagicMock()
+    monkeypatch.setattr(personal_normalizer, "publish_garmin_generation", publish)
+    collector = []
+    with pytest.raises(personal_normalizer.UnsupportedPersonalOriginalError):
+        personal_normalizer.normalize_personal_fit(
+            MagicMock(), uuid4(), "10", b"archive", projected_activity_ids=collector
+        )
+    assert collector == []
+    publish.assert_not_called()

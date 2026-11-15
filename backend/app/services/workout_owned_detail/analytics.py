@@ -34,6 +34,7 @@ from app.schemas.workout_owned_detail.analytics_responses import (
 )
 from app.schemas.workout_owned_detail.constants import MAX_CHUNKS_PER_FAMILY, MAX_COMPRESSED_CHUNK_BYTES
 from app.schemas.workout_owned_detail.manifest import StreamProvenance
+from app.schemas.workout_owned_detail.recorder import GarminStreamProvenance
 from app.services.workout_owned_detail.hashing import stream_family_hash
 from app.services.workout_owned_detail.reads import (
     NativeStreamResolutionLimitError,
@@ -93,6 +94,12 @@ def recognized_provenance(manifest: WorkoutStreamManifest, provider: str) -> dic
             "source_name": "Strava",
         }
         return expected if manifest.provenance == expected else None
+    if provider == "garmin" and manifest.source_provider == "garmin":
+        try:
+            provenance = GarminStreamProvenance.model_validate(manifest.provenance, strict=True).model_dump()
+        except ValidationError:
+            return None
+        return provenance if provenance == manifest.provenance else None
     if provider == "apple" and manifest.source_provider is None:
         try:
             provenance = StreamProvenance.model_validate(manifest.provenance, strict=True).model_dump()
@@ -148,7 +155,9 @@ def build_entry(
         source_type_identifier=manifest.source_type_identifier,
         axis=manifest.axis,  # ty:ignore[invalid-argument-type]  # validated by the response model
         value_semantics="point_observation" if manifest.axis == "point" else "unknown",
-        cadence_convention="unknown",
+        cadence_convention="cycles_per_minute"
+        if manifest.source_provider == "garmin" and manifest.metric == "cadence"
+        else "unknown",
         availability=manifest.availability,  # ty:ignore[invalid-argument-type]
         schema_version=manifest.schema_version,  # ty:ignore[invalid-argument-type]
         content_hash=manifest.content_hash,

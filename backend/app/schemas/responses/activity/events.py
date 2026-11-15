@@ -27,6 +27,9 @@ class WorkoutTotals(BaseModel):
 
 class Workout(BaseModel):
     id: UUID
+    external_id: str | None = Field(
+        None, description="Provider-native workout identity; masked for legacy Strava rows."
+    )
     type: str  # Should be WorkoutType enum ideally
     name: str | None = Field(None, example="Morning Run")
     start_time: datetime

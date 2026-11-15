@@ -272,3 +272,64 @@ cd backend
 python scripts/export_workout_owned_detail_contract.py           # regenerate
 python scripts/export_workout_owned_detail_contract.py --check   # verify no drift
 ```
+
+
+## Garmin Personal recorder generations
+
+Garmin Personal originals publish through these same stored-read endpoints. They
+are parsed inside OW, once per changed input fingerprint; a read never contacts
+Garmin. Original bytes, contributing activity/workout metadata, parser mapping
+version, native activity identity and authorization revision are sealed into an
+immutable generation. A corrected original replaces its complete stream set,
+including removed observations. Generic `/timeseries` rows are a secondary
+projection and do not establish exact-workout authority.
+
+For a Garmin generation, `/detail` also returns a `recorder` manifest:
+
+```json
+{
+  "provider": "garmin",
+  "schema_version": 1,
+  "generation_id": "00000000-0000-4000-8000-000000000001",
+  "source_revision": "garmin-personal:4:<sha256>",
+  "source_connection_revision": "<connection-id>:<authorization-version>",
+  "capabilities": {
+    "heart_rate": { "status": "available", "entry_count": 3600 },
+    "power": { "status": "absent", "entry_count": 0 }
+  },
+  "sections": {
+    "lap": { "entry_count": 6, "content_hash": "<sha256>" }
+  }
+}
+```
+
+`available` and `absent` are published only after successful parsing. A missing
+manifest, parser failure, or unprojected input is not proof that a metric is
+absent. Clients waiting for Garmin should retain their summary and pending detail
+state until a complete generation or a separately confirmed unavailable outcome
+arrives. Changed archived inputs and revoked authorization make the old snapshot
+unreadable; the response remains the same owner-safe `404 no_owned_detail`.
+
+Pass `generation_id` from the manifest to `/streams`, `/route` and `/structure`.
+A different currently published generation returns `409 evidence_generation_changed`;
+discard the incomplete result and restart from `/detail`. Responses are private
+and support conditional ETags.
+
+Garmin `/structure` includes `recorder.entries`, bounded to 500 rows per page.
+Each entry contains `section`, section-local `index`, and decoded `data`. Use
+`section=session|lap|length|split|set|timer_event|workout|workout_step|device` to
+select one section, `limit=1..500` to set the page size, and the returned
+`recorder.next_cursor` as the next request's `cursor`. A nonzero cursor requires
+`generation_id`; its absence returns `422 recorder_generation_required`. Unknown
+sections or invalid page bounds return `422`. Pages preserve stored order and
+carry `generation_id`, `source_revision` and `total_entries`. Verify the final
+section counts and hashes against the manifest before accepting a complete read.
+Apple's existing inline events/activities and SDK upload wire remain unchanged.
+
+FIT timer and elapsed durations remain distinct. Recorder pauses come from timer
+stop/start events; irregular smart-recording intervals do not invent pauses.
+Native cadence remains cycles per minute, with fractional cadence preserved.
+Running step length retains the existing metric key `running_stride_length` and
+an explicit `FIT:record:step_length` source identifier; it is never doubled.
+Device rows describe the inventory recorded in the file and do not establish
+which individual sensor produced each observation.

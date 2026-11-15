@@ -40,9 +40,12 @@ from app.database import DbSession
 from app.models import (
     DataSource,
     EventRecord,
+    GarminPersonalRecord,
     StravaActivityRefresh,
     UserConnection,
     WorkoutDetailGeneration,
+    WorkoutRecorderEntry,
+    WorkoutRecorderSnapshot,
     WorkoutRouteManifest,
     WorkoutSourceIdentity,
     WorkoutStreamManifest,
@@ -84,8 +87,16 @@ from app.schemas.workout_owned_detail import (
     derive_indoor,
 )
 from app.schemas.workout_owned_detail.read_responses import RouteReliefPoint
+from app.schemas.workout_owned_detail.recorder import RecorderEntry, RecorderManifest, RecorderPage
 from app.services.event_record_service import event_record_service
 from app.services.workout_owned_detail.downsampling import Gap, StreamSample, downsample
+from app.services.workout_owned_detail.garmin_publication import (
+    connection_revision as garmin_connection_revision,
+)
+from app.services.workout_owned_detail.garmin_publication import (
+    garmin_connection,
+    input_content_hash,
+)
 from app.services.workout_owned_detail.hashing import activities_family_hash, events_family_hash
 from app.services.workout_owned_detail.polyline import RoutePoint, encode_polyline, simplify_parts
 from app.services.workout_owned_detail.strava_publication import (
@@ -161,6 +172,7 @@ class ResolvedOwnedDetail:
     strava_detail_receipt: StravaActivityRefresh | None
     strava_detail_clocks: dict[str, AcceptedActivityClock | None]
     strava_clock_changed_at: datetime | None
+    garmin_snapshot: WorkoutRecorderSnapshot | None = None
 
     @property
     def event_record_id(self) -> str:
@@ -231,6 +243,13 @@ def _manifest_is_eligible(
         now,
     ):
         return False
+    if manifest.source_provider == "garmin":
+        snapshot = resolved.garmin_snapshot
+        return bool(
+            snapshot is not None
+            and manifest.source_connection_revision == snapshot.source_connection_revision
+            and manifest.source_refresh_id == snapshot.source_revision
+        )
     if manifest.source_provider != ProviderName.STRAVA.value:
         return True
     if manifest.source_connection_revision != resolved.strava_connection_revision:
@@ -482,6 +501,41 @@ class OwnedDetailReadService:
         if generation is None:
             return None
 
+        garmin_snapshot = None
+        if _provider_value(data_source.provider) == "garmin":
+            garmin_snapshot = db_session.scalar(
+                select(WorkoutRecorderSnapshot).where(WorkoutRecorderSnapshot.generation_id == generation.id)
+            )
+            connection = garmin_connection(db_session, user_id)
+            if (
+                garmin_snapshot is None
+                or connection is None
+                or garmin_snapshot.source_connection_revision != garmin_connection_revision(connection)
+                or garmin_snapshot.provider_resource_id != event_record.external_id
+            ):
+                return None
+            original_hash = db_session.scalar(
+                select(GarminPersonalRecord.content_hash).where(
+                    GarminPersonalRecord.user_id == user_id,
+                    GarminPersonalRecord.endpoint == "activity_files",
+                    GarminPersonalRecord.activity_id == int(garmin_snapshot.source_activity_id),
+                )
+            )
+            if (
+                original_hash is None
+                or input_content_hash(
+                    db_session,
+                    user_id,
+                    garmin_snapshot.source_activity_id,
+                    garmin_snapshot.provider_resource_id,
+                    original_hash,
+                )
+                != garmin_snapshot.source_content_hash
+            ):
+                return None
+            summary = Workout.model_validate(garmin_snapshot.aggregates)
+            if summary.start_time != event_record.start_datetime or summary.end_time != event_record.end_datetime:
+                return None
         read_at = datetime.now(timezone.utc)
         if _provider_value(data_source.provider) == ProviderName.STRAVA.value:
             connection = (
@@ -619,6 +673,7 @@ class OwnedDetailReadService:
             strava_detail_receipt=None,
             strava_detail_clocks={},
             strava_clock_changed_at=None,
+            garmin_snapshot=garmin_snapshot,
         )
 
     # --- detail ----------------------------------------------------------
@@ -635,6 +690,7 @@ class OwnedDetailReadService:
 
         return WorkoutOwnedDetailResponse(
             event_record_id=resolved.event_record_id,
+            generation_id=resolved.generation.id,
             generation_number=generation.generation_number,
             root_content_hash=generation.root_content_hash,
             schema_version=generation.schema_version,
@@ -643,6 +699,9 @@ class OwnedDetailReadService:
             aggregates=_workout_summary(db_session, resolved),
             families=self._families(db_session, resolved),
             source_detail=_source_detail(resolved, identity_row),
+            recorder=RecorderManifest.model_validate(resolved.garmin_snapshot.manifest)
+            if resolved.garmin_snapshot
+            else None,
         )
 
     def _families(self, db_session: DbSession, resolved: ResolvedOwnedDetail) -> OwnedDetailFamilies:
@@ -721,6 +780,7 @@ class OwnedDetailReadService:
 
         return WorkoutStreamsResponse(
             event_record_id=resolved.event_record_id,
+            generation_id=resolved.generation.id,
             generation_number=resolved.generation.generation_number,
             root_content_hash=resolved.generation.root_content_hash,
             workout_start_datetime=resolved.event_record.start_datetime,
@@ -808,6 +868,7 @@ class OwnedDetailReadService:
 
         base: dict[str, Any] = {
             "event_record_id": resolved.event_record_id,
+            "generation_id": generation.id,
             "workout_start_datetime": resolved.event_record.start_datetime,
             "generation_number": generation.generation_number,
             "root_content_hash": generation.root_content_hash,
@@ -910,7 +971,15 @@ class OwnedDetailReadService:
 
     # --- structure -------------------------------------------------------
 
-    def structure(self, db_session: DbSession, resolved: ResolvedOwnedDetail) -> WorkoutStructureResponse:
+    def structure(
+        self,
+        db_session: DbSession,
+        resolved: ResolvedOwnedDetail,
+        *,
+        section: str | None = None,
+        cursor: int = 0,
+        limit: int = 500,
+    ) -> WorkoutStructureResponse:
         """Recorder events and activities, whole and in recorder order.
 
         Both families are bounded at ingest (2 000 events, 200 activities), so
@@ -925,8 +994,10 @@ class OwnedDetailReadService:
 
         return WorkoutStructureResponse(
             event_record_id=resolved.event_record_id,
+            generation_id=resolved.generation.id,
             generation_number=resolved.generation.generation_number,
             root_content_hash=resolved.generation.root_content_hash,
+            recorder=self._recorder_page(db_session, resolved, section=section, cursor=cursor, limit=limit),
             events=ServedEvents(
                 availability=_AVAILABLE if events else _ABSENT,
                 entries=[
@@ -956,6 +1027,34 @@ class OwnedDetailReadService:
                     for entry in activities
                 ],
             ),
+        )
+
+    @staticmethod
+    def _recorder_page(
+        db_session: DbSession, resolved: ResolvedOwnedDetail, *, section: str | None, cursor: int, limit: int
+    ) -> RecorderPage | None:
+        snapshot = resolved.garmin_snapshot
+        if snapshot is None:
+            return None
+        statement = select(WorkoutRecorderEntry).where(
+            WorkoutRecorderEntry.generation_id == resolved.generation.id, WorkoutRecorderEntry.position >= cursor
+        )
+        if section is not None:
+            statement = statement.where(WorkoutRecorderEntry.section == section)
+        rows = list(db_session.scalars(statement.order_by(WorkoutRecorderEntry.position).limit(limit + 1)))
+        selected = rows[:limit]
+        manifest = RecorderManifest.model_validate(snapshot.manifest)
+        total = (
+            (manifest.sections[section].entry_count if section in manifest.sections else 0)
+            if section
+            else sum(row.entry_count for row in manifest.sections.values())
+        )
+        return RecorderPage(
+            generation_id=resolved.generation.id,
+            source_revision=snapshot.source_revision,
+            entries=[RecorderEntry(section=row.section, index=row.entry_index, data=row.data) for row in selected],
+            next_cursor=rows[limit].position if len(rows) > limit else None,
+            total_entries=total,
         )
 
 
@@ -1033,6 +1132,13 @@ def _identity(resolved: ResolvedOwnedDetail, row: WorkoutSourceIdentity | None) 
     still comes from the data source it arrived through, so the consumer gets an
     honest partial answer rather than a missing field.
     """
+    if _provider_value(resolved.data_source.provider) == "garmin":
+        return OwnedDetailIdentity(
+            provider="garmin",
+            source_name=resolved.data_source.source,
+            device_model=resolved.data_source.device_model,
+            original_timezone_offset=resolved.event_record.zone_offset,
+        )
     if resolved.is_strava_source:
         return OwnedDetailIdentity(
             provider=ProviderName.STRAVA.value,
@@ -1152,8 +1258,11 @@ def _workout_summary(db_session: DbSession, resolved: ResolvedOwnedDetail) -> Wo
     """Build the shared workout summary without coupling to list pagination.
 
     Summary statistics come from event_record_aggregate, as ``/events/workouts`` reads them on 0.11;
-    the field subset is the one the 0.10 fork served. Strava is served from its receipt only.
+    the field subset is the one the 0.10 fork served. Strava is served from its receipt only, Garmin from the
+    published generation's recorder snapshot.
     """
+    if resolved.garmin_snapshot is not None:
+        return Workout.model_validate(resolved.garmin_snapshot.aggregates)
     if resolved.is_strava_source:
         return _strava_workout_summary(resolved)
     record = resolved.event_record

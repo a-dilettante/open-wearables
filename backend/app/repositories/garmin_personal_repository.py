@@ -7,12 +7,14 @@ from typing import TypedDict
 from uuid import UUID, uuid4
 
 from pydantic import JsonValue, ValidationError
-from sqlalchemy import String, cast, func
-from sqlalchemy.orm import Session
+from sqlalchemy import String, cast, func, select, tuple_
+from sqlalchemy.orm import Session, aliased, load_only
+from sqlalchemy.sql.selectable import Exists
 
 from app.models import GarminPersonalCheckpoint, GarminPersonalOutcome, GarminPersonalRecord, User, UserConnection
 from app.schemas.auth import ConnectionStatus
-from app.schemas.providers.garmin.personal import PersonalProjectionReceipt
+from app.schemas.providers.garmin.personal import PersonalProjectionReceipt, PersonalReplayProgress
+from app.utils.garmin_original import same_personal_fit
 
 
 class OutcomeCounts(TypedDict):
@@ -20,6 +22,7 @@ class OutcomeCounts(TypedDict):
     empty: int
     unavailable: int
     failed: int
+    unsupported: int
 
 
 def _transient_failure(row: GarminPersonalCheckpoint) -> bool:
@@ -184,6 +187,9 @@ class GarminPersonalRepository:
                 .filter_by(user_id=user_id, endpoint=endpoint, resource_key=resource_key)
                 .one_or_none()
             )
+            if row is not None and same_personal_fit(row.binary_payload, binary):
+                # Same recording: keep the bytes its generation and receipt were hashed from.
+                binary, digest = row.binary_payload, row.content_hash
             observed = self.activity_observed_date(db, user_id, activity_id, payload, observed_date)
             if row is None:
                 row = GarminPersonalRecord(
@@ -222,6 +228,8 @@ class GarminPersonalRepository:
             receipt = PersonalProjectionReceipt.model_validate(value)
         except ValidationError:
             return None
+        if row.endpoint == "activity_files" and not receipt.source_activity_ids:
+            return None
         return receipt if receipt.normalized_hash == row.content_hash else None
 
     @classmethod
@@ -235,7 +243,10 @@ class GarminPersonalRepository:
         rows: list[GarminPersonalRecord],
         version: str,
         source_activity_ids: list[str] | None = None,
+        input_fingerprint: str | None = None,
     ) -> None:
+        if any(row.endpoint == "activity_files" for row in rows) and not source_activity_ids:
+            raise ValueError("Garmin original projection requires exact workout targets")
         # Canonical writers may commit internally. Commit any remaining canonical
         # work before attaching a successful private projection receipt.
         db.commit()
@@ -246,22 +257,225 @@ class GarminPersonalRepository:
                 normalizer_version=version,
                 normalized_at=now,
                 source_activity_ids=sorted(set(source_activity_ids or [])),
+                input_fingerprint=input_fingerprint,
             )
             row.payload = {**row.payload, "projection": receipt.model_dump(mode="json")}
             db.add(row)
         db.commit()
 
     def saved_files(
-        self, db: Session, user_id: UUID, limit: int, after_id: UUID | None = None
+        self,
+        db: Session,
+        user_id: UUID,
+        limit: int,
+        after_id: UUID | None = None,
     ) -> list[GarminPersonalRecord]:
+        """Latest-first metadata scan; only the current file loads its private bytes."""
         query = db.query(GarminPersonalRecord).filter(
             GarminPersonalRecord.user_id == user_id,
             GarminPersonalRecord.endpoint == "activity_files",
             GarminPersonalRecord.binary_payload.is_not(None),
         )
         if after_id is not None:
-            query = query.filter(GarminPersonalRecord.id > after_id)
-        return query.order_by(GarminPersonalRecord.id).limit(limit).all()
+            anchor = aliased(GarminPersonalRecord)
+            anchor_date = select(anchor.observed_date).where(anchor.id == after_id, anchor.user_id == user_id)
+            query = query.filter(
+                tuple_(GarminPersonalRecord.observed_date, GarminPersonalRecord.id)
+                < tuple_(anchor_date.scalar_subquery(), after_id)
+            )
+        return (
+            query.options(
+                load_only(
+                    GarminPersonalRecord.id,
+                    GarminPersonalRecord.user_id,
+                    GarminPersonalRecord.endpoint,
+                    GarminPersonalRecord.activity_id,
+                    GarminPersonalRecord.observed_date,
+                    GarminPersonalRecord.content_hash,
+                )
+            )
+            .order_by(GarminPersonalRecord.observed_date.desc(), GarminPersonalRecord.id.desc())
+            .limit(limit)
+            .all()
+        )
+
+    @staticmethod
+    def replay_key(row: GarminPersonalRecord, version: str, input_fingerprint: str) -> str:
+        return f"{row.id}:{row.content_hash}:{input_fingerprint}:{version}"
+
+    @staticmethod
+    def replay_outcome(db: Session, user_id: UUID, key: str) -> GarminPersonalOutcome | None:
+        return db.get(GarminPersonalOutcome, (user_id, "activity_files", "replay", key))
+
+    @staticmethod
+    def _replay_outcome_exists(user_id: UUID, version: str, *, retry_failed: bool = False) -> Exists:
+        # This inventory aggregate reports the last attempted current raw
+        # original/version. Exact freshness is checked per file against its
+        # composite fingerprint, without loading any binary payload.
+        fingerprint_prefix = func.concat(
+            cast(GarminPersonalRecord.id, String), ":", GarminPersonalRecord.content_hash, ":"
+        )
+        query = select(GarminPersonalOutcome.user_id).where(
+            GarminPersonalOutcome.user_id == user_id,
+            GarminPersonalOutcome.endpoint == "activity_files",
+            GarminPersonalOutcome.lane == "replay",
+            GarminPersonalOutcome.request_key.startswith(fingerprint_prefix),
+            GarminPersonalOutcome.request_key.endswith(":" + version),
+        )
+        if retry_failed:
+            query = query.where(GarminPersonalOutcome.status.in_(["processed", "skipped"]))
+        return query.exists()
+
+    def missing_originals(self, db: Session, user_id: UUID, version: str, limit: int) -> list[GarminPersonalRecord]:
+        """All known Personal activities, including dates before the wellness floor."""
+        original = aliased(GarminPersonalRecord)
+        downloaded = (
+            select(original.id)
+            .where(
+                original.user_id == user_id,
+                original.endpoint == "activity_files",
+                original.activity_id == GarminPersonalRecord.activity_id,
+                original.binary_payload.is_not(None),
+            )
+            .exists()
+        )
+        attempted = (
+            select(GarminPersonalOutcome.user_id)
+            .where(
+                GarminPersonalOutcome.user_id == user_id,
+                GarminPersonalOutcome.endpoint == "activity_files",
+                GarminPersonalOutcome.lane == "originals",
+                GarminPersonalOutcome.request_key
+                == func.concat(cast(GarminPersonalRecord.activity_id, String), ":", version),
+            )
+            .exists()
+        )
+        return (
+            db.query(GarminPersonalRecord)
+            .options(
+                load_only(
+                    GarminPersonalRecord.id,
+                    GarminPersonalRecord.activity_id,
+                    GarminPersonalRecord.observed_date,
+                )
+            )
+            .filter(
+                GarminPersonalRecord.user_id == user_id,
+                GarminPersonalRecord.endpoint == "activities",
+                GarminPersonalRecord.activity_id.is_not(None),
+                ~downloaded,
+                ~attempted,
+            )
+            .order_by(GarminPersonalRecord.observed_date.desc(), GarminPersonalRecord.activity_id.desc())
+            .limit(limit)
+            .all()
+        )
+
+    def retry_replay_failures(self, db: Session, user_id: UUID, version: str) -> None:
+        """An explicit operator retry removes only current-version terminal errors."""
+        db.query(GarminPersonalOutcome).filter(
+            GarminPersonalOutcome.user_id == user_id,
+            GarminPersonalOutcome.lane.in_(["replay", "originals"]),
+            GarminPersonalOutcome.status.not_in(["processed", "skipped", "success"]),
+            GarminPersonalOutcome.request_key.endswith(":" + version),
+        ).delete(synchronize_session=False)
+        db.commit()
+
+    def replay_progress(self, db: Session, user_id: UUID, version: str) -> PersonalReplayProgress:
+        saved = (
+            db.query(func.count())
+            .select_from(GarminPersonalRecord)
+            .filter(
+                GarminPersonalRecord.user_id == user_id,
+                GarminPersonalRecord.endpoint == "activity_files",
+                GarminPersonalRecord.binary_payload.is_not(None),
+            )
+        )
+        progress = PersonalReplayProgress(
+            normalizer_version=version,
+            saved_originals=saved.scalar() or 0,
+            remaining_originals=saved.filter(~self._replay_outcome_exists(user_id, version)).scalar() or 0,
+        )
+        # Count using the same indexed, metadata-only inventory predicates.
+        progress.missing_originals = self._missing_original_count(db, user_id)
+        latest_attempts = (
+            db.query(
+                GarminPersonalOutcome.status.label("status"),
+                GarminPersonalOutcome.start_date.label("start_date"),
+                func.row_number()
+                .over(
+                    partition_by=GarminPersonalRecord.id,
+                    order_by=GarminPersonalOutcome.updated_at.desc(),
+                )
+                .label("attempt_rank"),
+            )
+            .join(
+                GarminPersonalRecord,
+                GarminPersonalOutcome.request_key.startswith(
+                    func.concat(cast(GarminPersonalRecord.id, String), ":", GarminPersonalRecord.content_hash, ":")
+                ),
+            )
+            .filter(
+                GarminPersonalOutcome.user_id == user_id,
+                GarminPersonalRecord.user_id == user_id,
+                GarminPersonalOutcome.endpoint == "activity_files",
+                GarminPersonalOutcome.lane == "replay",
+                GarminPersonalOutcome.request_key.endswith(":" + version),
+            )
+            .subquery()
+        )
+        rows = (
+            db.query(latest_attempts.c.status, func.count(), func.min(latest_attempts.c.start_date))
+            .filter(latest_attempts.c.attempt_rank == 1)
+            .group_by(latest_attempts.c.status)
+            .all()
+        )
+        for status, count, oldest in rows:
+            if status in {"processed", "skipped", "failed", "unavailable", "timed_out", "malformed", "unsupported"}:
+                setattr(progress, status, count)
+            if status in {"processed", "skipped"} and oldest is not None:
+                progress.oldest_processed_date = min(progress.oldest_processed_date or oldest, oldest)
+        original_errors = (
+            db.query(GarminPersonalOutcome.status, func.count())
+            .filter(
+                GarminPersonalOutcome.user_id == user_id,
+                GarminPersonalOutcome.endpoint == "activity_files",
+                GarminPersonalOutcome.lane == "originals",
+                GarminPersonalOutcome.request_key.endswith(":" + version),
+                GarminPersonalOutcome.status.in_(["unavailable", "failed"]),
+            )
+            .group_by(GarminPersonalOutcome.status)
+            .all()
+        )
+        for status, count in original_errors:
+            if status == "unavailable":
+                progress.unavailable_originals = count
+            else:
+                progress.failed_originals = count
+        return progress
+
+    @staticmethod
+    def _missing_original_count(db: Session, user_id: UUID) -> int:
+        original = aliased(GarminPersonalRecord)
+        return (
+            db.query(func.count())
+            .select_from(GarminPersonalRecord)
+            .filter(
+                GarminPersonalRecord.user_id == user_id,
+                GarminPersonalRecord.endpoint == "activities",
+                GarminPersonalRecord.activity_id.is_not(None),
+                ~select(original.id)
+                .where(
+                    original.user_id == user_id,
+                    original.endpoint == "activity_files",
+                    original.activity_id == GarminPersonalRecord.activity_id,
+                    original.binary_payload.is_not(None),
+                )
+                .exists(),
+            )
+            .scalar()
+            or 0
+        )
 
     @staticmethod
     def archive_items(endpoint: str, records: list[JsonValue]) -> list[JsonValue]:
@@ -362,7 +576,7 @@ class GarminPersonalRepository:
         for endpoint, lane, status, count in rows:
             key = (endpoint, lane)
             if key not in result:
-                result[key] = OutcomeCounts(success=0, empty=0, unavailable=0, failed=0)
+                result[key] = OutcomeCounts(success=0, empty=0, unavailable=0, failed=0, unsupported=0)
             if status in result[key]:
                 result[key][status] = count
         return result

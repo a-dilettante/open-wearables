@@ -985,6 +985,7 @@ class EventRecordService(
             )
             workout = Workout(
                 id=record.id,
+                external_id=None if legacy_strava_workout else record.external_id,
                 type="unknown" if legacy_strava_workout else record.type or "unknown",
                 name=details.label if details else None,
                 start_time=record.start_datetime,

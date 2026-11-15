@@ -24,6 +24,7 @@ arrived yet".
 
 from datetime import datetime
 from typing import Literal
+from uuid import UUID
 
 from pydantic import Field
 
@@ -38,6 +39,7 @@ from app.schemas.workout_owned_detail.manifest import (
     StreamCoverage,
     StreamGap,
 )
+from app.schemas.workout_owned_detail.recorder import GARMIN_METRICS, RecorderManifest, RecorderPage
 from app.schemas.workout_owned_detail.source_detail import WorkoutSourceDetail
 
 # Bumped only when a serving projection changes in a way that makes an already
@@ -56,7 +58,7 @@ POLYLINE_ENCODING = "google_polyline_5"
 # than an empty stream: silently returning nothing would make a client typo
 # indistinguishable from a workout with no heart rate.
 STREAM_METRIC_ALLOWLIST: frozenset[str] = frozenset(
-    {"heart_rate", "speed", "cadence", "power", "elevation", "distance", "grade"}
+    {"heart_rate", "speed", "cadence", "power", "elevation", "distance", "grade"} | GARMIN_METRICS
 )
 
 # Activity Details Premium accepts at most 600 points per timeline series and
@@ -105,6 +107,8 @@ class SensorSource(OwnedDetailModel):
     device_model: str | None = None
     device_product_type: str | None = None
     healthkit_workout_uuid: str | None = None
+    source_revision: str | None = None
+    source_connection_revision: str | None = None
 
 
 class RouteFamilyManifest(OwnedDetailModel):
@@ -189,6 +193,7 @@ class WorkoutOwnedDetailResponse(OwnedDetailModel):
     """
 
     event_record_id: str
+    generation_id: UUID | None = None
     generation_number: int
     root_content_hash: str
     schema_version: int
@@ -197,6 +202,7 @@ class WorkoutOwnedDetailResponse(OwnedDetailModel):
     aggregates: Workout
     families: OwnedDetailFamilies
     source_detail: WorkoutSourceDetail | None = None
+    recorder: RecorderManifest | None = None
 
 
 class StreamPoints(OwnedDetailModel):
@@ -239,6 +245,7 @@ class WorkoutStreamsResponse(OwnedDetailModel):
     """``GET .../streams`` - the requested metrics, each on its own clock."""
 
     event_record_id: str
+    generation_id: UUID | None = None
     generation_number: int
     root_content_hash: str
     workout_start_datetime: datetime
@@ -291,6 +298,7 @@ class WorkoutRouteResponse(OwnedDetailModel):
     """``GET .../route`` - one encoded polyline plus the structure around it."""
 
     event_record_id: str
+    generation_id: UUID | None = None
     workout_start_datetime: datetime
     generation_number: int
     root_content_hash: str
@@ -346,8 +354,10 @@ class WorkoutStructureResponse(OwnedDetailModel):
     """
 
     event_record_id: str
+    generation_id: UUID | None = None
     generation_number: int
     root_content_hash: str
+    recorder: RecorderPage | None = None
     events: ServedEvents
     activities: ServedActivities
 

@@ -35,6 +35,7 @@ from .workout_detail_generation import WorkoutDetailGeneration
 from .workout_detail_revision_outbox import WorkoutDetailRevisionOutbox
 from .workout_detail_upload import WorkoutDetailStagedChunk, WorkoutDetailUpload
 from .workout_details import WorkoutDetails
+from .workout_recorder import WorkoutRecorderEntry, WorkoutRecorderSnapshot
 from .workout_route import WorkoutRouteChunk, WorkoutRouteManifest, WorkoutRoutePart
 from .workout_source_identity import WorkoutSourceIdentity
 from .workout_stream import WorkoutStreamChunk, WorkoutStreamManifest
@@ -75,6 +76,8 @@ __all__ = [
     "WorkoutDetailGeneration",
     "WorkoutStreamManifest",
     "WorkoutStreamChunk",
+    "WorkoutRecorderSnapshot",
+    "WorkoutRecorderEntry",
     "WorkoutRouteManifest",
     "WorkoutRoutePart",
     "WorkoutRouteChunk",
