@@ -1,0 +1,40 @@
+---
+title: "Replay workout changes"
+description: "Recover missed workout notifications with a durable owner-scoped cursor."
+---
+
+## Read committed changes
+
+`GET /api/v1/users/{user_id}/workout-changes` uses the same
+`X-Open-Wearables-API-Key` authentication and user scope as workout reads.
+The feed captures committed workout creation, correction, deletion and
+restoration across cloud ingestion, SDK uploads and file imports. It reads
+OW's database; it does not initiate provider or device synchronization.
+
+Pass `limit` (1–200, default 50) and, after the first response, the opaque
+`cursor` returned as `next_cursor`. Keep fetching while `has_more` is true.
+Items carry `revision`, `event_record_id`, `event_type`, `published_at` and
+the webhook-compatible `payload`. A restoration uses `workout.updated` with
+`restored_at` and `prior_deleted_at`. Changes are ordered by owner revision,
+not by workout start date. Cursors are bound to the OW user.
+
+Persist the page and its cursor atomically. Repeated reads are safe. Each
+consumer owns its cursor; webhook delivery acknowledgements never remove
+changes from the feed. A queue outage leaves the transactional outbox pending
+for retry. Deletion retracts earlier retained summary payloads for that
+record and publishes its tombstone; account deletion removes its history.
+
+Responses: `200` returns a bounded page, `401` rejects missing/invalid API
+credentials, and `422` rejects an invalid cursor or out-of-range limit.
+The route does not add a separate rate quota; deployment API admission and
+authorization still apply. Provider rate limits are unchanged because this
+endpoint performs no provider requests.
+
+## Deployment order
+
+Apply the `workout_change_feed` Alembic migration before deploying workers
+or enabling consumers. The migration installs transaction-local capture
+triggers. It does not automatically scan existing history. Existing records
+enter the feed on their next change; historical reconciliation remains an
+explicit bounded operation. Keep consumer replay disabled until migration,
+transaction rollback, concurrent writer, deletion and restoration checks pass.

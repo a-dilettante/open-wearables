@@ -191,6 +191,7 @@
               "api-reference/guides/sync-status-stream",
               "api-reference/guides/apple-xml-import",
               "api-reference/guides/workout-owned-detail",
+              "api-reference/guides/workout-changes",
               "api-reference/guides/provider-setup",
               "api-reference/guides/error-handling"
             ]
@@ -259,6 +260,7 @@
             "group": "Events",
             "pages": [
               "GET /api/v1/users/{user_id}/events/workouts",
+              "GET /api/v1/users/{user_id}/workout-changes",
               "GET /api/v1/users/{user_id}/events/workouts/totals",
               "DELETE /api/v1/users/{user_id}/events/workouts/{workout_id}",
               "GET /api/v1/users/{user_id}/events/sleep",

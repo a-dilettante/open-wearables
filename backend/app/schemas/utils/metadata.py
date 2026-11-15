@@ -18,6 +18,9 @@ class SourceMetadata(BaseModel):
     # Provider device identifier where one is reported (Samsung, Polar); tells same-model devices apart
     device_id: str | None = Field(None, example="R9ZW30ABC12")
 
+    source_app_id: str | None = None
+    device_manufacturer: str | None = None
+
     @computed_field
     @property
     def device_name(self) -> str | None:

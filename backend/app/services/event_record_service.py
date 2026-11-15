@@ -1,6 +1,7 @@
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
+from functools import partial
 from logging import Logger, getLogger
 from uuid import UUID, uuid4
 
@@ -69,6 +70,7 @@ from app.schemas.utils import (
 )
 from app.services.outgoing_webhooks import svix as svix_service
 from app.services.outgoing_webhooks.events import (
+    WorkoutRestoration,
     on_meal_created,
     on_menstrual_cycle_created,
     on_sleep_created,
@@ -633,11 +635,13 @@ class EventRecordService(
         detail: EventRecordDetailCreate,
         sync: dict[str, str] | None = None,
         action: str = "created",
+        restoration: WorkoutRestoration | None = None,
     ) -> None:
         """Fire the appropriate outgoing webhook for a created or corrected event record.
 
         Only workouts carry an ``updated`` action: they are the only records with
-        a stable source identity that survives a correction.
+        a stable source identity that survives a correction. ``restoration``
+        marks an update that brought a tombstoned workout back.
         """
         if not svix_service.is_enabled():
             return
@@ -713,7 +717,11 @@ class EventRecordService(
                     as_float(detail.distance),
                     detail.moving_time_seconds if detail.moving_time_seconds is not None else record.duration_seconds,
                 )
-                emit = on_workout_updated if action == "updated" else on_workout_created
+                emit = (
+                    partial(on_workout_updated, restoration=restoration)
+                    if action == "updated"
+                    else on_workout_created
+                )
                 emit(
                     record_id=record.id,
                     user_id=data_source.user_id,
@@ -758,11 +766,13 @@ class EventRecordService(
         db_session: DbSession,
         record_id: UUID,
         action: str,
+        restoration: WorkoutRestoration | None = None,
     ) -> None:
         """Announce a workout that changed outside the ingest batch path.
 
         Used by the owned-detail surface, where a tombstone or a revival happens
-        without any summary batch passing through bulk_create_details.
+        without any summary batch passing through bulk_create_details. A revival
+        passes ``restoration`` so the event can be ordered against the tombstone.
         """
         if not svix_service.is_enabled():
             return
@@ -776,7 +786,7 @@ class EventRecordService(
             if stored is not None
             else EventRecordDetailCreate(record_id=record_id)
         )
-        self._emit_event_record_webhook(record, data_source, detail, current_sync_payload(), action)
+        self._emit_event_record_webhook(record, data_source, detail, current_sync_payload(), action, restoration)
 
     def bulk_create(
         self,
@@ -798,6 +808,7 @@ class EventRecordService(
         detail_type: str = "workout",
         existing_record_ids: set[UUID] | None = None,
         changed_record_ids: set[UUID] | None = None,
+        revived_record_ids: Mapping[UUID, datetime] | None = None,
     ) -> None:
         """Upsert event record details and fire one webhook per changed detail on commit.
 
@@ -806,10 +817,14 @@ class EventRecordService(
         ``changed_record_ids`` marks the ones whose own columns this batch
         corrected. An existing record that changed neither its own columns nor
         its detail said nothing new and is announced not at all.
+        ``revived_record_ids`` maps a record this batch brought back from a
+        tombstone to the ``deleted_at`` it cleared; its ``workout.updated``
+        carries that revival so a consumer can order it against the deletion.
         """
         changed_detail_ids = self.event_record_detail_repo.bulk_create(db_session, details, detail_type=detail_type)  # ty:ignore[invalid-argument-type]
         existing_ids = existing_record_ids or set()
         changed_ids = changed_record_ids or set()
+        revived = revived_record_ids or {}
 
         if not details or not svix_service.is_enabled():
             return
@@ -831,14 +846,19 @@ class EventRecordService(
         joined = self.crud.get_many_with_data_source(db_session, record_ids)
         joined_by_record_id = {record.id: (record, data_source) for record, data_source in joined}
 
-        dispatches: list[tuple[EventRecord, DataSource, EventRecordDetailCreate, str]] = []
+        restored_now = datetime.now(timezone.utc)
+        dispatches: list[tuple[EventRecord, DataSource, EventRecordDetailCreate, str, WorkoutRestoration | None]] = []
         for detail in details:
             pair = joined_by_record_id.get(detail.record_id)
             if pair is None:
                 continue
             record, data_source = pair
             action = "updated" if detail.record_id in existing_ids else "created"
-            dispatches.append((record, data_source, detail, action))
+            prior_deleted_at = revived.get(detail.record_id)
+            restoration = (
+                WorkoutRestoration.after(prior_deleted_at, restored_now) if detail.record_id in revived else None
+            )
+            dispatches.append((record, data_source, detail, action, restoration))
 
         if not dispatches:
             return
@@ -854,8 +874,8 @@ class EventRecordService(
 
         @sa_event.listens_for(db_session, "after_commit", once=True)
         def _dispatch_bulk_webhooks(session: DbSession) -> None:  # noqa: ARG001
-            for record, data_source, detail, action in dispatches:
-                self._emit_event_record_webhook(record, data_source, detail, sync, action)
+            for record, data_source, detail, action, restoration in dispatches:
+                self._emit_event_record_webhook(record, data_source, detail, sync, action, restoration)
 
     @handle_exceptions
     def _get_records_with_filters(
@@ -902,6 +922,8 @@ class EventRecordService(
             device=data_source.device_model,
             device_type=data_source.device_type,
             device_id=data_source.device_id,
+            source_app_id=data_source.source_app_id,
+            device_manufacturer=data_source.device_manufacturer,
         )
 
     @handle_exceptions

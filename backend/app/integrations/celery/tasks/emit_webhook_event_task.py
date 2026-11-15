@@ -15,6 +15,7 @@ from sqlalchemy import select
 
 from app.constants.celery_tasks import CeleryTask
 from app.database import SessionLocal
+from app.integrations.celery.tasks.workout_change_relay_task import acknowledge_workout_change
 from app.models import WorkoutDetailRevisionOutbox
 from app.services import developer_service
 from app.services.outgoing_webhooks import svix as svix_service
@@ -88,6 +89,9 @@ def emit_webhook_event(
 
     if event_type == "workout.detail.updated" and sent > 0 and idempotency_key:
         _ack_workout_detail_outbox(idempotency_key, payload)
+
+    if sent > 0 and idempotency_key:
+        acknowledge_workout_change(idempotency_key, payload)
 
     return {"event_type": event_type, "sent": sent, "errors": errors}
 

@@ -28,6 +28,7 @@ from .telemetry_state import TelemetryState
 from .user import User
 from .user_connection import UserConnection
 from .user_invitation_code import UserInvitationCode
+from .workout_change import WorkoutChange, WorkoutChangeClock
 from .workout_detail_generation import WorkoutDetailGeneration
 from .workout_detail_revision_outbox import WorkoutDetailRevisionOutbox
 from .workout_detail_upload import WorkoutDetailStagedChunk, WorkoutDetailUpload
@@ -45,7 +46,10 @@ DETAIL_MODELS: dict[DetailType, type[EventRecordDetail]] = {
     model.detail_type: model for model in EventRecordDetail.__subclasses__()
 }
 
+
 __all__ = [
+    "WorkoutChange",
+    "WorkoutChangeClock",
     "ApiKey",
     "Application",
     "ArchivalSetting",

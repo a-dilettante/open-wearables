@@ -37,6 +37,7 @@ from .users import router as users_router
 from .vendor_workouts import router as vendor_workouts_router
 from .webhooks import router as providers_webhooks_router
 from .workout_analytics_evidence import router as workout_analytics_evidence_router
+from .workout_changes import router as workout_changes_router
 from .workout_detail_reads import router as workout_detail_reads_router
 from .workout_detail_uploads import router as workout_detail_uploads_router
 
@@ -51,6 +52,7 @@ v1_router.include_router(connections_router, tags=["External: Connections"])
 v1_router.include_router(summaries_router, tags=["External: Summaries"])
 v1_router.include_router(timeseries_router, tags=["External: Timeseries"])
 v1_router.include_router(events_router, tags=["External: Events"])
+v1_router.include_router(workout_changes_router, tags=["External: Events"])
 # Gated by settings.workout_owned_detail_read_enabled; every path 404s while off.
 v1_router.include_router(workout_detail_reads_router, tags=["External: Workout Detail"])
 v1_router.include_router(health_scores_router, tags=["External: Health Scores"])
