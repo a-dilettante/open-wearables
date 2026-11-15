@@ -34,6 +34,11 @@ from app.integrations.rollup_queue import mark_dirty_days
 from app.models import DataSource, EventRecord, EventRecordAggregate, SleepDetails, WorkoutDetails
 from app.repositories.data_source_repository import DATA_SOURCE_FIELDS, DataSourceIdentity, DataSourceRepository
 from app.repositories.data_type_coverage_repository import data_type_coverage_repository
+from app.repositories.event_record_identity_repository import (
+    EventRecordUpsertResult,
+    fetch_existing,
+    upsert_event_records,
+)
 from app.repositories.local_day import utc_midnight
 from app.repositories.repositories import (
     CrudRepository,
@@ -175,16 +180,8 @@ class EventRecordRepository(
         return data_source_id, provider, self.model(**creation_data)
 
     def _fetch_existing(self, db_session: DbSession, data_source_id: UUID, creation: EventRecord) -> EventRecord | None:
-        return (
-            db_session.query(self.model)
-            .filter(
-                self.model.data_source_id == data_source_id,
-                self.model.category != EventCategory.MEAL,
-                self.model.start_datetime == creation.start_datetime,
-                self.model.end_datetime == creation.end_datetime,
-            )
-            .one_or_none()
-        )
+        # Circle fork: either unique index (window or source identity), tombstones included.
+        return fetch_existing(db_session, data_source_id, creation)
 
     def get_by_external_ids(
         self, db_session: DbSession, user_id: UUID, external_ids: Iterable[str], provider: str | None = None
@@ -356,41 +353,37 @@ class EventRecordRepository(
         self,
         db_session: DbSession,
         creators: list[EventRecordCreate],
-    ) -> list[UUID]:
-        """Insert non-meal records, skipping existing ones. Meals go through bulk_upsert_meals."""
+    ) -> EventRecordUpsertResult:
+        """Upsert non-meal records, keeping the id of one that already exists. Meals go through bulk_upsert_meals.
+
+        Circle fork: an existing record (by source identity or window, tombstones included) is corrected in
+        place and revived instead of skipped; see ``event_record_identity_repository``.
+        """
         if not creators:
-            return []
+            return EventRecordUpsertResult.empty()
 
         values_list = self._resolve_values(db_session, creators)
         if not values_list:
-            return []
+            return EventRecordUpsertResult.empty()
 
-        # Batch insert with ON CONFLICT DO NOTHING
-        # Chunk to stay under PostgreSQL's 65535 parameter limit (10 params/row → max ~6553 rows)
-        chunk_size = 6_500
-        inserted_ids: set[UUID] = set()
-        for i in range(0, len(values_list), chunk_size):
-            chunk = values_list[i : i + chunk_size]
-            stmt = (
-                insert(self.model)
-                .values(chunk)
-                .on_conflict_do_nothing(
-                    index_elements=["data_source_id", "start_datetime", "end_datetime"],
-                    index_where=text(f"category <> '{EventCategory.MEAL}'"),
-                )
-            )
-            result = db_session.execute(stmt.returning(self.model.id))
-            inserted_ids.update(row[0] for row in result.fetchall())
+        # HealthKit end-precision preservation applies only to Apple sources.
+        apple_creator_ids = {c.id for c in creators if self.data_source_repo.provider_of(c) == ProviderName.APPLE}
+        apple_source_ids = {values["data_source_id"] for values in values_list if values["id"] in apple_creator_ids}
+        upsert = upsert_event_records(db_session, values_list, apple_source_ids)
 
+        # Widen coverage and queue the days of every row whose stored window this batch wrote: an
+        # updated workout may have moved its window.
+        written = upsert.written_ids
         self._record_coverage(
-            db_session, [(c, self.data_source_repo.provider_of(c)) for c in creators if c.id in inserted_ids]
+            db_session,
+            [(c, self.data_source_repo.provider_of(c)) for c in creators if upsert.persisted_id(c.id) in written],
         )
         mark_dirty_days(
             db_session,
             (
                 day
                 for values in values_list
-                if values["id"] in inserted_ids
+                if upsert.persisted_id(values["id"]) in written
                 for day in local_days(
                     values["data_source_id"], values["start_datetime"], values["end_datetime"], values["zone_offset"]
                 )
@@ -398,7 +391,7 @@ class EventRecordRepository(
         )
         # NOTE: Caller should commit - allows batching multiple operations
 
-        return list(inserted_ids)
+        return upsert
 
     @staticmethod
     def _record_coverage(db_session: DbSession, records: list[tuple[EventRecordCreate, ProviderName]]) -> None:

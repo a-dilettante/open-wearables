@@ -1,0 +1,45 @@
+---
+title: Workout lifecycle webhooks
+---
+
+Upstream announces a workout once, with `workout.created`. The Circle fork gives a workout a
+source-owned identity (for Apple, the HealthKit workout UUID, held in `external_id` under the
+partial unique index `uq_event_record_source_external_id`), so the same record can be corrected,
+deleted and restored. Two more event types describe that lifecycle. Both are delivered on the
+user's channel like every other event.
+
+| Event | Fired when |
+|-------|------------|
+| `workout.updated` | An existing workout was corrected in place, or restored after having been deleted. Carries the same payload as `workout.created`, under the same `id`. A restore additionally carries `restored_at` and `prior_deleted_at` (the `deleted_at` of the tombstone it cleared, when known); `restored_at` is always later than `prior_deleted_at`, so a consumer can order the restore against the `workout.deleted` it undoes and ignore a stale one. |
+| `workout.deleted` | The source reported a workout as deleted. The record is tombstoned, not destroyed: a later re-upload of the same source workout restores it under the same `id`. Carries `id`, `user_id`, `external_id`, `data_source_id` and `deleted_at`. |
+
+## Delivery and idempotency
+
+- `workout.created` keeps upstream's idempotency key, `workout.created.<id>`: it fires once per record.
+- `workout.updated` and `workout.deleted` can fire more than once for one record, so their key is
+  `<event>.<id>.<digest>`, where the digest covers the payload. An identical re-emission is
+  deduplicated; a genuine correction, or a second restore, is a new delivery.
+- The `sync` object (the run that carried the event) is in the payload but outside the digest, so
+  the same revision replayed by a later sync run is still one delivery.
+- A replayed SDK batch that changes nothing about a workout (neither its own columns nor its
+  detail) announces nothing.
+
+## Tombstones
+
+A tombstoned workout keeps its row with `deleted_at` set. It is hidden from every read: the
+`/events/workouts` listing, workout totals and statistics, summaries, timeseries and data-type
+coverage. The ORM does this with a session listener; raw-SQL readers state `deleted_at IS NULL`
+themselves. Restoring a workout — an SDK re-upload of the same HealthKit UUID, or an owned-detail
+upload for it — clears `deleted_at`, keeps the original `id`, and emits `workout.updated` with the
+restore fields above.
+
+The owned-detail retraction (`workout.detail.updated` with `deleted: true`, see
+[Workout-owned detail](workout-owned-detail.mdx)) also carries the tombstone's `deleted_at`, so a
+consumer can tell it from a later restore.
+
+## Session statistics on a rewrite
+
+When the iOS SDK re-sends a workout it already sent (same UUID, rewritten statistics), the record
+keeps its id and the provider statistics in `event_record_aggregate` are replaced by the new
+version's, not merged with the old ones: a corrected, lower maximum heart rate does replace the
+stored one. OW's own (`open_wearables`) statistics are left for the rollup to recompute.

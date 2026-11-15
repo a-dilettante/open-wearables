@@ -2108,10 +2108,11 @@ class Garmin247Data(Base247DataTemplate):
 
         # Single bulk insert for EventRecords
         if all_records:
-            inserted_ids = event_record_service.bulk_create(db, all_records)
+            # Circle fork: an upsert; details are still written for the rows it inserted only.
+            upsert = event_record_service.bulk_create(db, all_records)
             db.flush()
 
-            inserted_set = set(inserted_ids)
+            inserted_set = set(upsert.inserted_ids)
 
             # Bulk create sleep details for actually inserted records
             sleep_details = [d for d in all_sleep_details if d.record_id in inserted_set]
@@ -2128,7 +2129,7 @@ class Garmin247Data(Base247DataTemplate):
             if mct_details:
                 event_record_service.bulk_create_details(db, mct_details, detail_type=EventCategory.MENSTRUAL_CYCLE)  # ty:ignore[invalid-argument-type]
 
-            count += WriteCounts(len(inserted_ids), 0)
+            count += WriteCounts(len(upsert.inserted_ids), len(upsert.updated_ids))
 
         if all_health_scores:
             count += health_score_service.bulk_create(db, all_health_scores)

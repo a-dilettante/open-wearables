@@ -70,6 +70,7 @@ from .expanded_metrics import (
     workout_statistic_sample_fields,
 )
 from .sleep_service import handle_sleep_data
+from .workout_identity import save_workouts_isolated
 
 # Health Connect's own mg/dL converter uses exactly 18.0, so values written to HC
 # in mg/dL round-trip with a ~0.1% offset under this factor.
@@ -578,42 +579,24 @@ class ImportService:
         if meal_bundles:
             meals_saved = self.event_record_service.upsert_meals(db_session, meal_bundles)
 
-        # Process workouts in batch
-        workout_bundles = list(self._build_workout_bundles(request, user_id))
-        if workout_bundles:
-            workout_records = [record for record, _, _ in workout_bundles]
-            details_by_id = {detail.record_id: detail for _, detail, _ in workout_bundles}
-            # Bulk create records - returns only IDs that were actually inserted
-            inserted_ids = self.event_record_service.bulk_create(db_session, workout_records)
-            db_session.flush()
-
-            # A workout already stored keeps its own id, so its statistics cannot point at the new one.
-            inserted = set(inserted_ids)
-            time_series_samples = [
-                sample
-                if sample.session is None or sample.session.record_id in inserted
-                else sample.model_copy(update={"session": None})
-                for _, _, samples in workout_bundles
-                for sample in samples
-            ]
-
-            # Filter details to only those records that were actually inserted (avoid FK violation)
-            details_to_insert = [details_by_id[rid] for rid in inserted_ids if rid in details_by_id]
-
-            # Bulk create details (requires event_record to exist due to FK)
-            if details_to_insert:
-                self.event_record_service.bulk_create_details(
-                    db_session, details_to_insert, detail_type=EventCategory.WORKOUT
-                )
-            workouts_saved = len(inserted_ids)
-
-            # Bulk create time series samples
-            if time_series_samples:
-                counts = self.timeseries_service.bulk_create_samples(db_session, time_series_samples)
-                records_saved += len(time_series_samples)
-                records_inserted += counts.inserted
-                records_updated += counts.updated
-                types.update(sample.series_type.value for sample in time_series_samples)
+        # Circle fork: workouts upsert by HealthKit identity (a rewrite keeps its id, its detail and its
+        # session values) inside a savepoint, so a rejected workout costs neither the samples nor the sleep.
+        saved = save_workouts_isolated(
+            db_session,
+            lambda: self._build_workout_bundles(request, user_id),
+            self.event_record_service,
+            self.timeseries_service,
+            log=self.log,
+            provider=request.provider,
+            user_id=user_id,
+            batch_id=batch_id,
+            incoming_workouts=len(request.data.workouts),
+        )
+        workouts_saved = saved.workouts_saved
+        records_saved += saved.records_saved
+        records_inserted += saved.records_inserted
+        records_updated += saved.records_updated
+        types.update(saved.types)
 
         # Circle fork: drop the parent/metric sets this payload replaces or deletes, then write the
         # records in bounded chunks. The transaction stays open until the commit below, so a failing

@@ -2,7 +2,7 @@ from typing import Any, cast
 from uuid import UUID
 
 from psycopg.errors import UniqueViolation
-from sqlalchemy import Table, func, update
+from sqlalchemy import Table, func, or_, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError
 
@@ -135,10 +135,14 @@ class EventRecordDetailRepository(
         db_session: DbSession,
         creators: list[EventRecordDetailCreate],
         detail_type: DetailType = EventCategory.WORKOUT,
-    ) -> None:
-        """Bulk create detail records using batch insert."""
+    ) -> set[UUID]:
+        """Upsert detail rows, returning the record ids whose stored detail actually changed.
+
+        A replayed batch carries identical detail; reporting it as a change would
+        make every re-sync look like a correction downstream.
+        """
         if not creators:
-            return
+            return set()
 
         model = DETAIL_MODELS.get(detail_type)
         if model is None:
@@ -156,7 +160,7 @@ class EventRecordDetailRepository(
             child_values.append(filtered_data)
 
         if not child_values:
-            return
+            return set()
 
         child_stmt = insert(child_table).values(child_values)
         # record_id is the conflict key; created_at is an immutable audit column and
@@ -169,10 +173,18 @@ class EventRecordDetailRepository(
             for col_name in valid_columns
             if col_name not in immutable_on_upsert
         }
-        child_stmt = child_stmt.on_conflict_do_update(index_elements=["record_id"], set_=update_dict)
-        db_session.execute(child_stmt)
+        # Fork: the WHERE keeps an unchanged row untouched, so RETURNING reports exactly
+        # the rows this batch inserted or corrected (a value the write does not carry
+        # keeps the stored one, so it is no change either).
+        changed = or_(*[child_table.c[col_name].is_distinct_from(value) for col_name, value in update_dict.items()])
+        child_stmt = child_stmt.on_conflict_do_update(
+            index_elements=["record_id"], set_=update_dict, where=changed
+        ).returning(child_table.c.record_id)
+        changed_record_ids = {row[0] for row in db_session.execute(child_stmt).fetchall()}
+        # Every write reaches the aggregates, a correction of an existing row included.
         self._mirror_workout_stats(db_session, creators, detail_type)
         # NOTE: Caller should commit - allows batching multiple operations
+        return changed_record_ids
 
     def get_by_record_id(
         self,

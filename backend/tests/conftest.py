@@ -32,6 +32,9 @@ from app.models import SeriesTypeDefinition
 from app.schemas.enums import SERIES_TYPE_DEFINITIONS
 from tests import factories
 
+# Circle fork: upstream tests whose scenario a fork invariant forbids (strict xfail).
+pytest_plugins = ["tests.fork_expectations"]
+
 
 @pytest.fixture(scope="session")
 def _postgres_url() -> Generator[str, None, None]:

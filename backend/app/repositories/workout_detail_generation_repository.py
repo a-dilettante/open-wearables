@@ -14,6 +14,7 @@ from typing import Any
 from uuid import UUID
 
 from sqlalchemy import func, select, update
+from sqlalchemy.exc import IntegrityError
 
 from app.database import DbSession
 from app.models import (
@@ -28,6 +29,11 @@ from app.models import (
     WorkoutStreamChunk,
     WorkoutStreamManifest,
 )
+from app.soft_delete import INCLUDE_DELETED
+
+
+class WorkoutClockConflictError(RuntimeError):
+    """A precise workout end would collide with a different source object."""
 
 
 class WorkoutDetailGenerationRepository:
@@ -41,7 +47,20 @@ class WorkoutDetailGenerationRepository:
         write, so they need the parent row locked, not just the upload row.
         """
         statement = select(EventRecord).where(EventRecord.id == event_record_id).with_for_update()
-        return db_session.execute(statement).scalars().one_or_none()
+        return (
+            db_session.execute(statement.execution_options(populate_existing=True, **{INCLUDE_DELETED: True}))
+            .scalars()
+            .one_or_none()
+        )
+
+    def refine_workout_end(self, db_session: DbSession, event_record: EventRecord, end: datetime) -> None:
+        """Persist a validated precision refinement without changing reported duration."""
+        try:
+            with db_session.begin_nested():
+                event_record.end_datetime = end
+                db_session.flush()
+        except IntegrityError as error:
+            raise WorkoutClockConflictError("precise end belongs to another workout") from error
 
     def published(self, db_session: DbSession, event_record_id: UUID) -> WorkoutDetailGeneration | None:
         statement = select(WorkoutDetailGeneration).where(

@@ -1,0 +1,43 @@
+"""Upstream tests whose scenario the Circle fork makes impossible.
+
+Each entry is an upstream test that builds a database state a fork invariant forbids. It is
+marked as a strict expected failure (with the exact error), not skipped: if the fork invariant
+is ever dropped the test starts passing and the run fails, so this list cannot go stale silently.
+Keep it short; a fork change that breaks an upstream behaviour belongs in the fork code, not here.
+"""
+
+from dataclasses import dataclass
+
+import pytest
+from sqlalchemy.exc import IntegrityError
+
+
+@dataclass(frozen=True)
+class ForkExpectation:
+    node_id: str
+    reason: str
+    raises: type[BaseException]
+
+
+FORK_EXPECTED_FAILURES: tuple[ForkExpectation, ...] = (
+    ForkExpectation(
+        node_id=(
+            "tests/scripts/test_fix_polar_workout_utc_offset.py::TestAlreadySyncedCopy"
+            "::test_drops_the_stale_row_instead_of_colliding"
+        ),
+        reason=(
+            "Fork index uq_event_record_source_external_id (data_source_id, external_id WHERE external_id IS NOT "
+            "NULL) forbids two records of one source sharing an external_id, so the 'already synced copy' state "
+            "this test builds cannot exist on a fork database; the fork upserts by external_id instead."
+        ),
+        raises=IntegrityError,
+    ),
+)
+
+
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    by_node = {expectation.node_id: expectation for expectation in FORK_EXPECTED_FAILURES}
+    for item in items:
+        expectation = by_node.get(item.nodeid)
+        if expectation is not None:
+            item.add_marker(pytest.mark.xfail(reason=expectation.reason, raises=expectation.raises, strict=True))

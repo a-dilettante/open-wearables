@@ -1,6 +1,7 @@
 from collections.abc import Sequence
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import ROUND_HALF_UP, Decimal
+from functools import partial
 from logging import Logger, getLogger
 from uuid import UUID, uuid4
 
@@ -36,6 +37,7 @@ from app.repositories import (
 from app.repositories.data_point_series_repository import WorkoutWindow
 from app.repositories.data_type_coverage_repository import data_type_coverage_repository
 from app.repositories.device_type_priority_repository import DeviceTypePriorityRepository
+from app.repositories.event_record_identity_repository import EventRecordUpsertResult
 from app.repositories.event_record_repository import local_days
 from app.schemas.enums import EventCategory, HealthScoreCategory, SeriesType, get_series_type_unit
 from app.schemas.model_crud.activities import (
@@ -77,6 +79,7 @@ from app.services.outgoing_webhooks.events import (
     on_sleep_created,
     on_workout_created,
 )
+from app.services.outgoing_webhooks.workout_lifecycle_events import WorkoutRestoration, on_workout_updated
 from app.services.scores.sleep_service import sleep_score_service
 from app.services.services import AppService
 from app.utils.context import current_sync_payload
@@ -664,9 +667,18 @@ class EventRecordService(
         data_source: DataSource,
         detail: EventRecordDetailCreate,
         sync: dict[str, str] | None = None,
+        action: str = "created",
+        restoration: WorkoutRestoration | None = None,
     ) -> None:
-        """Fire the appropriate outgoing webhook for a newly created event record."""
+        """Fire the appropriate outgoing webhook for a created or corrected event record.
+
+        Circle fork: only workouts carry an ``updated`` action: they are the only records with
+        a stable source identity that survives a correction. ``restoration``
+        marks an update that brought a tombstoned workout back.
+        """
         if not svix_service.is_enabled():
+            return
+        if action == "updated" and (record.category or "").lower() != EventCategory.WORKOUT:
             return
         category = (record.category or "").lower()
         provider = str(data_source.provider)
@@ -739,7 +751,10 @@ class EventRecordService(
                     as_float(detail.distance),
                     detail.moving_time_seconds if detail.moving_time_seconds is not None else record.duration_seconds,
                 )
-                on_workout_created(
+                emit = (
+                    partial(on_workout_updated, restoration=restoration) if action == "updated" else on_workout_created
+                )
+                emit(
                     record_id=record.id,
                     user_id=data_source.user_id,
                     provider=provider,
@@ -782,10 +797,13 @@ class EventRecordService(
         self,
         db_session: DbSession,
         records: list[EventRecordCreate],
-    ) -> list[UUID]:
-        """Bulk create event records with batch data source resolution."""
-        # Webhooks are not emitted for bulk-created records; they fire from
-        # bulk_create_details() when the matching details are inserted.
+    ) -> EventRecordUpsertResult:
+        """Upsert event records with batch data source resolution.
+
+        Existing workouts are corrected in place and keep their id. Webhooks are
+        not emitted here; they fire from bulk_create_details() once the matching
+        details are written, so a single event carries the full workout.
+        """
         return self.crud.bulk_create(db_session, records)
 
     def bulk_create_details(

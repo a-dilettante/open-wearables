@@ -47,6 +47,9 @@ def on_workout_detail_updated(*, outbox_id: UUID, payload: dict[str, Any]) -> No
             "schema_version": payload.get("schema_version"),
             "provider": payload.get("provider", "apple"),
             "deleted": bool(payload.get("deleted", False)),
+            # Present on a retraction only: the tombstone's own time, so a
+            # consumer can tell it from a later restore.
+            "deleted_at": payload.get("deleted_at"),
         },
     }
     _dispatch(

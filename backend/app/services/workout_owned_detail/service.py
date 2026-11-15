@@ -22,7 +22,7 @@ outbox entry open waiting for a terminal state, and a queue hop would only add a
 second place for that receipt to get lost.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from logging import Logger, getLogger
 from typing import Any, cast
@@ -32,10 +32,15 @@ from app.database import DbSession
 from app.models import DataSource, WorkoutDetailStagedChunk, WorkoutDetailUpload
 from app.repositories.data_source_repository import DataSourceRepository
 from app.repositories.data_type_coverage_repository import data_type_coverage_repository
-from app.repositories.workout_detail_generation_repository import WorkoutDetailGenerationRepository
+from app.repositories.workout_detail_generation_repository import (
+    WorkoutClockConflictError,
+    WorkoutDetailGenerationRepository,
+)
 from app.repositories.workout_detail_upload_repository import WorkoutDetailUploadRepository
 from app.repositories.workout_source_identity_repository import WorkoutSourceIdentityRepository
+from app.schemas.data_type_coverage import CoverageSpan
 from app.schemas.enums import EventCategory, ProviderName
+from app.schemas.sync_status import DataTypeKind
 from app.schemas.workout_owned_detail import (
     CHUNKED_FAMILY_NAMES,
     LOG_ID_PREFIX_LENGTH,
@@ -55,6 +60,8 @@ from app.schemas.workout_owned_detail import (
     UploadStateResponse,
     WorkoutDetailTombstone,
 )
+from app.services import workout_lifecycle
+from app.services.outgoing_webhooks.workout_lifecycle_events import WorkoutRestoration, on_workout_deleted
 from app.services.workout_owned_detail import identity as identity_rules
 from app.services.workout_owned_detail import publication
 from app.services.workout_owned_detail.hashing import identity_hash_prefix, manifest_hash
@@ -468,6 +475,9 @@ class WorkoutOwnedDetailService:
             manifest.identity,
             candidates,
             preferred_data_source_id=data_source.id,
+            # Detail for a workout the source previously deleted is a restore,
+            # not a new workout: it belongs on the original id.
+            include_deleted=True,
         )
         if isinstance(resolved, identity_rules.IdentityFailure):
             return self._fail(db_session, upload, resolved.reason, resolved.detail, now, trace_id)
@@ -477,6 +487,47 @@ class WorkoutOwnedDetailService:
                 return self._fail(db_session, upload, created.reason, created.detail, now, trace_id)
             resolved = created
 
+        # Serialize identity/version checks with publication. A waiting upload
+        # must assess the identity that committed before it, not its cached row.
+        locked_record = self.generations.lock_event_record(db_session, resolved.event_record.id)
+        if locked_record is None:
+            return self._fail(
+                db_session,
+                upload,
+                FailureReason.IDENTITY_CONFLICT,
+                "workout disappeared before publication",
+                now,
+                trace_id,
+            )
+        resolved.event_record = locked_record
+        resolved.identity_row = self.identities.for_event_record(db_session, locked_record.id, refresh=True)
+
+        revived_record_id: UUID | None = None
+        restoration: WorkoutRestoration | None = None
+        if resolved.event_record.deleted_at is not None:
+            # Stamped from the tombstone it clears, so consumers can order this
+            # revival against the deletion they were told about.
+            restoration = WorkoutRestoration.after(resolved.event_record.deleted_at, now)
+            resolved.event_record.deleted_at = None
+            db_session.flush()
+            revived_record_id = resolved.event_record.id
+        if revived_record_id is not None or resolved.created:
+            # The workout is held again (or for the first time): widen coverage
+            # the way the summary ingest path does.
+            data_type_coverage_repository.record(
+                db_session,
+                [
+                    CoverageSpan(
+                        user_id=data_source.user_id,
+                        provider=str(data_source.provider),
+                        data_type=EventCategory.WORKOUT,
+                        kind=DataTypeKind.EVENT,
+                        start=resolved.event_record.start_datetime,
+                        end=resolved.event_record.end_datetime,
+                    )
+                ],
+            )
+
         stored_identity = resolved.identity_row or self.identities.for_event_record(
             db_session, resolved.event_record.id
         )
@@ -484,17 +535,37 @@ class WorkoutOwnedDetailService:
         if stale is not None:
             return self._fail(db_session, upload, stale.reason, stale.detail, now, trace_id)
 
-        outcome = publication.publish(
-            db_session,
-            self.generations,
-            manifest,
-            validated,
-            resolved.event_record,
-            provenance=self._provenance(manifest),
-            now=now,
-        )
+        current_uuid = stored_identity.healthkit_workout_uuid if stored_identity else resolved.event_record.external_id
+        try:
+            outcome = publication.publish(
+                db_session,
+                self.generations,
+                manifest,
+                validated,
+                resolved.event_record,
+                provenance=self._provenance(manifest),
+                now=now,
+                same_workout_uuid=bool(current_uuid and current_uuid == manifest.identity.healthkit_workout_uuid),
+            )
+        except WorkoutClockConflictError:
+            return self._fail(
+                db_session,
+                upload,
+                FailureReason.IDENTITY_CONFLICT,
+                "precise end belongs to another workout",
+                now,
+                trace_id,
+            )
 
         identity_rules.upsert_identity_row(db_session, self.identities, resolved, manifest.identity, data_source, now)
+
+        if revived_record_id is not None and outcome.state != STATE_PUBLISHED:
+            # A restore is never a no-op. Consumers were told this workout's
+            # detail was gone; identical bytes coming back still have to be
+            # announced, or the deletion they already applied would be permanent
+            # and no later upload of the same content would ever correct it. The
+            # generation itself is unchanged - only its availability is news.
+            outcome = replace(outcome, state=STATE_PUBLISHED)
 
         identity_value = identity_rules.identity_key(manifest.identity)
         if outcome.state == STATE_PUBLISHED:
@@ -521,6 +592,13 @@ class WorkoutOwnedDetailService:
         self.uploads.purge_staged_chunks(db_session, upload.id)
 
         db_session.commit()
+
+        if revived_record_id is not None or outcome.parent_clock_changed:
+            # Consumers need the same workout identity with its current dates,
+            # both after a restore and after an exact end-precision refinement.
+            workout_lifecycle.emit_workout_lifecycle_event(
+                db_session, resolved.event_record.id, "updated", restoration=restoration
+            )
 
         self._log(
             "info",
@@ -676,7 +754,16 @@ class WorkoutOwnedDetailService:
         trace_id = uuid4().hex
         candidates = self._candidate_ids(db_session, user_id)
 
-        resolved = identity_rules.resolve(db_session, self.identities, tombstone.identity, candidates)
+        resolved = identity_rules.resolve(
+            db_session,
+            self.identities,
+            tombstone.identity,
+            candidates,
+            # An already-tombstoned workout still has to be reachable: a source
+            # that corrects the deletion time of a workout it already deleted is
+            # sending a correction, not addressing a workout that never existed.
+            include_deleted=True,
+        )
         if isinstance(resolved, identity_rules.IdentityFailure):
             # Never guess which workout to destroy.
             raise UploadRejectedError(409, resolved.reason.value)
@@ -684,6 +771,11 @@ class WorkoutOwnedDetailService:
             return TombstoneResponse(state="not_found")
 
         event_record = resolved.event_record
+        if event_record.deleted_at is not None and event_record.deleted_at == tombstone.deleted_at:
+            # Same deletion, said twice. Stay idempotent: no second outbox row,
+            # no second announcement.
+            return TombstoneResponse(state="not_found")
+
         event_record_id = event_record.id
         published = self.generations.published(db_session, event_record_id)
         identity_value = identity_rules.identity_key(tombstone.identity)
@@ -706,17 +798,33 @@ class WorkoutOwnedDetailService:
                 "root_content_hash": published.root_content_hash if published else None,
                 "identity_hash_prefix": identity_hash_prefix(identity_value, LOG_ID_PREFIX_LENGTH),
                 "deleted_at": tombstone.deleted_at.isoformat(),
-                "schema_version": SCHEMA_VERSION,
             },
         )
 
-        db_session.delete(event_record)
+        # Tombstoned, never destroyed: the id is referenced by everything already
+        # delivered downstream, and a later re-upload of the same source workout
+        # has to land back on it rather than fork a duplicate.
+        external_id = event_record.external_id
+        data_source_id = event_record.data_source_id
+        event_record.deleted_at = tombstone.deleted_at
         db_session.flush()
-        # As upstream's event-record deletes do: the held workout span shrinks to what is left.
-        data_type_coverage_repository.refresh_events(
-            db_session, [(user_id, ProviderName.APPLE.value, EventCategory.WORKOUT.value)]
-        )
+        # A tombstone is a removal as far as coverage is concerned, as upstream's
+        # delete_by_external_id treats a hard delete.
+        record_source = db_session.get(DataSource, data_source_id)
+        if record_source is not None:
+            data_type_coverage_repository.refresh_events(
+                db_session, [(record_source.user_id, str(record_source.provider), EventCategory.WORKOUT.value)]
+            )
         db_session.commit()
+
+        on_workout_deleted(
+            record_id=event_record_id,
+            user_id=user_id,
+            provider="apple",
+            data_source_id=data_source_id,
+            external_id=external_id,
+            deleted_at=tombstone.deleted_at.isoformat(),
+        )
 
         self._log(
             "info",
