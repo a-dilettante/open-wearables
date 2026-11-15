@@ -8,7 +8,9 @@ from uuid import UUID, uuid4
 
 from celery import current_app as celery_app
 from fastapi import HTTPException
+from pydantic import ValidationError
 from redis.exceptions import LockError
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.config import settings
@@ -297,6 +299,12 @@ class GarminPersonalService:
                         break
                     row.status = "unavailable" if error.status_code in {403, 404, 410} else "failed"
                     personal_repository.save_checkpoint(db, row)
+                except SQLAlchemyError:
+                    db.rollback()
+                    row.status, row.error_code = "pending", "database_unavailable"
+                    personal_repository.save_checkpoint(db, row)
+                    result.retry_after = 60
+                    break
                 except Exception as error:
                     db.rollback()
                     row.status, row.error_code = "failed", type(error).__name__
@@ -686,6 +694,30 @@ class GarminPersonalService:
                 row.cursor = cursor
                 personal_repository.save_checkpoint(db, row)
             raise
+        except ValidationError as error:
+            db.rollback()
+            # Retain exact resource identity and safe field diagnostics. Inputs
+            # can contain health data and must never be copied to logs.
+            fields = [
+                {"path": ".".join(str(part) for part in item["loc"]), "code": item["type"]}
+                for item in error.errors(include_input=False, include_url=False)[:20]
+            ]
+            personal_repository.outcome(
+                db, user_id, row.endpoint, row.lane, request_key, "failed", start, end, error_code="ValidationError"
+            )
+            logger.warning(
+                "Garmin Personal record quarantined endpoint=%s resource=%s fields=%s",
+                row.endpoint,
+                request_key,
+                fields,
+            )
+            if endpoint.history_mode != "activity":
+                raise
+            # A detail record is not an endpoint outage. Advance only this exact
+            # resource; its failed outcome and archived bytes remain replayable.
+            row.cursor, row.status, row.error_code = cursor, "pending", None
+            personal_repository.save_checkpoint(db, row)
+            return
         except Exception as error:
             db.rollback()
             personal_repository.outcome(

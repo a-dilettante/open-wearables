@@ -724,3 +724,29 @@ def test_successful_private_file_receipt_exposes_pull_revision_and_exact_targets
     assert result.source_revision == f"garmin-personal:{service_module.NORMALIZER_VERSION}:{'a' * 64}"
     assert result.source_revision_at == now
     assert result.source_activity_ids == ["456"]
+
+
+def test_malformed_activity_detail_is_quarantined_without_latching_endpoint(
+    service: service_module.GarminPersonalService, owner: UUID, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pydantic import BaseModel, ValidationError
+
+    class InvalidDetail(BaseModel):
+        required_count: int
+
+    try:
+        InvalidDetail.model_validate({"required_count": "invalid"})
+    except ValidationError as error:
+        validation_error = error
+    row = checkpoint("activity")
+    service_module.personal_repository.next_activity_id.return_value = "123"
+    client = MagicMock()
+    client.fetch_page.return_value = PersonalPage([{"activityId": "123"}])
+    monkeypatch.setattr(service_module, "personal_client", MagicMock(return_value=client))
+    monkeypatch.setattr(service, "_project_rows", MagicMock(side_effect=validation_error))
+    service._step(MagicMock(), owner, row)
+    assert row.cursor == "123"
+    assert row.status == "pending"
+    outcome = service_module.personal_repository.outcome.call_args
+    assert outcome.args[4:6] == ("123", "failed")
+    assert outcome.kwargs["error_code"] == "ValidationError"
