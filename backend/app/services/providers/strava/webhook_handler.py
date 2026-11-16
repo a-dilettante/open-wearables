@@ -9,6 +9,8 @@ Authenticity
   Strava does not sign webhook events — no signature header is sent with an
   event POST. Authenticity rests on the challenge handshake below: only a
   server holding the verify token could have registered this callback URL.
+  Circle fork: ``handle()`` also drops a POST whose ``subscription_id`` is not
+  our push subscription (``webhook_authenticity``), before anything else runs.
 
 Challenge verification
 -----------------------
@@ -46,6 +48,7 @@ from app.repositories import UserConnectionRepository
 from app.schemas.providers.strava import ActivityJSON as StravaActivityJSON
 from app.schemas.providers.strava import StravaWebhookEvent
 from app.services.event_record_service import event_record_service
+from app.services.providers.strava import webhook_authenticity
 from app.services.providers.strava.workouts import StravaWorkouts
 from app.services.providers.templates.base_webhook_handler import BaseWebhookHandler
 from app.services.raw_payload_storage import store_raw_payload
@@ -68,6 +71,12 @@ class StravaWebhookHandler(BaseWebhookHandler):
     # ------------------------------------------------------------------
     # BaseWebhookHandler interface
     # ------------------------------------------------------------------
+
+    def handle(self, request: Request, body: bytes, db: DbSession) -> dict[str, Any]:
+        # Circle fork: a delivery for another subscription is answered 200 and goes no further.
+        if (rejected := webhook_authenticity.screen_delivery(body)) is not None:
+            return rejected
+        return super().handle(request, body, db)
 
     def verify_signature(self, request: Request, body: bytes) -> bool:
         """Accept the event: Strava does not sign webhook deliveries.

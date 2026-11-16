@@ -56,3 +56,41 @@ Strava material only through receipts that expire:
 - **Connection provenance.** Every Strava workout records the connection that imported it (the
   refresh refuses one without), and `user_connection.authorization_version` fences an in-flight
   refresh against a reconnect or revocation.
+
+## Webhook subscription check
+
+Strava signs no webhook delivery, so the fork checks the one thing only Strava and OW know: the
+`subscription_id` of the app's push subscription (Strava allows one per app). Set it as
+`STRAVA_WEBHOOK_SUBSCRIPTION_ID`; read it from `GET /api/v1/providers/strava/webhooks/subscriptions`
+(the `id` field). OW never asks Strava for it at request time. A blank value counts as unset; anything
+other than a positive whole number (`0`, `-5`, `42.0`) stops OW from starting.
+
+Re-registering the subscription (`POST /api/v1/providers/strava/webhooks/subscriptions` with a new
+callback URL, or at Strava) gives it a new id: update `STRAVA_WEBHOOK_SUBSCRIPTION_ID` straight away,
+or every genuine delivery is answered `200` and dropped. Watch for `webhook_delivery_rejected` with
+`reason=subscription_mismatch`. The register call returns the new id and logs it as
+`strava_webhook_subscription_created`.
+
+`StravaWebhookHandler.handle` calls `screen_delivery` in
+`backend/app/services/providers/strava/webhook_authenticity.py` before anything else, on the raw
+JSON body (before schema coercion, raw-payload storage, the Celery hand-off, and so before any
+connection lookup, fetch, delete or deauthorize). It covers `/providers/strava/webhooks`,
+`/strava/webhooks` and the deprecated `/strava/webhook` path alike.
+
+| Setting | Event | Accepted when |
+|---------|-------|---------------|
+| set | any | `subscription_id` is a JSON integer equal to the setting. A numeric string, a float (`42.0`), a bool, null or a missing key is rejected. |
+| not set | activity `delete`, athlete `delete` (deauthorize) | never: fails closed |
+| not set | activity `create` / `update`, anything else | always, with one warning per process (`webhook_subscription_unconfigured`) |
+
+Unset is deliberately half-open: a forged create or update can only make OW fetch the claimed
+activity with that athlete's own token, so a missing setting at cutover does not drop every
+Strava event, while a forged delete or deauthorize cannot run. Set it to close the rest.
+
+A rejected delivery is answered `200` with the same body as an accepted one (`{"status":
+"accepted"}`), so Strava does not retry a misrouted genuine delivery into a storm and a forger
+cannot probe for the id. It is logged once as `webhook_delivery_rejected` with `event_kind`,
+`reason` (`subscription_mismatch`, `subscription_missing`, `subscription_not_integer`,
+`subscription_unconfigured_destructive`) and `subscription_configured`; never the payload, owner
+id, object id or either subscription id. A body that is not a JSON object still gets upstream's
+`400`. The `GET` `hub.challenge` handshake is unchanged.

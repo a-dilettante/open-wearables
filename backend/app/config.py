@@ -246,6 +246,10 @@ class Settings(BaseSettings):
     strava_default_scope: str = "activity:read_all,profile:read_all"
     strava_webhook_verify_token: SecretStr | None = None
     strava_webhook_signature_tolerance_seconds: int = Field(300, ge=0)
+    # Circle fork: id of our Strava push subscription (Strava allows one per app). A webhook POST
+    # carrying another subscription_id is dropped; unset, delete/deauthorize events are dropped too.
+    # See services/providers/strava/webhook_authenticity.py.
+    strava_webhook_subscription_id: int | None = Field(None, gt=0)
     # Strava API max is 200 activities per page
     strava_events_per_page: int = 200
 
@@ -440,6 +444,21 @@ class Settings(BaseSettings):
 
         # This should never be reached given the type annotation, but ensures type safety
         raise ValueError(f"Unexpected type for cors_origins: {type(v)}")
+
+    @field_validator("strava_webhook_subscription_id", mode="before")
+    @classmethod
+    def _parse_strava_webhook_subscription_id(cls, v: Any) -> Any:
+        """Circle fork: blank means unset; otherwise only plain digits (no "42.0", no float)."""
+        if isinstance(v, float):
+            raise ValueError("STRAVA_WEBHOOK_SUBSCRIPTION_ID must be an integer")
+        if not isinstance(v, str):
+            return v
+        stripped = v.strip()
+        if not stripped:
+            return None
+        if not stripped.isascii() or not stripped.isdigit():
+            raise ValueError("STRAVA_WEBHOOK_SUBSCRIPTION_ID must be a positive integer")
+        return int(stripped)
 
     @field_validator("log_format", mode="before")
     @classmethod
