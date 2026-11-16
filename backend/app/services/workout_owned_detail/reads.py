@@ -1199,6 +1199,13 @@ def _first_set(*values: Decimal | None) -> float | None:
     return next((float(value) for value in values if value is not None), None)
 
 
+def _zero_as_unset(value: float | None) -> float | None:
+    """The 0.10 fork's served rule for the non-Strava, non-Garmin summary's calories, distance and elevation
+    gain: a zero total is served as null. A provider's 0 kcal still wins over the workout's own energy in
+    ``_first_set`` and is then served as null, as 0.10 served its stored 0."""
+    return value or None
+
+
 def strava_receipt_calories(calories: float | None, kilojoules: float | None) -> float | None:
     """Calories as upstream's Strava import takes them: ``calories`` when positive, else ``kilojoules`` 1:1
     as kcal (the ~25 % efficiency of human work cancels the unit factor), else none."""
@@ -1279,14 +1286,16 @@ def _workout_summary(db_session: DbSession, resolved: ResolvedOwnedDetail) -> Wo
         zone_offset=record.zone_offset,
         duration_seconds=record.duration_seconds,
         source=parts.source,
-        calories_kcal=_first_set(
-            stats.get("provider_energy"), details.energy_burned if details else None, stats.get("own_energy")
+        calories_kcal=_zero_as_unset(
+            _first_set(
+                stats.get("provider_energy"), details.energy_burned if details else None, stats.get("own_energy")
+            )
         ),
-        distance_meters=as_float(stats.get("distance")),
+        distance_meters=_zero_as_unset(as_float(stats.get("distance"))),
         avg_heart_rate_bpm=parts.avg_heart_rate_bpm,
         max_heart_rate_bpm=as_int(stats.get("heart_rate_max")),
         avg_pace_sec_per_km=None,
-        elevation_gain_meters=as_float(stats.get("total_elevation_gain")),
+        elevation_gain_meters=_zero_as_unset(as_float(stats.get("total_elevation_gain"))),
     )
 
 

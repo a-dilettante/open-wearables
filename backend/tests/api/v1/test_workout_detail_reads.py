@@ -239,6 +239,37 @@ class TestDetail:
         assert aggregates["steps_count"] is None
         assert aggregates["average_speed"] is None
 
+    def test_summary_serves_zero_calories_distance_and_elevation_gain_as_null(
+        self, uploads: UploadApi, reads: ReadApi, db: Session
+    ) -> None:
+        """The 0.10 fork served a zero total for these three as null; max heart rate keeps its stored value."""
+        published = uploads.publish("upload-summary-002", build_upload(heart_rate_chunks=_hr()))
+        assert published.json()["state"] == "published"
+        workout_id = _workout_id(db)
+        EventRecordDetailRepository(EventRecordDetail).bulk_create(
+            db,
+            [
+                EventRecordDetailCreate(
+                    record_id=workout_id,
+                    distance=Decimal("0"),
+                    energy_burned=Decimal("0"),
+                    energy_series=SeriesType.active_energy,
+                    heart_rate_max=171,
+                    total_elevation_gain=Decimal("0"),
+                )
+            ],
+            EventCategory.WORKOUT,
+        )
+        db.flush()
+
+        aggregates = reads.detail(workout_id).json()["aggregates"]
+
+        assert aggregates["source"]["provider"] == "apple"
+        assert aggregates["calories_kcal"] is None
+        assert aggregates["distance_meters"] is None
+        assert aggregates["elevation_gain_meters"] is None
+        assert aggregates["max_heart_rate_bpm"] == 171
+
     def test_families_report_counts_without_any_points(self, uploads: UploadApi, reads: ReadApi, db: Session) -> None:
         upload = build_upload(
             heart_rate_chunks=_hr(),
