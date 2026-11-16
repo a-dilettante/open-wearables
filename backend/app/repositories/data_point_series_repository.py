@@ -61,7 +61,7 @@ from app.repositories.repositories import (
     utc_bucket_start,
 )
 from app.repositories.series_aggregate_repository import LOCAL_DAY
-from app.repositories.strava_served_reads import exclude_unreceipted_strava_source
+from app.repositories.strava_served_reads import exclude_unreceipted_strava_source, strava_excluded_sql
 from app.schemas.data_type_coverage import CoverageSpan
 from app.schemas.enums import (
     BUCKET_SIZES,
@@ -1132,6 +1132,8 @@ class DataPointSeriesRepository(
                 AND dps.series_type_definition_id = :hr_type_id
                 AND dps.recorded_at >= ww.start_time
                 AND dps.recorded_at < ww.end_time
+            -- Circle fork: Strava retention masking (defence in depth; callers pass no Strava records)
+            JOIN data_source ds ON ds.id = dps.data_source_id AND {strava_excluded_sql("ds")}
             GROUP BY ww.record_id, ww.is_own
         """)
 

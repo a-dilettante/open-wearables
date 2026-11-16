@@ -12,7 +12,7 @@ from logging import getLogger
 from sqlalchemy.orm import Session
 
 from app.models import DataSource, EventRecord, SeriesSample, User
-from app.repositories.data_point_series_repository import DataPointSeriesRepository
+from app.repositories.data_point_series_repository import DataPointSeriesRepository, WorkoutWindow
 from app.repositories.event_record_repository import EventRecordRepository
 from app.schemas.enums import ProviderName, Resolution, SeriesType, TimelineBucket, WorkoutType
 from app.schemas.model_crud.activities import EventRecordQueryParams
@@ -147,6 +147,31 @@ def test_bucketed_and_priority_series_reads_exclude_strava(db: Session) -> None:
     assert {sample.data_source.id for sample in buckets} == {apple.id}
     assert set(winners.values()) == {apple.id}
     assert strava_only == ([], False)
+
+
+def test_workout_window_heart_rate_average_never_uses_strava_samples(db: Session) -> None:
+    """Defence in depth: ingest never writes Strava heart-rate samples, but if any exist they stay out,
+    whether they are the workout's own samples or a fallback source's."""
+    user = UserFactory()
+    apple, strava = _sources(user)
+    watch = DataSourceFactory(user=user, provider=ProviderName.APPLE)
+    for minute in range(3):
+        DataPointSeriesFactory(data_source=strava, recorded_at=_START + timedelta(minutes=minute), value=150)
+    DataPointSeriesFactory(data_source=apple, recorded_at=_START + timedelta(minutes=30), value=120)
+    apple_run, strava_ride, watch_run = (
+        EventRecordFactory(data_source=source, start_datetime=_START) for source in (apple, strava, watch)
+    )
+    db.flush()
+    hour, ten_minutes = _START + timedelta(hours=1), _START + timedelta(minutes=10)
+    windows = [
+        WorkoutWindow(apple_run.id, apple.id, _START, hour),
+        WorkoutWindow(strava_ride.id, strava.id, _START, hour),
+        WorkoutWindow(watch_run.id, watch.id, _START, ten_minutes, fallback_source_ids=(strava.id,)),
+    ]
+
+    averages = DataPointSeriesRepository(SeriesSample).get_avg_hr_for_workout_batch(db, windows)
+
+    assert averages == {apple_run.id: 120}
 
 
 def test_activity_summaries_add_workout_only_days_for_served_workouts_not_strava(db: Session) -> None:
