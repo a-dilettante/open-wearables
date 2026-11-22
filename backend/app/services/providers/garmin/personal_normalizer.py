@@ -60,10 +60,15 @@ from app.services.workout_owned_detail.garmin_publication import (
     recorder_entries,
     validate_numeric_recorder_repair,
 )
+from app.services.workout_statistics_rewrite import clear_omitted_statistics, remirror_stored_statistics
 from app.utils.dates import offset_to_iso
 from app.utils.garmin_original import MAX_ARCHIVE_MEMBERS, MAX_EXTRACTED_BYTES, iter_personal_fit_files
 
 NORMALIZER_VERSION = "4"
+ACTIVITY_SUMMARY_NORMALIZER_VERSION = "5"
+
+# The Personal endpoints whose activity response is the whole workout (the search list is a partial DTO).
+_FULL_ACTIVITY_ENDPOINTS = frozenset({"activity"})
 
 
 @dataclass
@@ -177,6 +182,22 @@ def _score(
         )
 
 
+def _activity_zone_offset(start: datetime, local_start: JsonValue) -> str | None:
+    """Derive Garmin's reported offset from the two clocks for one instant."""
+    if not isinstance(local_start, str) or len(local_start) <= 10:
+        return None
+    try:
+        wall_time = datetime.fromisoformat(local_start)
+    except ValueError:
+        return None
+    offset_seconds = (wall_time.replace(tzinfo=None) - start.replace(tzinfo=None)).total_seconds()
+    if abs(offset_seconds) > 14 * 3600 or offset_seconds % 60:
+        return None
+    if wall_time.tzinfo is not None and wall_time.utcoffset() != timedelta(seconds=offset_seconds):
+        return None
+    return offset_to_iso(int(offset_seconds))
+
+
 def _activity(out: PersonalProjection, user_id: UUID, item: dict[str, JsonValue]) -> None:
     # Parent totals repeat their child sports. Keep the parent in the archive,
     # and normalize the child legs so training load never counts both.
@@ -207,6 +228,7 @@ def _activity(out: PersonalProjection, user_id: UUID, item: dict[str, JsonValue]
         device_model=device_name,
         start_datetime=start,
         end_datetime=end,
+        zone_offset=_activity_zone_offset(start, summary.get("startTimeLocal")),
         duration_seconds=int(duration),
     )
     out.records.append(record)
@@ -658,6 +680,8 @@ def normalize_personal_page(db: DbSession, user_id: UUID, endpoint_key: str, rec
             record.source_name = previous.source_name
             if endpoint_key in {"activity", "activities"} and record.start_datetime == previous.start_datetime:
                 record.end_datetime = previous.end_datetime
+                if record.zone_offset is None:
+                    record.zone_offset = previous.zone_offset
             if record.id in details_by_id:
                 detail = details_by_id[record.id]
                 old_detail = detail_repo.get_by_record_id(db, previous.id, EventCategory.WORKOUT)
@@ -682,12 +706,25 @@ def normalize_personal_page(db: DbSession, user_id: UUID, endpoint_key: str, rec
             ]
             if not remapped:
                 continue
-            # The repository's upsert mirrors workout statistics into event_record_aggregate, corrections included.
+            rewritten = (
+                [detail for detail in remapped if detail.record_id in existing] if kind == EventCategory.WORKOUT else []
+            )
+            # The activity detail response is the whole workout, as 0.10's overwriting upsert treated it: a
+            # statistic it no longer reports is gone. The search list's DTO is partial (no minHR, other cadence
+            # keys), so a list page merges into the stored row and never nulls what only the detail carries.
+            cleared = clear_omitted_statistics(db, rewritten) if endpoint_key in _FULL_ACTIVITY_ENDPOINTS else set()
             # A re-poll repeats every record, so only new records and real corrections are announced.
             changed = detail_repo.bulk_create(db, remapped, detail_type=kind)
+            # The aggregate upsert keeps the greatest max and least min across writes; rebuilt from the stored row,
+            # a max or min either endpoint corrects is served as corrected.
+            remirror_stored_statistics(
+                db, detail_repo, {detail.record_id for detail in rewritten}, WORKOUT_ENERGY_SERIES
+            )
             announce_after_commit(
                 db,
-                collect_announcements(db, remapped, existing_ids=existing, changed_ids=updated | changed, revived={}),
+                collect_announcements(
+                    db, remapped, existing_ids=existing, changed_ids=updated | cleared | changed, revived={}
+                ),
             )
         counts += WriteCounts(len(upsert.inserted_ids), len(upsert.updated_ids))
     if projection.meals:

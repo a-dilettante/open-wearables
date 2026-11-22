@@ -13,20 +13,17 @@ samples and sleep, because the SDK has already advanced its anchors and never se
 
 from collections.abc import Callable, Iterable
 from logging import Logger
-from typing import NamedTuple, cast
+from typing import NamedTuple
 from uuid import UUID
 
-from sqlalchemy import Table, delete, or_, update
-
-from app.constants.series_types.workout_detail_stats import WORKOUT_DETAIL_STATS
 from app.database import DbSession
-from app.models import EventRecordAggregate, WorkoutDetails
 from app.repositories.event_record_identity_repository import EventRecordUpsertResult
-from app.schemas.enums import ComputedBy, EventCategory
+from app.schemas.enums import EventCategory
 from app.schemas.model_crud.activities import EventRecordCreate, EventRecordDetailCreate, TimeSeriesSampleCreate
 from app.services.event_record_service import EventRecordService
 from app.services.timeseries_service import TimeSeriesService
 from app.services.workout_lifecycle import WorkoutAnnouncement, announce_after_commit, collect_announcements
+from app.services.workout_statistics_rewrite import replace_workout_statistics
 from app.utils.structured_logging import log_structured
 
 type WorkoutBundle = tuple[EventRecordCreate, EventRecordDetailCreate, list[TimeSeriesSampleCreate]]
@@ -40,9 +37,6 @@ class WorkoutSaveResult(NamedTuple):
     types: frozenset[str]
     announcements: tuple[WorkoutAnnouncement, ...] = ()
 
-
-# The workout_details statistic columns a HealthKit rewrite replaces whole.
-_STAT_COLUMNS = frozenset({*WORKOUT_DETAIL_STATS, "energy_burned"})
 
 NOTHING_SAVED = WorkoutSaveResult(0, 0, 0, 0, frozenset())
 
@@ -83,51 +77,6 @@ def _samples_on_persisted_ids(
     return samples
 
 
-def _clear_provider_session_values(db_session: DbSession, record_ids: set[UUID]) -> None:
-    """Drop the provider statistics an existing workout holds before its new version writes its own.
-
-    ``event_record_aggregate`` merges writes (and accumulates min/max across them), which is right for
-    one version arriving in pieces and wrong for a HealthKit rewrite: a corrected, lower max heart rate
-    would never replace the old one. The SDK sends every workout whole, so the new version's detail
-    and statistics are the complete provider truth. Our own (``open_wearables``) rows stay for the rollup.
-    """
-    if not record_ids:
-        return
-    db_session.execute(
-        delete(EventRecordAggregate).where(
-            EventRecordAggregate.record_id.in_(record_ids),
-            EventRecordAggregate.computed_by == ComputedBy.PROVIDER,
-        )
-    )
-
-
-def _clear_omitted_statistics(db_session: DbSession, details: list[EventRecordDetailCreate]) -> set[UUID]:
-    """Null the statistic columns a rewritten workout no longer reports; returns the records this changed.
-
-    0.11's detail upsert keeps a stored value the write does not carry (Garmin sends one workout from
-    several endpoints). A HealthKit rewrite is the whole workout, so a statistic it leaves out is gone:
-    left in place, ``workout_details`` would keep a value whose aggregate row was just cleared, the list
-    would fall back to it for calories, and a later lifecycle event would announce it.
-    """
-    table = cast(Table, WorkoutDetails.__table__)
-    by_omitted: dict[frozenset[str], list[UUID]] = {}
-    for detail in details:
-        omitted = frozenset(column for column in _STAT_COLUMNS if getattr(detail, column, None) is None)
-        if omitted:
-            by_omitted.setdefault(omitted, []).append(detail.record_id)
-    cleared: set[UUID] = set()
-    for omitted, record_ids in by_omitted.items():
-        columns = sorted(omitted)
-        result = db_session.execute(
-            update(table)
-            .where(table.c.record_id.in_(record_ids), or_(*[table.c[column].is_not(None) for column in columns]))
-            .values(dict.fromkeys(columns))
-            .returning(table.c.record_id)
-        )
-        cleared.update(row[0] for row in result.fetchall())
-    return cleared
-
-
 def save_workouts(
     db_session: DbSession,
     bundles: list[WorkoutBundle],
@@ -148,8 +97,8 @@ def save_workouts(
     details = _details_on_persisted_ids(bundles, upsert)
     existing_ids = {*upsert.updated_ids, *upsert.unchanged_ids}
     rewritten = [detail for detail in details if detail.record_id in existing_ids]
-    _clear_provider_session_values(db_session, {detail.record_id for detail in rewritten})
-    cleared_ids = _clear_omitted_statistics(db_session, rewritten)
+    # A HealthKit rewrite is the whole workout: its statistics replace the stored ones, not merge with them.
+    cleared_ids = replace_workout_statistics(db_session, rewritten)
     # Through the detail repository, so every write - an update included - reaches event_record_aggregate.
     changed_detail_ids = event_records.event_record_detail_repo.bulk_create(
         db_session, details, detail_type=EventCategory.WORKOUT

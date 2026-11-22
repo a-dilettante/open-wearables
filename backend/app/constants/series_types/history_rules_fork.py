@@ -6,7 +6,8 @@ The fork stored SDK workout statistics with ``sample_kind = 'summary'``, the wor
 ``recorded_at``, as that workout's session value.
 
 The fork's Garmin Personal path wrote each day value as a ``sample_kind = 'summary'`` row at noon UTC of
-Garmin's ``calendarDate`` (fitness age at 00:00 UTC of its date), ``zone_offset`` NULL and
+Garmin's ``calendarDate`` (fitness age at the ``lastUpdated`` instant Garmin reports — 00:00 UTC in every live
+row on 15 Nov 2026, but a real instant, so its UTC date could differ from Garmin's own date), ``zone_offset`` NULL and
 ``external_id = 'personal:<series>:<instant>'``. Upstream's Garmin rules already move its dailies,
 ``resting_heart_rate`` and ``garmin_fitness_age`` to the right day; its nightly-HRV rule wants an id without
 ``:``, and it has no Garmin rule for hydration, respiratory rate or the daily SpO2 average. The Personal rule

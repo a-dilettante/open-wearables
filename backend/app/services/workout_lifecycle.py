@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 from uuid import UUID
 
 from sqlalchemy import event as sa_event
+from sqlalchemy.orm import SessionTransaction
 
 from app.database import DbSession
 from app.models import DataSource, EventRecord
@@ -79,18 +80,89 @@ def collect_announcements(
     return announcements
 
 
+@dataclass(frozen=True)
+class _PendingAnnouncements:
+    """Announcements written in ``holder`` (the innermost transaction then), due when ``root`` commits."""
+
+    root: SessionTransaction
+    holder: SessionTransaction
+    announcements: tuple[WorkoutAnnouncement, ...]
+    sync: dict[str, str] | None
+
+
+# Session.info key of the session's pending announcements; the listeners below are registered once per session.
+_PENDING_KEY = "circle_fork_pending_workout_announcements"
+
+
+def _holds(transaction: SessionTransaction | None, rolled_back: SessionTransaction) -> bool:
+    """Whether ``rolled_back`` is ``transaction`` or one of the transactions it is nested in."""
+    while transaction is not None:
+        if transaction is rolled_back:
+            return True
+        transaction = transaction.parent
+    return False
+
+
+def _pending(session: DbSession) -> list[_PendingAnnouncements]:
+    return session.info.get(_PENDING_KEY, [])
+
+
+def _keep(session: DbSession, kept: list[_PendingAnnouncements]) -> None:
+    session.info[_PENDING_KEY] = kept
+
+
+def _on_commit(session: DbSession) -> None:
+    # SQLAlchemy also dispatches after_commit when a SAVEPOINT is released; only the root commit makes writes stand.
+    if session.in_nested_transaction() or not _pending(session):
+        return
+    root = session.get_transaction()
+    due = [batch for batch in _pending(session) if batch.root is root]
+    _keep(session, [batch for batch in _pending(session) if batch.root is not root])
+    for batch in due:
+        for item in batch.announcements:
+            event_record_service._emit_event_record_webhook(
+                item.record, item.data_source, item.detail, batch.sync, item.action, item.restoration
+            )
+
+
+def _on_rollback(session: DbSession, previous_transaction: SessionTransaction) -> None:
+    _keep(session, [batch for batch in _pending(session) if not _holds(batch.holder, previous_transaction)])
+
+
+def _on_transaction_end(session: DbSession, transaction: SessionTransaction) -> None:
+    # The root ended without committing them (a rollback, Session.close()): its announcements are void.
+    if transaction.parent is None and _pending(session):
+        _keep(session, [batch for batch in _pending(session) if batch.root is not transaction])
+
+
+def _listen_once_per_session(session: DbSession) -> None:
+    if sa_event.contains(session, "after_commit", _on_commit):
+        return
+    sa_event.listen(session, "after_commit", _on_commit)
+    sa_event.listen(session, "after_soft_rollback", _on_rollback)
+    sa_event.listen(session, "after_transaction_end", _on_transaction_end)
+
+
 def announce_after_commit(db_session: DbSession, announcements: list[WorkoutAnnouncement]) -> None:
-    """Dispatch the announcements once the session's transaction commits."""
+    """Dispatch the announcements once the root transaction holding their writes commits; never otherwise.
+
+    SQLAlchemy dispatches ``after_commit`` for a SAVEPOINT release too, and a bare listener outlives a rollback:
+    a caller that rolls the writes back and then commits its own bookkeeping on the same session (the Garmin
+    Personal step records a failed outcome) would announce workouts that no longer exist. So a batch is sent
+    only by the commit of the root transaction it was written in, and dropped when the transaction it was
+    written in (the innermost savepoint then, or one it is nested in) rolls back, or when that root ends any
+    other way. A sibling savepoint rolling back leaves it standing. Three listeners per session, whatever the
+    number of batches; a batch leaves ``Session.info`` as soon as it is sent or dropped.
+    """
     if not announcements:
         return
-    sync = current_sync_payload()
-
-    @sa_event.listens_for(db_session, "after_commit", once=True)
-    def _dispatch_workout_announcements(session: DbSession) -> None:  # noqa: ARG001
-        for item in announcements:
-            event_record_service._emit_event_record_webhook(
-                item.record, item.data_source, item.detail, sync, item.action, item.restoration
-            )
+    root = db_session.get_transaction()
+    if root is None:
+        raise RuntimeError("Workout announcements must be registered inside the transaction that wrote them")
+    holder = db_session.get_nested_transaction() or root
+    _listen_once_per_session(db_session)
+    batch = _PendingAnnouncements(root, holder, tuple(announcements), current_sync_payload())
+    _keep(db_session, [*_pending(db_session), batch])
 
 
 def emit_workout_lifecycle_event(

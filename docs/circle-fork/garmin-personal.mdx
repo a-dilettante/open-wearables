@@ -118,10 +118,19 @@ in the private archive only.
   rate and the daily SpO2 average (`sample_kind = 'summary' AND external_id LIKE 'personal:%'`, UTC date of
   the stamp). Continuous per-reading rows are not touched.
 - **Workout summaries** go through `EventRecordDetailRepository.bulk_create`, which mirrors them into
-  `event_record_aggregate` on every write, a re-poll's corrections included, so `/events/workouts` serves
-  distance, heart rate, elevation gain and calories (`energy_series = total_energy`, as upstream's Garmin).
+  `event_record_aggregate`, so `/events/workouts` serves distance, heart rate, elevation gain and calories
+  (`energy_series = total_energy`, as upstream's Garmin). The `activity` (detail) response is the whole
+  workout, as 0.10's overwriting detail upsert treated it: the statistic columns it omits are nulled. The
+  `activities` search list is a partial DTO (no `minHR`, its own cadence keys), so a list page merges into the
+  stored row instead. Either way the workout's provider aggregate rows are then rebuilt from the stored row
+  (`services/workout_statistics_rewrite.py`; the SDK rewrite path shares its helpers), so a max corrected
+  downward or a min corrected upward by either endpoint is served, and a list poll never drops what only the
+  detail carries. `/detail` serves a Garmin workout from its generation's recorder snapshot, which the
+  `activity` / `activity_workouts` projection rebuilds.
   The FIT pass patches only `segments`, `hr_zones` and `power_zones`, none of which is a mirrored statistic.
-  A re-poll announces only new workouts and real corrections (see [webhooks](webhooks.mdx)).
+  A re-poll announces only new workouts and real corrections (see [webhooks](webhooks.mdx)), and only when
+  the root transaction that wrote them commits (not at a SAVEPOINT release): a projection rolled back after its
+  page was written announces nothing.
 
 ### Projection receipts and local replay
 
