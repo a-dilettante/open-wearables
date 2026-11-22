@@ -10,7 +10,7 @@ from zipfile import ZipFile
 
 import httpx
 import pytest
-
+from app.models import DataSource, EventRecord
 from app.repositories.data_point_series_repository import WriteCounts
 from app.schemas.enums import SeriesType
 from app.schemas.model_crud.activities import TimeSeriesSampleCreate
@@ -26,8 +26,14 @@ from app.services.providers.garmin.personal_client import (
 from app.services.providers.garmin.personal_normalizer import (
     build_personal_projection,
     extract_personal_fit_files,
+    normalize_personal_page,
     personal_fit_legs,
 )
+from pydantic import JsonValue
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from tests.factories import UserFactory
 
 
 def test_catalogue_covers_every_published_get_once() -> None:
@@ -118,6 +124,61 @@ def test_activity_detail_preserves_metric_values_and_utc_without_double_counting
     assert projection.workout_details[0].average_watts == 220
     payload["isMultiSportParent"] = True
     assert not build_personal_projection(uuid4(), "activity", [payload]).records
+
+
+@pytest.mark.parametrize("endpoint", ["activities", "activity"])
+@pytest.mark.parametrize(
+    ("local", "offset"),
+    [
+        ("2025-01-02T01:30:00", "+00:00"),
+        ("2025-01-01T20:30:00", "-05:00"),
+        ("2025-01-02T07:00:00", "+05:30"),
+        ("2025-01-02T01:30:00+03:00", None),
+        ("2025-01-02", None),
+        ("2025-01-03T01:30:00", None),
+        (None, None),
+    ],
+)
+def test_activity_pairs_garmin_local_and_utc_clocks(endpoint: str, local: str | None, offset: str | None) -> None:
+    summary = {
+        "startTimeGMT": "2025-01-02T01:30:00",
+        "startTimeLocal": local,
+        "duration": 3600,
+    }
+    payload: dict[str, JsonValue] = {"activityId": 123}
+    if endpoint == "activity":
+        payload["summaryDTO"] = summary
+    else:
+        payload.update(summary)
+    record = build_personal_projection(uuid4(), endpoint, [payload]).records[0]
+    assert record.start_datetime == datetime(2025, 1, 2, 1, 30, tzinfo=timezone.utc)
+    assert record.zone_offset == offset
+
+
+def test_activity_replay_repairs_offset_in_place_and_keeps_it_on_sparse_update(db: Session) -> None:
+    user = UserFactory()
+    payload: dict[str, JsonValue] = {
+        "activityId": 123,
+        "startTimeGMT": "2025-01-02T01:30:00",
+        "duration": 3600,
+    }
+    recordings = (
+        select(EventRecord).join(DataSource).where(DataSource.user_id == user.id, EventRecord.external_id == "123")
+    )
+
+    normalize_personal_page(db, user.id, "activities", [payload])
+    original = db.scalars(recordings).one()
+    original_id = original.id
+    assert original.zone_offset is None
+
+    with_local_start = {**payload, "startTimeLocal": "2025-01-02T01:30:00"}
+    normalize_personal_page(db, user.id, "activities", [with_local_start])
+    normalize_personal_page(db, user.id, "activities", [with_local_start])
+    normalize_personal_page(db, user.id, "activities", [payload])
+
+    repaired = db.scalars(recordings.execution_options(populate_existing=True)).one()
+    assert repaired.id == original_id
+    assert repaired.zone_offset == "+00:00"
 
 
 def test_weight_kg_and_negative_missing_sensor_values() -> None:

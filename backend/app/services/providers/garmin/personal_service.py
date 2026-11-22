@@ -39,6 +39,7 @@ from app.services.providers.garmin.personal_client import (
 )
 from app.services.providers.garmin.personal_errors import UnsupportedPersonalOriginalError
 from app.services.providers.garmin.personal_normalizer import (
+    ACTIVITY_SUMMARY_NORMALIZER_VERSION,
     NORMALIZER_VERSION,
     normalize_personal_fit,
     normalize_personal_page,
@@ -343,6 +344,9 @@ class GarminPersonalService:
         *,
         parse_timeout_seconds: float = 30,
     ) -> int:
+        projection_version = (
+            ACTIVITY_SUMMARY_NORMALIZER_VERSION if endpoint in {"activities", "activity"} else NORMALIZER_VERSION
+        )
         pending = []
         for row in rows:
             receipt = personal_repository.projection_receipt(row)
@@ -351,7 +355,7 @@ class GarminPersonalService:
                 or not receipt.source_activity_ids
                 or receipt.input_fingerprint != personal_original_input_fingerprint(db, user_id, row)
             )
-            if stale or personal_repository.needs_projection(row, NORMALIZER_VERSION):
+            if stale or personal_repository.needs_projection(row, projection_version):
                 pending.append(row)
         if not pending:
             return 0
@@ -373,7 +377,7 @@ class GarminPersonalService:
                 personal_repository.mark_projected(
                     db,
                     [row],
-                    NORMALIZER_VERSION,
+                    projection_version,
                     source_activity_ids=targets,
                     input_fingerprint=personal_original_input_fingerprint(db, user_id, row),
                 )
@@ -388,7 +392,7 @@ class GarminPersonalService:
                 refresh_personal_activity_generations(
                     db, user_id, [str(row.activity_id) for row in pending if row.activity_id]
                 )
-            personal_repository.mark_projected(db, pending, NORMALIZER_VERSION)
+            personal_repository.mark_projected(db, pending, projection_version)
         return len(pending)
 
     def replay_saved_files(
