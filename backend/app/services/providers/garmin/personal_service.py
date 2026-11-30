@@ -271,10 +271,14 @@ class GarminPersonalService:
                 except GarminPersonalError as error:
                     db.rollback()
                     row.error_code = f"http_{error.status_code}"
-                    if (error.status_code == 429 or error.status_code >= 500) and self._live_window_superseded(row):
-                        # Retrying a past live window keeps the chain alive, and a
-                        # running chain never rolls the other endpoints forward.
-                        # The next poll re-arms this endpoint on a fresh window.
+                    is_server_error = error.status_code >= 500
+                    is_throttled = error.status_code == 429
+                    if row.lane == "live" and (is_server_error or (is_throttled and self._live_window_superseded(row))):
+                        # Retrying keeps the chain alive, and a running chain never
+                        # starts the next live pass, so new activities wait behind
+                        # one failing endpoint. Skip it for this pass instead: the
+                        # next poll re-arms it. A throttle covers the whole account,
+                        # so it still waits unless its window is already past.
                         row.status = "failed"
                         personal_repository.save_checkpoint(db, row)
                         continue

@@ -185,13 +185,36 @@ def test_outage_on_superseded_live_window_ends_chain_so_other_endpoints_roll_for
     assert not result.pending
 
 
-def test_outage_on_current_live_window_keeps_retrying(
+def test_server_error_on_current_live_window_skips_endpoint_so_the_next_poll_refetches(
+    service: service_module.GarminPersonalService, owner: UUID, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # One endpoint failing all day must not hold the live chain open, or new
+    # activities wait behind it until the window rolls over at midnight UTC.
+    today = datetime.now(timezone.utc).date()
+    stuck = checkpoint("nutrition", lane="live", next_date=today, end_date=today)
+    sleep = checkpoint("sleep", lane="live", next_date=today, end_date=today)
+    service_module.personal_repository.checkpoints.return_value = [stuck, sleep]
+
+    def step(_db: Any, _user_id: UUID, row: SimpleNamespace) -> None:
+        if row.endpoint == "nutrition":
+            raise GarminPersonalError(500)
+        row.status = "complete"
+
+    monkeypatch.setattr(service, "_step", MagicMock(side_effect=step))
+    result = service.run_batch(MagicMock(), owner, False)
+    assert stuck.status == "failed"
+    assert stuck.error_code == "http_500"
+    assert sleep.status == "complete"
+    assert not result.pending
+
+
+def test_throttle_on_current_live_window_keeps_retrying(
     service: service_module.GarminPersonalService, owner: UUID, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     today = datetime.now(timezone.utc).date()
     row = checkpoint("nutrition", lane="live", next_date=today, end_date=today)
     service_module.personal_repository.checkpoints.return_value = [row]
-    monkeypatch.setattr(service, "_step", MagicMock(side_effect=GarminPersonalError(500)))
+    monkeypatch.setattr(service, "_step", MagicMock(side_effect=GarminPersonalError(429)))
     result = service.run_batch(MagicMock(), owner, False)
     assert row.status == "pending"
     assert result.pending
