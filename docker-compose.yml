@@ -61,6 +61,28 @@ services:
         - action: rebuild
           path: ./backend/uv.lock
     restart: on-failure
+    # The API's Celery client stops retrying Redis after a long outage and stays
+    # broken once Redis is back. Count failed Redis pings; after two in a row,
+    # kill the server when Redis answers again so on-failure starts a fresh one.
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - |
+          m=/tmp/redis-outage
+          misses=$$(cat $$m 2>/dev/null || echo 0)
+          if /opt/venv/bin/python -c "import socket,sys; s=socket.create_connection(('$${REDIS_HOST:-redis}', 6379), 2); s.sendall(b'PING\r\n'); sys.exit(s.recv(5) != b'+PONG')" 2>/dev/null; then
+            rm -f $$m
+            if [ "$$misses" -ge 2 ]; then
+              echo "redis-watch: Redis is back after $$misses failed checks, restarting the API" > /proc/1/fd/2
+              kill -KILL -1
+            fi
+            exit 0
+          fi
+          echo $$((misses + 1)) > $$m
+          exit 1
+      interval: 30s
+      timeout: 10s
+      start_period: 300s
 
   celery-worker:
     container_name: celery-worker__open-wearables
