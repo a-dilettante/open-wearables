@@ -160,7 +160,9 @@ services:
           redis-cli SHUTDOWN NOSAVE
           wait "$$RPID" 2>/dev/null
         fi
-        exec redis-server --appendonly yes --appendfsync everysec
+        # An unclean Docker VM stop can leave a garbled AOF tail, and Redis then
+        # refuses to boot. Drop a tail of up to 1 MB and start instead.
+        exec redis-server --appendonly yes --appendfsync everysec --aof-load-corrupt-tail-max-size 1048576
     ports:
       - "${REDIS_PORT:-6379}:6379"
     volumes:
