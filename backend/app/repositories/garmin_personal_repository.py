@@ -497,6 +497,17 @@ class GarminPersonalRepository:
         return result
 
     @staticmethod
+    def maxmet_day(item: dict[str, JsonValue]) -> dict[str, JsonValue]:
+        """A MaxMetDTO dates itself only inside its per-sport VO2MaxDTOs; any other item is returned unchanged."""
+        if "calendarDate" in item:
+            return item
+        for sport in ("generic", "cycling", "rowing"):
+            child = item.get(sport)
+            if isinstance(child, dict) and isinstance(child.get("calendarDate"), str):
+                return child
+        return item
+
+    @staticmethod
     def resource_key(endpoint: str, payload: JsonValue, fallback: date) -> str:
         """Stable provider identity; hashes are only for unidentifiable records."""
         if endpoint == "profile":
@@ -514,6 +525,7 @@ class GarminPersonalRepository:
                 if isinstance(children, list) and len(children) == 1 and isinstance(children[0], dict):
                     item = children[0]
                     break
+            item = GarminPersonalRepository.maxmet_day(item)
             for key in ("activityId", "weightId", "samplePk", "mealId", "id"):
                 value = item.get(key)
                 if isinstance(value, (str, int)) and not isinstance(value, bool):
@@ -640,6 +652,7 @@ class GarminPersonalRepository:
                 if isinstance(children, list) and len(children) == 1 and isinstance(children[0], dict):
                     payload = children[0]
                     break
+            payload = GarminPersonalRepository.maxmet_day(payload)
             for key in (
                 "calendarDate",
                 "summaryDate",

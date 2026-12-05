@@ -538,6 +538,24 @@ def _matrix(
             _sample(out, user_id, series, row[value_index], _timestamp(row[timestamp_index]))
 
 
+def _maxmet(out: PersonalProjection, user_id: UUID, item: dict[str, JsonValue]) -> None:
+    """Garmin's running ("generic") VO2 max for one day, as a ``vo2_max`` day value.
+
+    OW series carry no sport, so the cycling and rowing estimates stay in the Personal archive only: writing
+    them to ``vo2_max`` would mix sports in one series. Circle reads the archive for the per-sport values.
+    """
+    generic = _object(item.get("generic"))
+    value = generic.get("vo2MaxPreciseValue")
+    _sample(
+        out,
+        user_id,
+        SeriesType.vo2_max,
+        value if value is not None else generic.get("vo2MaxValue"),
+        _daily_timestamp(generic),
+        daily=True,
+    )
+
+
 def build_personal_projection(user_id: UUID, endpoint_key: str, records: list[JsonValue]) -> PersonalProjection:
     """Pure typed projection, independently testable without the database."""
     out = PersonalProjection()
@@ -626,6 +644,8 @@ def build_personal_projection(user_id: UUID, endpoint_key: str, records: list[Js
             _cycle(out, user_id, item)
         elif endpoint_key == "menstrual_cycle_day":
             _cycle(out, user_id, _object(item.get("daySummary")))
+        elif endpoint_key == "maxmet":
+            _maxmet(out, user_id, item)
         elif endpoint_key == "fitness_age":
             _sample(
                 out,

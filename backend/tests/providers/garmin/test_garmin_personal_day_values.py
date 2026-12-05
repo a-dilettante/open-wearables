@@ -103,6 +103,38 @@ def test_hydration_fitness_age_and_vo2_max_are_day_values() -> None:
     assert vo2.period == _day_of(DAY)
 
 
+MAXMET = {
+    "generic": {"calendarDate": DAY.isoformat(), "vo2MaxPreciseValue": 54.6, "vo2MaxValue": 55},
+    "cycling": {"calendarDate": DAY.isoformat(), "vo2MaxPreciseValue": 51.2, "vo2MaxValue": 51},
+}
+
+
+def test_maxmet_writes_the_running_vo2_max_as_a_day_value_and_keeps_cycling_out_of_the_sportless_series() -> None:
+    # Arrange
+    user_id = UserFactory.build().id
+
+    # Act
+    samples = build_personal_projection(user_id, "maxmet", [MAXMET]).samples
+
+    # Assert
+    (vo2,) = samples
+    assert vo2.series_type == SeriesType.vo2_max
+    assert vo2.value == Decimal("54.6")
+    assert vo2.period == _day_of(DAY)
+
+
+def test_maxmet_falls_back_to_the_rounded_value_and_skips_a_day_without_generic() -> None:
+    user_id = UserFactory.build().id
+
+    (rounded,) = build_personal_projection(
+        user_id, "maxmet", [{"generic": {"calendarDate": DAY.isoformat(), "vo2MaxValue": 55}}]
+    ).samples
+    cycling_only = build_personal_projection(user_id, "maxmet", [{"cycling": MAXMET["cycling"]}]).samples
+
+    assert rounded.value == Decimal("55")
+    assert cycling_only == []
+
+
 def _garmin_source(db: Session, user_id: UUID) -> DataSource:
     return db.query(DataSource).filter(DataSource.user_id == user_id, DataSource.provider == "garmin").one()
 

@@ -36,6 +36,22 @@ def test_overlapping_summary_windows_identify_same_daily_resource() -> None:
     assert repo.observed_date(original, date(2026, 10, 1)) == date(2026, 10, 20)
 
 
+def test_maxmet_day_is_identified_and_dated_by_its_per_sport_calendar_date() -> None:
+    repo = GarminPersonalRepository()
+    original = {"generic": {"calendarDate": "2026-10-20", "vo2MaxValue": 55}}
+    revised = {
+        "generic": {"calendarDate": "2026-10-20", "vo2MaxValue": 56},
+        "cycling": {"calendarDate": "2026-10-20", "vo2MaxValue": 51},
+    }
+    cycling_only = {"cycling": {"calendarDate": "2026-10-21", "vo2MaxValue": 51}}
+
+    assert repo.resource_key("maxmet", original, date(2026, 10, 1)) == repo.resource_key(
+        "maxmet", revised, date(2026, 10, 15)
+    )
+    assert repo.observed_date(original, date(2026, 10, 1)) == date(2026, 10, 20)
+    assert repo.observed_date(cycling_only, date(2026, 10, 1)) == date(2026, 10, 21)
+
+
 def test_empty_reads_do_not_create_phantom_data_records() -> None:
     assert GarminPersonalRepository.archive_items("hrv", []) == []
     assert GarminPersonalRepository.archive_items("daily_summaries", [{"data": []}]) == []

@@ -69,6 +69,10 @@ PERSONAL_ENDPOINTS: tuple[PersonalEndpoint, ...] = (
         (),
     ),
     PersonalEndpoint("hrv", "hrv", "/hrv-service/hrv/{calendarDate}", "date", 1, ()),
+    # VO2 max per day: MaxMetDTO{generic, cycling, rowing}, each VO2MaxDTO{calendarDate, vo2MaxPreciseValue, ...}.
+    PersonalEndpoint(
+        "maxmet", "vo2_max", "/metrics-service/metrics/maxmet/daily/{startDate}/{endDate}", "date", 30, ()
+    ),
     PersonalEndpoint("hrv_summaries", "hrv", "/hrv-service/hrv/daily/{fromDate}/{toDate}", "date", 30, ()),
     PersonalEndpoint("nutrition", "nutrition", "/nutrition-service/food/logs/{date}", "date", 1, ()),
     PersonalEndpoint(

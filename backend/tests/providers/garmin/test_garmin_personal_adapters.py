@@ -37,9 +37,10 @@ from tests.factories import UserFactory
 
 
 def test_catalogue_covers_every_published_get_once() -> None:
-    assert len(PERSONAL_ENDPOINTS) == len({item.path for item in PERSONAL_ENDPOINTS}) == 26
+    assert len(PERSONAL_ENDPOINTS) == len({item.path for item in PERSONAL_ENDPOINTS}) == 27
     assert PERSONAL_ENDPOINT_BY_KEY["daily_summary"].window_days == 1
     assert PERSONAL_ENDPOINT_BY_KEY["weight_all"].domain == "weight"
+    assert PERSONAL_ENDPOINT_BY_KEY["maxmet"].domain == "vo2_max"
 
 
 def test_plain_text_token_uses_exp_claim_without_exposing_key() -> None:
