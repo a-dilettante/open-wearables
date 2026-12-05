@@ -27,7 +27,8 @@ class OutcomeCounts(TypedDict):
 
 def _transient_failure(row: GarminPersonalCheckpoint) -> bool:
     code = row.error_code or ""
-    return row.status == "failed" and (code == "http_429" or code.startswith("http_5"))
+    is_permanent_client_error = code.startswith("http_4") and code != "http_429"
+    return row.status == "failed" and not is_permanent_client_error
 
 
 class GarminPersonalRepository:
@@ -120,7 +121,7 @@ class GarminPersonalRepository:
         elif retry_failed and row.status == "failed":
             row.status, row.error_code = "pending", None
         elif reset and (row.status in {"complete", "unavailable"} or _transient_failure(row)):
-            # A live window abandoned to an upstream outage retries on the next window.
+            # A live window abandoned to anything but a Garmin client error retries on the next window.
             row.status, row.next_date, row.end_date, row.cursor = "pending", start, end, None
             row.error_code = None
         db.commit()

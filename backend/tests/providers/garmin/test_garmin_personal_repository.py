@@ -90,7 +90,19 @@ def test_periodic_prepare_does_not_retry_known_failed_endpoint() -> None:
     assert result.error_code == "http_400"
 
 
-@pytest.mark.parametrize("error_code", ["http_429", "http_500", "http_503"])
+@pytest.mark.parametrize(
+    "error_code",
+    [
+        "http_429",
+        "http_500",
+        "http_503",
+        "TimeoutError",
+        "ConnectionError",
+        "dependency_activities",
+        "database_unavailable",
+        "credential_expired",
+    ],
+)
 def test_periodic_prepare_rearms_transient_live_failure_on_new_window(error_code: str) -> None:
     repo = GarminPersonalRepository()
     row = SimpleNamespace(
