@@ -30,7 +30,9 @@ from app.schemas.providers.garmin.personal import (
     PersonalStatus,
     PersonalSyncQueued,
 )
+from app.schemas.sync_status import SyncScope, SyncSource, SyncStatus
 from app.services.outgoing_webhooks.events import on_connection_created
+from app.services.sync_status_service import emit_sync_completed, new_run_id
 from app.services.providers.garmin.personal_auth import personal_access_token, personal_client, require_personal_owner
 from app.services.providers.garmin.personal_client import (
     PERSONAL_ENDPOINT_BY_KEY,
@@ -251,6 +253,7 @@ class GarminPersonalService:
             # One request per endpoint per batch prevents expensive daily history starving other domains.
             rows.sort(key=lambda row: (row.endpoint != "activities", row.updated_at))
             result = PersonalBatchResult()
+            total_projected = 0
             for row in rows:
                 if result.processed >= budget:
                     break
@@ -267,7 +270,7 @@ class GarminPersonalService:
                         continue
                 result.processed += 1
                 try:
-                    self._step(db, user_id, row)
+                    total_projected += self._step(db, user_id, row) or 0
                 except GarminPersonalError as error:
                     db.rollback()
                     row.error_code = f"http_{error.status_code}"
@@ -315,6 +318,20 @@ class GarminPersonalService:
                     row.status, row.error_code = "failed", type(error).__name__
                     personal_repository.save_checkpoint(db, row)
             result.pending = any(row.status in {"pending", "running"} for row in rows)
+            if not historical and total_projected > 0:
+                try:
+                    emit_sync_completed(
+                        user_id,
+                        "garmin",
+                        SyncSource.PULL,
+                        run_id=new_run_id(prefix="garmin_personal"),
+                        scope=SyncScope.LIVE,
+                        status=SyncStatus.SUCCESS,
+                        message="Garmin personal live sync completed",
+                        items_processed=total_projected,
+                    )
+                except Exception:
+                    logger.warning("Garmin personal sync.completed emission failed", exc_info=True)
             return result
 
     @staticmethod
@@ -603,14 +620,14 @@ class GarminPersonalService:
         except LockError:
             return PersonalReplayResult(deferred=True, has_more=True, retry_after=5)
 
-    def _step(self, db: Session, user_id: UUID, row: GarminPersonalCheckpoint) -> None:
+    def _step(self, db: Session, user_id: UUID, row: GarminPersonalCheckpoint) -> int:
         endpoint = PERSONAL_ENDPOINT_BY_KEY[row.endpoint]
         start, end, cursor = row.next_date, row.end_date, row.cursor
         if endpoint.history_mode == "date":
             if start is None or start > end:
                 row.status = "complete"
                 personal_repository.save_checkpoint(db, row)
-                return
+                return 0
             end = min(end, start + timedelta(days=endpoint.window_days - 1))
             request_key = f"{start}:{end}"
         elif endpoint.history_mode == "activity":
@@ -624,7 +641,7 @@ class GarminPersonalService:
             if activity_id is None:
                 row.status = "complete"
                 personal_repository.save_checkpoint(db, row)
-                return
+                return 0
             cursor = activity_id
             request_key = cursor
         else:
@@ -653,7 +670,7 @@ class GarminPersonalService:
                     start or row.end_date,
                     binary,
                 )
-                self._project_rows(db, user_id, endpoint.key, archived)
+                projected = self._project_rows(db, user_id, endpoint.key, archived)
                 next_cursor = None
                 record_count = 1
             else:
@@ -662,7 +679,7 @@ class GarminPersonalService:
                 archived = personal_repository.archive(
                     db, user_id, endpoint.key, request_key, page.records, start or row.end_date
                 )
-                self._project_rows(db, user_id, endpoint.key, archived)
+                projected = self._project_rows(db, user_id, endpoint.key, archived)
                 next_cursor = page.next_cursor
                 record_count = len(page.records)
         except UnsupportedPersonalOriginalError:
@@ -680,13 +697,13 @@ class GarminPersonalService:
             )
             row.cursor, row.status, row.error_code = cursor, "pending", None
             personal_repository.save_checkpoint(db, row)
-            return
+            return 0
         except GarminPersonalError as error:
             if error.status_code == 401 and row.error_code != "token_renewed":
                 personal_access_token(db, user_id, force=True)
                 row.status, row.error_code = "pending", "token_renewed"
                 personal_repository.save_checkpoint(db, row)
-                return
+                return 0
             personal_repository.outcome(
                 db,
                 user_id,
@@ -725,7 +742,7 @@ class GarminPersonalService:
             # resource; its failed outcome and archived bytes remain replayable.
             row.cursor, row.status, row.error_code = cursor, "pending", None
             personal_repository.save_checkpoint(db, row)
-            return
+            return 0
         except Exception as error:
             db.rollback()
             personal_repository.outcome(
@@ -755,6 +772,7 @@ class GarminPersonalService:
         else:
             row.status = "complete"
         personal_repository.save_checkpoint(db, row)
+        return projected
 
 
 personal_service = GarminPersonalService()

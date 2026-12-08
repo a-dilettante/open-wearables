@@ -773,3 +773,25 @@ def test_malformed_activity_detail_is_quarantined_without_latching_endpoint(
     outcome = service_module.personal_repository.outcome.call_args
     assert outcome.args[4:6] == ("123", "failed")
     assert outcome.kwargs["error_code"] == "ValidationError"
+
+
+def test_live_batch_emits_sync_completed_only_when_records_project(
+    service: service_module.GarminPersonalService, owner: UUID, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    emit = MagicMock()
+    monkeypatch.setattr(service_module, "emit_sync_completed", emit)
+    row = checkpoint("sleep", lane="live")
+    service_module.personal_repository.checkpoints.return_value = [row]
+
+    monkeypatch.setattr(service, "_step", MagicMock(return_value=0))
+    service.run_batch(MagicMock(), owner, False)
+    emit.assert_not_called()
+
+    monkeypatch.setattr(service, "_step", MagicMock(return_value=2))
+    service.run_batch(MagicMock(), owner, True)
+    emit.assert_not_called()
+
+    service.run_batch(MagicMock(), owner, False)
+    emit.assert_called_once()
+    assert emit.call_args.args[:2] == (owner, "garmin")
+    assert emit.call_args.kwargs["items_processed"] == 2
