@@ -32,11 +32,11 @@ from app.schemas.providers.garmin.personal import (
 )
 from app.schemas.sync_status import SyncScope, SyncSource, SyncStatus
 from app.services.outgoing_webhooks.events import on_connection_created
-from app.services.sync_status_service import emit_sync_completed, new_run_id
 from app.services.providers.garmin.personal_auth import personal_access_token, personal_client, require_personal_owner
 from app.services.providers.garmin.personal_client import (
     PERSONAL_ENDPOINT_BY_KEY,
     PERSONAL_ENDPOINTS,
+    SYNCED_PERSONAL_ENDPOINTS,
     GarminPersonalError,
 )
 from app.services.providers.garmin.personal_errors import UnsupportedPersonalOriginalError
@@ -48,6 +48,7 @@ from app.services.providers.garmin.personal_normalizer import (
     personal_projection_version,
     refresh_personal_activity_generations,
 )
+from app.services.sync_status_service import emit_sync_completed, new_run_id
 from app.utils.sentry_helpers import log_and_capture_error
 
 logger = getLogger(__name__)
@@ -134,7 +135,7 @@ class GarminPersonalService:
 
     def retry_failed(self, db: Session, user_id: UUID, historical: bool, endpoints: list[str]) -> PersonalSyncQueued:
         self._connected(db, user_id)
-        if not endpoints or set(endpoints) - set(PERSONAL_ENDPOINT_BY_KEY):
+        if not endpoints or set(endpoints) - {endpoint.key for endpoint in SYNCED_PERSONAL_ENDPOINTS}:
             raise HTTPException(422, "Select documented Garmin endpoint keys to retry")
         redis = get_redis_client()
         lane = "historical" if historical else "live"
@@ -161,10 +162,15 @@ class GarminPersonalService:
         today = datetime.now(timezone.utc).date()
         start = settings.garmin_personal_history_start if historical else today - timedelta(days=3)
         lane = "historical" if historical else "live"
-        for endpoint in PERSONAL_ENDPOINTS:
+        for endpoint in SYNCED_PERSONAL_ENDPOINTS:
             personal_repository.ensure_checkpoint(
                 db, user_id, endpoint.key, lane, start, today, reset=not historical, retry_failed=retry_failed
             )
+        # A retired endpoint's failed checkpoint would otherwise report the
+        # whole history as partial forever. Its outcomes stay as the audit trail.
+        personal_repository.drop_checkpoints(
+            db, user_id, lane, [endpoint.key for endpoint in PERSONAL_ENDPOINTS if not endpoint.supported]
+        )
 
     @staticmethod
     def _record(row: GarminPersonalRecord) -> PersonalRecordRead:
@@ -238,10 +244,15 @@ class GarminPersonalService:
                     unsupported_windows=windows.get("unsupported", 0),
                 )
             )
+        in_flight = {entry.lane for entry in endpoints if entry.status in {"pending", "running"}}
         return PersonalCoverage(
             endpoints=endpoints,
             records=sum(value[0] for value in aggregates.values()),
-            active=any(entry.status in {"pending", "running"} for entry in endpoints),
+            # History settles independently of the five-minute live pass; a
+            # consumer waiting for history to finish must not see every live
+            # poll as unfinished history.
+            active="historical" in in_flight,
+            live_active="live" in in_flight,
         )
 
     def run_batch(self, db: Session, user_id: UUID, historical: bool, budget: int = 5) -> PersonalBatchResult:
@@ -260,6 +271,8 @@ class GarminPersonalService:
                 if row.status in {"complete", "unavailable", "failed"}:
                     continue
                 endpoint = PERSONAL_ENDPOINT_BY_KEY[row.endpoint]
+                if not endpoint.supported:
+                    continue
                 if endpoint.history_mode == "activity":
                     activity_scan = next((entry for entry in rows if entry.endpoint == "activities"), None)
                     if activity_scan and activity_scan.status in {"failed", "unavailable"}:

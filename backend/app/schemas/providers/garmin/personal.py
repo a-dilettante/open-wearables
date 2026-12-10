@@ -37,7 +37,8 @@ class PersonalEndpointCoverage(BaseModel):
 class PersonalCoverage(BaseModel):
     endpoints: list[PersonalEndpointCoverage]
     records: int
-    active: bool
+    active: bool = Field(description="Historical checkpoints are pending or running.")
+    live_active: bool = Field(default=False, description="The recent-days live pass is pending or running.")
 
 
 class PersonalProjectionReceipt(BaseModel):

@@ -285,3 +285,28 @@ def test_existing_personal_reconnect_preserves_its_identity_semantics() -> None:
     assert result.provider_username == "personal-owner"
     assert result.scope == "personal"
     assert result.authorization_version == 3
+
+
+@pytest.mark.parametrize("retry_failed", [False, True])
+def test_preparing_history_leaves_finished_checkpoints_untouched(retry_failed: bool) -> None:
+    repo = GarminPersonalRepository()
+    finished = datetime(2026, 10, 23, 4, 44, tzinfo=timezone.utc)
+    row = SimpleNamespace(
+        status="complete",
+        error_code=None,
+        next_date=date(2026, 10, 24),
+        end_date=date(2026, 10, 23),
+        cursor=None,
+        updated_at=finished,
+    )
+    db = MagicMock()
+    db.get.return_value = row
+    repo.ensure_checkpoint(
+        db, uuid4(), "hrv", "historical", date(2025, 1, 1), date(2026, 12, 10), retry_failed=retry_failed
+    )
+    assert (row.status, row.next_date, row.end_date, row.updated_at) == (
+        "complete",
+        date(2026, 10, 24),
+        date(2026, 10, 23),
+        finished,
+    )

@@ -565,3 +565,14 @@ def test_fit_without_exact_targets_is_unsupported_and_never_published(monkeypatc
         )
     assert collector == []
     publish.assert_not_called()
+
+
+def test_retired_weight_all_is_refused_before_any_request() -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("weight_all must not reach Garmin")
+
+    client = GarminPersonalClient("test", transport=httpx.MockTransport(respond))
+    with pytest.raises(ValueError, match="not synced"):
+        client.fetch_page(
+            PERSONAL_ENDPOINT_BY_KEY["weight_all"], date(2026, 10, 20), date(2026, 10, 23), None, "bearer"
+        )

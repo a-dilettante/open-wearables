@@ -121,7 +121,12 @@ PERSONAL_ENDPOINTS: tuple[PersonalEndpoint, ...] = (
         365,
         ("startDate", "endDate"),
     ),
-    PersonalEndpoint("weight_all", "weight", "/weight-service/weight/all/{startDate}/{endDate}", "date", 30, ()),
+    # Published, but Garmin answers HTTP 400 to every range (owner account,
+    # 30-day and 3-day windows alike; independently reported by other Personal
+    # API clients). "weight" below returns the same weigh-ins with includeAll.
+    PersonalEndpoint(
+        "weight_all", "weight", "/weight-service/weight/all/{startDate}/{endDate}", "date", 30, (), supported=False
+    ),
     PersonalEndpoint("weight", "weight", "/weight-service/weight/range/{startDate}/{endDate}", "date", 30, ()),
     PersonalEndpoint(
         "body_battery",
@@ -143,6 +148,7 @@ PERSONAL_ENDPOINTS: tuple[PersonalEndpoint, ...] = (
     ),
 )
 PERSONAL_ENDPOINT_BY_KEY = {endpoint.key: endpoint for endpoint in PERSONAL_ENDPOINTS}
+SYNCED_PERSONAL_ENDPOINTS = tuple(endpoint for endpoint in PERSONAL_ENDPOINTS if endpoint.supported)
 
 
 class GarminPersonalError(Exception):
@@ -221,6 +227,8 @@ class GarminPersonalClient:
         cursor: str | None,
         access_token: str,
     ) -> PersonalPage:
+        if not endpoint.supported:
+            raise ValueError(f"Garmin endpoint {endpoint.key} is not synced")
         params: dict[str, str | int] = {}
         path = endpoint.path
         if endpoint.history_mode == "activity":

@@ -825,3 +825,55 @@ def test_reproject_archived_refuses_binary_originals(
 ) -> None:
     with pytest.raises(ValueError, match="not a re-projectable"):
         service.reproject_archived(MagicMock(), owner, "activity_files")
+
+
+def test_retired_weight_all_is_never_scheduled_and_its_checkpoints_are_dropped(
+    service: service_module.GarminPersonalService,
+    owner: UUID,
+) -> None:
+    db = MagicMock()
+    service.prepare(db, owner, historical=True, retry_failed=True)
+    ensured = [call.args[2] for call in service_module.personal_repository.ensure_checkpoint.call_args_list]
+    assert "weight" in ensured
+    assert "weight_all" not in ensured
+    service_module.personal_repository.drop_checkpoints.assert_called_once_with(db, owner, "historical", ["weight_all"])
+
+
+def test_retry_rejects_retired_weight_all(service: service_module.GarminPersonalService, owner: UUID) -> None:
+    with pytest.raises(HTTPException) as error:
+        service.retry_failed(MagicMock(), owner, True, ["weight_all"])
+    assert error.value.status_code == 422
+
+
+def test_batch_skips_a_leftover_retired_checkpoint_without_calling_garmin(
+    service: service_module.GarminPersonalService,
+    owner: UUID,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = MagicMock()
+    monkeypatch.setattr(service_module, "personal_client", MagicMock(return_value=client))
+    service_module.personal_repository.checkpoints.return_value = [checkpoint("weight_all")]
+    result = service.run_batch(MagicMock(), owner, historical=True)
+    client.fetch_page.assert_not_called()
+    assert result.processed == 0
+
+
+def test_live_pass_does_not_make_finished_history_look_active(
+    service: service_module.GarminPersonalService,
+    owner: UUID,
+) -> None:
+    repository = service_module.personal_repository
+    repository.aggregates.return_value = {}
+    repository.outcome_counts.return_value = {}
+    repository.checkpoints.return_value = [
+        checkpoint("hrv", status="complete"),
+        checkpoint("hrv", lane="live", status="running"),
+    ]
+    coverage = service.coverage(MagicMock(), owner)
+    assert coverage.active is False
+    assert coverage.live_active is True
+
+    repository.checkpoints.return_value = [checkpoint("hrv", status="pending")]
+    coverage = service.coverage(MagicMock(), owner)
+    assert coverage.active is True
+    assert coverage.live_active is False

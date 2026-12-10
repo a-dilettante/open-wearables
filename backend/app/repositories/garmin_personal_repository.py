@@ -127,6 +127,16 @@ class GarminPersonalRepository:
         db.commit()
         return row
 
+    def drop_checkpoints(self, db: Session, user_id: UUID, lane: str, endpoints: list[str]) -> None:
+        if not endpoints:
+            return
+        db.query(GarminPersonalCheckpoint).filter(
+            GarminPersonalCheckpoint.user_id == user_id,
+            GarminPersonalCheckpoint.lane == lane,
+            GarminPersonalCheckpoint.endpoint.in_(endpoints),
+        ).delete(synchronize_session=False)
+        db.commit()
+
     def retry_failed(self, db: Session, user_id: UUID, lane: str, endpoints: list[str]) -> int:
         rows = (
             db.query(GarminPersonalCheckpoint)
