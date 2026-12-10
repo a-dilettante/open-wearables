@@ -795,3 +795,33 @@ def test_live_batch_emits_sync_completed_only_when_records_project(
     emit.assert_called_once()
     assert emit.call_args.args[:2] == (owner, "garmin")
     assert emit.call_args.kwargs["items_processed"] == 2
+
+
+def test_reproject_archived_weight_reads_only_stale_archive_rows(
+    owner: UUID, service: service_module.GarminPersonalService, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stale, fresh = (
+        SimpleNamespace(id=uuid4(), endpoint="weight", payload={"data": {"dailyWeightSummaries": []}}) for _ in range(2)
+    )
+    db = MagicMock()
+    db.query.return_value.filter_by.return_value.order_by.return_value.all.return_value = [stale, fresh]
+    repository = service_module.personal_repository
+    repository.needs_projection.side_effect = lambda row, version: row is stale
+    client = MagicMock()
+    monkeypatch.setattr(service_module, "personal_client", client)
+
+    assert service.reproject_archived(db, owner, "weight", dry_run=True) == 1
+    service_module.normalize_personal_page.assert_not_called()
+
+    assert service.reproject_archived(db, owner, "weight") == 1
+    db.query.return_value.filter_by.assert_called_with(user_id=owner, endpoint="weight")
+    service_module.normalize_personal_page.assert_called_once_with(db, owner, "weight", [stale.payload["data"]])
+    repository.mark_projected.assert_called_once_with(db, [stale], service_module.personal_projection_version("weight"))
+    client.assert_not_called()
+
+
+def test_reproject_archived_refuses_binary_originals(
+    owner: UUID, service: service_module.GarminPersonalService
+) -> None:
+    with pytest.raises(ValueError, match="not a re-projectable"):
+        service.reproject_archived(MagicMock(), owner, "activity_files")

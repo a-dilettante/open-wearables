@@ -66,6 +66,19 @@ from app.utils.garmin_original import MAX_ARCHIVE_MEMBERS, MAX_EXTRACTED_BYTES, 
 
 NORMALIZER_VERSION = "4"
 ACTIVITY_SUMMARY_NORMALIZER_VERSION = "5"
+# Bumped alone so a weight fix re-projects archived weight pages without
+# replaying every saved FIT original (whose replay keys bind NORMALIZER_VERSION).
+WEIGHT_NORMALIZER_VERSION = "5"
+
+
+def personal_projection_version(endpoint: str) -> str:
+    """The receipt version an archived page of ``endpoint`` must carry to count as projected."""
+    if endpoint in {"activities", "activity"}:
+        return ACTIVITY_SUMMARY_NORMALIZER_VERSION
+    if endpoint in {"weight", "weight_all"}:
+        return WEIGHT_NORMALIZER_VERSION
+    return NORMALIZER_VERSION
+
 
 # The Personal endpoints whose activity response is the whole workout (the search list is a partial DTO).
 _FULL_ACTIVITY_ENDPOINTS = frozenset({"activity"})
@@ -86,7 +99,7 @@ def _object(value: JsonValue) -> dict[str, JsonValue]:
     return value if isinstance(value, dict) else {}
 
 
-def _number(value: JsonValue) -> Decimal | None:
+def _number(value: JsonValue | Decimal) -> Decimal | None:
     if value is None or isinstance(value, bool):
         return None
     try:
@@ -127,7 +140,7 @@ def _sample(
     out: PersonalProjection,
     user_id: UUID,
     series: SeriesType,
-    value: JsonValue,
+    value: JsonValue | Decimal,
     at: datetime | None,
     *,
     daily: bool = False,
@@ -666,11 +679,12 @@ def build_personal_projection(user_id: UUID, endpoint_key: str, records: list[Js
                 ]
             )
             for measurement in measurements:
-                # Weight endpoint explicitly reports kilograms; do not reuse the
-                # business body-composition adapter, which expects grams.
+                # Garmin's weight-service returns ``weight`` in grams (e.g. 74099.0),
+                # although its documentation says kilograms; SeriesType.weight is kg.
                 timestamp = _timestamp(measurement.get("timestampGMT")) or _daily_timestamp(measurement)
+                grams = _number(measurement.get("weight"))
+                _sample(out, user_id, SeriesType.weight, grams / 1000 if grams is not None else None, timestamp)
                 for series, key in (
-                    (SeriesType.weight, "weight"),
                     (SeriesType.body_mass_index, "bmi"),
                     (SeriesType.body_fat_percentage, "bodyFat"),
                 ):

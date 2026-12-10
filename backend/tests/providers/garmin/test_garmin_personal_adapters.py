@@ -4,6 +4,7 @@ import base64
 import io
 import json
 from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
 from unittest.mock import MagicMock
 from uuid import uuid4
 from zipfile import ZipFile
@@ -28,10 +29,12 @@ from app.services.providers.garmin.personal_client import (
     GarminPersonalError,
 )
 from app.services.providers.garmin.personal_normalizer import (
+    NORMALIZER_VERSION,
     build_personal_projection,
     extract_personal_fit_files,
     normalize_personal_page,
     personal_fit_legs,
+    personal_projection_version,
 )
 from tests.factories import UserFactory
 
@@ -182,18 +185,49 @@ def test_activity_replay_repairs_offset_in_place_and_keeps_it_on_sparse_update(d
     assert repaired.zone_offset == "+00:00"
 
 
-def test_weight_kg_and_negative_missing_sensor_values() -> None:
+def test_weight_grams_become_kg_and_negative_missing_sensor_values() -> None:
     projection = build_personal_projection(
-        uuid4(), "weight_all", [{"weight": 72.5, "bodyFat": 0, "timestampGMT": "2025-01-02T08:00:00Z"}]
+        uuid4(), "weight_all", [{"weight": 72500.0, "bodyFat": 0, "timestampGMT": "2025-01-02T08:00:00Z"}]
     )
     by_type = {sample.series_type: sample.value for sample in projection.samples}
-    assert float(by_type[SeriesType.weight]) == 72.5
+    assert by_type[SeriesType.weight] == Decimal("72.5")
     assert by_type[SeriesType.body_fat_percentage] == 0
     heart = build_personal_projection(
         uuid4(), "heart_rate", [{"heartRateValues": [[1735804800000, -1], [1735804860000, 70]]}]
     )
     assert len(heart.samples) == 1
     assert heart.samples[0].value == 70
+
+
+def test_weight_range_page_reports_grams_and_stores_kg() -> None:
+    # Shape and magnitude of an archived Personal ``weight`` page: weight-service sends grams.
+    measurement: dict[str, JsonValue] = {
+        "bmi": None,
+        "date": 1756199171000,
+        "weight": 74099.0,
+        "bodyFat": None,
+        "sourceType": "MANUAL",
+        "calendarDate": "2025-08-26",
+        "timestampGMT": 1756195571000,
+    }
+    page: dict[str, JsonValue] = {
+        "totalAverage": {"weight": 75299.5},
+        "dailyWeightSummaries": [
+            {"summaryDate": "2025-08-26", "latestWeight": measurement, "allWeightMetrics": [measurement]}
+        ],
+    }
+    projection = build_personal_projection(uuid4(), "weight", [page])
+    [sample] = projection.samples
+    assert sample.series_type == SeriesType.weight
+    assert sample.value == Decimal("74.099")
+    assert sample.recorded_at == datetime(2025, 8, 26, 8, 6, 11, tzinfo=timezone.utc)
+
+
+def test_weight_fix_reprojects_weight_pages_without_replaying_originals() -> None:
+    assert personal_projection_version("weight") == personal_projection_version("weight_all")
+    assert personal_projection_version("weight") != NORMALIZER_VERSION
+    assert personal_projection_version("activity_files") == NORMALIZER_VERSION
+    assert personal_projection_version("hrv") == NORMALIZER_VERSION
 
 
 def test_v2_nested_daily_fields_and_reading_descriptor_order() -> None:

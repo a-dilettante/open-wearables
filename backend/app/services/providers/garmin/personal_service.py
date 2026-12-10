@@ -41,11 +41,11 @@ from app.services.providers.garmin.personal_client import (
 )
 from app.services.providers.garmin.personal_errors import UnsupportedPersonalOriginalError
 from app.services.providers.garmin.personal_normalizer import (
-    ACTIVITY_SUMMARY_NORMALIZER_VERSION,
     NORMALIZER_VERSION,
     normalize_personal_fit,
     normalize_personal_page,
     personal_original_input_fingerprint,
+    personal_projection_version,
     refresh_personal_activity_generations,
 )
 from app.utils.sentry_helpers import log_and_capture_error
@@ -365,9 +365,7 @@ class GarminPersonalService:
         *,
         parse_timeout_seconds: float = 30,
     ) -> int:
-        projection_version = (
-            ACTIVITY_SUMMARY_NORMALIZER_VERSION if endpoint in {"activities", "activity"} else NORMALIZER_VERSION
-        )
+        projection_version = personal_projection_version(endpoint)
         pending = []
         for row in rows:
             receipt = personal_repository.projection_receipt(row)
@@ -415,6 +413,32 @@ class GarminPersonalService:
                 )
             personal_repository.mark_projected(db, pending, projection_version)
         return len(pending)
+
+    def reproject_archived(self, db: Session, user_id: UUID, endpoint: str, *, dry_run: bool = False) -> int:
+        """Re-project archived pages of a non-file ``endpoint`` whose receipt predates its projection version.
+
+        Reads only the archive (no Garmin call). Returns how many rows are (or, with ``dry_run``, would be)
+        re-projected; writes upsert samples in place, so corrected values replace the stale ones.
+        """
+        require_personal_owner(user_id)
+        if endpoint not in PERSONAL_ENDPOINT_BY_KEY or endpoint == "activity_files":
+            raise ValueError(f"{endpoint!r} is not a re-projectable Garmin Personal page endpoint")
+        version = personal_projection_version(endpoint)
+
+        def stale() -> list[GarminPersonalRecord]:
+            rows = (
+                db.query(GarminPersonalRecord)
+                .filter_by(user_id=user_id, endpoint=endpoint)
+                .order_by(GarminPersonalRecord.observed_date, GarminPersonalRecord.id)
+                .all()
+            )
+            return [row for row in rows if personal_repository.needs_projection(row, version)]
+
+        if dry_run:
+            return len(stale())
+        redis = get_redis_client()
+        with redis.lock(f"garmin_personal_sync:{user_id}", timeout=300, blocking_timeout=10):
+            return self._project_rows(db, user_id, endpoint, stale())
 
     def replay_saved_files(
         self,
